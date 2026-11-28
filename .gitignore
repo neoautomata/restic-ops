@@ -1,0 +1,16 @@
+# Compiled binaries
+/restic-ops
+/restic-ops.exe
+*.exe
+dist/
+
+# Local secrets and host-specific configs
+secrets/
+*.key
+*.pem
+rclone.conf
+config.toml
+access_key
+secret_key
+repo_pass
+repo

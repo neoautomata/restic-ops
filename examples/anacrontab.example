@@ -1,0 +1,6 @@
+# Example /etc/anacrontab entry for Linux clients (alternative to systemd timers).
+# Ensure PATH in /etc/anacrontab includes /usr/local/bin and /usr/bin:
+# PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+#
+# period(days)  delay(min)  job-identifier   command
+1               5           backup.daily     /usr/local/bin/restic-ops --config /etc/restic/config.toml --quiet backup

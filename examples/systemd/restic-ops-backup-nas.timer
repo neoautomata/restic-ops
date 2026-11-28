@@ -1,0 +1,10 @@
+[Unit]
+Description=Schedule NAS backup profile three times daily
+
+[Timer]
+Unit=restic-ops-backup@nas.service
+OnCalendar=*-*-* 00,12,18:09:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

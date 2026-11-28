@@ -1,0 +1,95 @@
+# Linux workstation or server client configuration for restic-ops.
+# Store secret files in /etc/restic/secrets/ with mode 0600.
+
+[repository]
+restic_binary = "/usr/bin/restic"
+uri_file = "/etc/restic/secrets/repo"
+password_file = "/etc/restic/secrets/repo_pass"
+# Uncomment for S3 or MinIO repositories:
+# s3_access_key_file = "/etc/restic/secrets/access_key"
+# s3_secret_key_file = "/etc/restic/secrets/secret_key"
+# Set ca_cert_file instead of insecure_tls when you use a private CA.
+# ca_cert_file = "/etc/restic/ca.pem"
+insecure_tls = false
+# Set auto_update to true to run `restic self-update` before each backup.
+auto_update = false
+auto_update_fail_backup = false
+
+[runtime]
+log_dir = "/var/log/restic"
+lock_dir = "/run/lock/restic-ops"
+dropin_dir = "/etc/restic/conf.d"
+lock_timeout = "30m"
+
+[telemetry.metrics]
+enabled = false
+endpoint = "https://vmetrics.example.internal/api/v1/import/prometheus"
+# ca_cert_file = "/etc/restic/ca.pem"
+insecure_tls = false
+timeout = "10s"
+
+[telemetry.logs]
+enabled = false
+endpoint = "https://vlogs.example.internal/insert/jsonline"
+# ca_cert_file = "/etc/restic/ca.pem"
+insecure_tls = false
+timeout = "10s"
+batch_size = 50
+flush_interval = "2s"
+
+[backup]
+one_file_system = true
+# Skip directories that contain a CACHEDIR.TAG file.
+exclude_caches = true
+targets = [
+  "/etc",
+  "/home",
+  "/root",
+  "/usr/local",
+  "/var/local",
+  "/var/spool/cron",
+]
+excludes = [
+  # Standard caches and trash directories
+  "**/.cache/**",
+  "**/cache/**",
+  "**/Cache/**",
+  "**/Cache_Data/**",
+  "**/Code Cache/**",
+  "**/GPUCache/**",
+  "**/ShaderCache/**",
+  "**/.Trash/**",
+  "**/.local/share/Trash/**",
+  "**/Trash/**",
+
+  # Browser and Electron application caches
+  "**/.mozilla/firefox/*/cache2/**",
+  "**/.mozilla/firefox/*/minidumps/**",
+  "**/.config/*/CachedData/**",
+  "**/.config/*/CachedExtensions/**",
+
+  # Temporary, partial, and transient OS files
+  "/tmp/**",
+  "/var/tmp/**",
+  "/var/cache/**",
+  "**/*.crdownload",
+  "**/*.part",
+  "**/*.tmp",
+  "**/lost+found",
+  "**/.hist.d/**",
+
+  # Development dependencies, toolchains, and build outputs
+  "**/node_modules/**",
+  "**/__pycache__/**",
+  "**/.venv/**",
+  "**/venv/**",
+  "**/.tox/**",
+  "/usr/local/go/**",
+  "**/.cargo/registry/**",
+  "**/.npm/**",
+
+  # Large downloads and VM disk images
+  "**/Downloads/**",
+  "**/virtualbox vms/**",
+  "**/VirtualBox VMs/**",
+]

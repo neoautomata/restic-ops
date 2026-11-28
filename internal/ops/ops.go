@@ -1,0 +1,861 @@
+package ops
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/neoautomata/restic-ops/internal/config"
+	"github.com/neoautomata/restic-ops/internal/hooks"
+	"github.com/neoautomata/restic-ops/internal/lock"
+	"github.com/neoautomata/restic-ops/internal/mirror"
+	"github.com/neoautomata/restic-ops/internal/restic"
+	"github.com/neoautomata/restic-ops/internal/runner"
+	"github.com/neoautomata/restic-ops/internal/telemetry"
+)
+
+const (
+	// ExitCodeLockTimeout is the exit status when lock acquisition times out.
+	ExitCodeLockTimeout = 6
+
+	repoMaintenanceLock = "repo_maintenance"
+	dailyLock           = "daily"
+)
+
+var errMaintenanceChown = errors.New("maintenance chown failed")
+
+type lockSpec struct {
+	name      string
+	exclusive bool
+}
+
+// ChownFunc updates ownership under cfg.Path.
+type ChownFunc func(ctx context.Context, cfg config.ChownConfig, out io.Writer) error
+
+// StreamFactory opens operation log streams.
+type StreamFactory func(logDir, operation string, ship telemetry.LogShipper, consoleOut, consoleErr io.Writer) (*runner.StreamOutputs, error)
+
+// Service coordinates backup, maintenance, mirror, and telemetry operations.
+type Service struct {
+	cfg        *config.Config
+	locker     lock.Locker
+	metrics    telemetry.MetricsClient
+	logs       telemetry.LogShipper
+	runner     runner.Runner
+	restic     *restic.Client
+	hooks      *hooks.Manager
+	now        func() time.Time
+	sleep      mirror.SleepFunc
+	chown      ChownFunc
+	newStreams StreamFactory
+	consoleOut io.Writer
+	consoleErr io.Writer
+}
+
+// Dependencies holds injectable dependencies for Service.
+type Dependencies struct {
+	Config     *config.Config
+	Locker     lock.Locker
+	Metrics    telemetry.MetricsClient
+	Logs       telemetry.LogShipper
+	Runner     runner.Runner
+	Restic     *restic.Client
+	Hooks      *hooks.Manager
+	Now        func() time.Time
+	Sleep      mirror.SleepFunc
+	Chown      ChownFunc
+	NewStreams StreamFactory
+	ConsoleOut io.Writer
+	ConsoleErr io.Writer
+}
+
+// NewService constructs a Service and applies defaults for omitted dependencies.
+func NewService(d Dependencies) *Service {
+	now := d.Now
+	if now == nil {
+		now = time.Now
+	}
+	r := d.Runner
+	if r == nil {
+		r = runner.ExecRunner{}
+	}
+	rc := d.Restic
+	if rc == nil {
+		rc = restic.NewClient(d.Config.Repository, r)
+	}
+	hm := d.Hooks
+	if hm == nil {
+		hm = hooks.NewManager(r, now, !d.Config.Repository.AllowInsecureSecretPerms, nil)
+	}
+	mc := d.Metrics
+	if mc == nil {
+		mc = telemetry.NopMetricsClient{}
+	}
+	ls := d.Logs
+	if ls == nil {
+		ls = telemetry.NopLogShipper{}
+	}
+	lk := d.Locker
+	if lk == nil {
+		lk = lock.NewFileLocker(d.Config.Runtime.LockDir)
+	}
+	chownFn := d.Chown
+	if chownFn == nil {
+		chownFn = ChownRecursive
+	}
+	newStreams := d.NewStreams
+	if newStreams == nil {
+		newStreams = runner.NewStreamOutputs
+	}
+	return &Service{
+		cfg:        d.Config,
+		locker:     lk,
+		metrics:    mc,
+		logs:       ls,
+		runner:     r,
+		restic:     rc,
+		hooks:      hm,
+		now:        now,
+		sleep:      d.Sleep,
+		chown:      chownFn,
+		newStreams: newStreams,
+		consoleOut: runner.NewSyncWriter(d.ConsoleOut),
+		consoleErr: runner.NewSyncWriter(d.ConsoleErr),
+	}
+}
+
+func (s *Service) pushMetricBestEffort(name string, value float64, labels map[string]string, stderr io.Writer) {
+	timeout := s.cfg.Telemetry.Metrics.Timeout.Duration
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := s.metrics.Push(ctx, name, value, labels); err != nil && stderr != nil {
+		_, _ = fmt.Fprintf(stderr, "[metrics] push %s failed: %v\n", name, err)
+	}
+}
+
+func (s *Service) acquireLocks(ctx context.Context, specs []lockSpec, timeout time.Duration) ([]lock.ReleaseFunc, error) {
+	releases := make([]lock.ReleaseFunc, 0, len(specs))
+	for _, spec := range specs {
+		var (
+			rel lock.ReleaseFunc
+			err error
+		)
+		if spec.exclusive {
+			rel, err = s.locker.Acquire(ctx, spec.name, timeout)
+		} else {
+			rel, err = s.locker.AcquireShared(ctx, spec.name, timeout)
+		}
+		if err != nil {
+			for i := len(releases) - 1; i >= 0; i-- {
+				_ = releases[i]()
+			}
+			return nil, err
+		}
+		releases = append(releases, rel)
+	}
+	return releases, nil
+}
+
+func releaseLocks(releases []lock.ReleaseFunc, operation string, errOut io.Writer) error {
+	var errs []error
+	for i := len(releases) - 1; i >= 0; i-- {
+		if err := releases[i](); err != nil {
+			if errOut != nil {
+				_, _ = fmt.Fprintf(errOut, "ERROR: release lock for %s failed: %v\n", operation, err)
+			}
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Service) runWrapped(ctx context.Context, operation string, fn func(ctx context.Context, stdout, stderr io.Writer) (int, error)) (int, error) {
+	return s.runWrappedWithLocks(ctx, operation, nil, fn)
+}
+
+func (s *Service) runWrappedWithLocks(
+	ctx context.Context,
+	operation string,
+	extraLocks []lockSpec,
+	fn func(ctx context.Context, stdout, stderr io.Writer) (int, error),
+) (code int, retErr error) {
+	// Acquire all locks before opening log files so a blocked caller never truncates active logs.
+	lockSpecs := make([]lockSpec, 0, 1+len(extraLocks))
+	lockSpecs = append(lockSpecs, lockSpec{name: operation, exclusive: true})
+	lockSpecs = append(lockSpecs, extraLocks...)
+
+	releases, err := s.acquireLocks(ctx, lockSpecs, s.cfg.Runtime.LockTimeout.Duration)
+	if err != nil {
+		exitCode := 1
+		if errors.Is(err, lock.ErrTimeout) {
+			exitCode = ExitCodeLockTimeout
+		}
+		if s.consoleErr != nil {
+			_, _ = fmt.Fprintf(s.consoleErr, "ERROR: lock for %s failed: %v\n", operation, err)
+		}
+		s.pushMetricBestEffort("restic_status", float64(exitCode), map[string]string{"operation": operation}, s.consoleErr)
+		return exitCode, err
+	}
+	defer func() {
+		if rErr := releaseLocks(releases, operation, s.consoleErr); rErr != nil {
+			if retErr == nil {
+				retErr = rErr
+				code = nonZero(code)
+			}
+		}
+	}()
+
+	streams, err := s.newStreams(s.cfg.Runtime.LogDir, operation, s.logs, s.consoleOut, s.consoleErr)
+	if err != nil {
+		if s.consoleErr != nil {
+			_, _ = fmt.Fprintf(s.consoleErr, "ERROR: open logs for %s failed: %v\n", operation, err)
+		}
+		s.pushMetricBestEffort("restic_status", 1, map[string]string{"operation": operation}, s.consoleErr)
+		return 1, err
+	}
+	// Keep an idempotent Close defer as a safety net for panics.
+	defer func() { _ = streams.Close() }()
+
+	labels := map[string]string{"operation": operation}
+	s.pushMetricBestEffort("restic_start", float64(s.now().Unix()), labels, streams.Stderr)
+
+	code, retErr = fn(ctx, streams.Stdout, streams.Stderr)
+	if retErr != nil {
+		code = nonZero(code)
+	}
+
+	// Close and flush streams before pushing final metrics and releasing locks.
+	if cErr := streams.Close(); cErr != nil {
+		if s.consoleErr != nil {
+			_, _ = fmt.Fprintf(s.consoleErr, "[logs] close %s failed: %v\n", operation, cErr)
+		}
+		if retErr == nil {
+			retErr = cErr
+			code = nonZero(code)
+		}
+	}
+
+	s.pushMetricBestEffort("restic_end", float64(s.now().Unix()), labels, s.consoleErr)
+	s.pushMetricBestEffort("restic_status", float64(code), labels, s.consoleErr)
+	return code, retErr
+}
+
+// Backup runs optional auto-update, version reporting, pre-hooks, restic backup, post-hooks, and optional chown.
+// It holds a shared maintenance lock to block exclusive forget operations.
+func (s *Service) Backup(ctx context.Context, profileName string) (int, error) {
+	eff, err := s.cfg.ResolveBackup(profileName)
+	if err != nil {
+		return 1, err
+	}
+
+	extra := []lockSpec{{name: repoMaintenanceLock, exclusive: false}}
+	return s.runWrappedWithLocks(ctx, eff.Operation, extra, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+		if s.cfg.Repository.AutoUpdate {
+			_, _ = fmt.Fprintf(stdout, "[restic-ops] auto_update is enabled. Running restic self-update.\n")
+			upCode, upErr := s.restic.SelfUpdate(ctx, stdout, stderr)
+			if upErr != nil {
+				upCode = nonZero(upCode)
+			} else if upCode != 0 {
+				upErr = fmt.Errorf("restic self-update exited with code %d", upCode)
+			}
+			s.pushMetricBestEffort("restic_self_update_status", float64(upCode), map[string]string{"operation": eff.Operation}, stderr)
+			if upErr != nil {
+				_, _ = fmt.Fprintf(stderr, "ERROR: restic self-update failed (exit %d): %v\n", upCode, upErr)
+				if ctx.Err() != nil {
+					return upCode, ctx.Err()
+				}
+				if s.cfg.Repository.AutoUpdateFailBackup {
+					return upCode, fmt.Errorf("restic self-update failed: %w", upErr)
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				return 1, err
+			}
+		}
+
+		if ver, vErr := s.restic.Version(ctx, stderr); vErr != nil {
+			_, _ = fmt.Fprintf(stderr, "WARNING: query restic version failed: %v\n", vErr)
+		} else {
+			_, _ = fmt.Fprintf(stdout, "[restic-ops] restic version: %s\n", ver)
+			s.pushMetricBestEffort("restic_version_info", 1, map[string]string{
+				"operation": eff.Operation,
+				"version":   ver,
+			}, stderr)
+		}
+
+		postRan := false
+		runPost := func() error {
+			if !eff.RunHooks || postRan {
+				return nil
+			}
+			postRan = true
+			// Use a dedicated timeout context so post-hooks still remove snapshots after cancellation.
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			return s.hooks.RunPost(cleanupCtx, s.cfg.Hooks, stdout, stderr)
+		}
+
+		if eff.RunHooks {
+			if err := s.hooks.RunPre(ctx, s.cfg.Hooks, stdout, stderr); err != nil {
+				_, _ = fmt.Fprintf(stderr, "ERROR: pre-hooks failed: %v\n", err)
+				if pErr := runPost(); pErr != nil {
+					_, _ = fmt.Fprintf(stderr, "ERROR: post-hooks after pre-hook failure: %v\n", pErr)
+					return 1, errors.Join(err, pErr)
+				}
+				return 1, err
+			}
+		}
+
+		targets, targetIssues := restic.InspectTargets(eff.Targets)
+		var targetErrs []error
+		for _, issue := range targetIssues {
+			_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", issue)
+			targetErrs = append(targetErrs, issue)
+		}
+
+		var code int
+		var backupErr error
+		backupRan := false
+		if len(targets) == 0 {
+			backupErr = errors.New("no existing backup targets found")
+			_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", backupErr)
+			code = 1
+		} else {
+			args := restic.BuildBackupArgs(restic.BackupOptions{
+				Targets:                targets,
+				OneFileSystem:          eff.OneFileSystem,
+				UseVSS:                 eff.UseVSS,
+				ExcludeCaches:          eff.ExcludeCaches,
+				ExcludeCaseInsensitive: eff.ExcludeCaseInsensitive,
+				Excludes:               eff.Excludes,
+				ExcludeFiles:           eff.ExcludeFiles,
+				HostOverride:           eff.HostOverride,
+				Tags:                   eff.Tags,
+			})
+
+			backupRan = true
+			code, backupErr = s.restic.Run(ctx, args, nil, stdout, stderr)
+			if backupErr == nil && code != 0 {
+				backupErr = fmt.Errorf("restic backup exited with code %d", code)
+			}
+			if backupErr != nil {
+				_, _ = fmt.Fprintf(stderr, "ERROR: restic backup exited with %d: %v\n", code, backupErr)
+			}
+		}
+
+		postErr := runPost()
+		if postErr != nil {
+			_, _ = fmt.Fprintf(stderr, "ERROR: post-hooks failed: %v\n", postErr)
+		}
+
+		var chownErr error
+		if backupRan && eff.PostChown.Enabled && ctx.Err() == nil {
+			chownErr = s.chown(ctx, eff.PostChown, stdout)
+			if chownErr != nil {
+				_, _ = fmt.Fprintf(stderr, "ERROR: post-backup chown failed: %v\n", chownErr)
+			}
+		}
+
+		if backupErr != nil {
+			return nonZero(code), errors.Join(append([]error{backupErr, postErr, chownErr}, targetErrs...)...)
+		}
+		if postErr != nil || chownErr != nil || len(targetErrs) > 0 {
+			return 1, errors.Join(append([]error{postErr, chownErr}, targetErrs...)...)
+		}
+		return 0, nil
+	})
+}
+
+// SelfUpdate updates the restic binary and reports the resulting version.
+func (s *Service) SelfUpdate(ctx context.Context) (int, error) {
+	return s.runWrapped(ctx, "self-update", func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+		code, err := s.restic.SelfUpdate(ctx, stdout, stderr)
+		if err != nil {
+			code = nonZero(code)
+		} else if code != 0 {
+			err = fmt.Errorf("restic self-update exited with code %d", code)
+		}
+		s.pushMetricBestEffort("restic_self_update_status", float64(code), map[string]string{"operation": "self-update"}, stderr)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "ERROR: restic self-update failed: %v\n", err)
+			return code, err
+		}
+		if ver, vErr := s.restic.Version(ctx, stderr); vErr == nil {
+			_, _ = fmt.Fprintf(stdout, "[restic-ops] restic version: %s\n", ver)
+			s.pushMetricBestEffort("restic_version_info", 1, map[string]string{
+				"operation": "self-update",
+				"version":   ver,
+			}, stderr)
+		}
+		return 0, nil
+	})
+}
+
+// Forget runs restic forget and optional synchronous chown under an exclusive maintenance lock.
+func (s *Service) Forget(ctx context.Context) (int, error) {
+	extra := []lockSpec{{name: repoMaintenanceLock, exclusive: true}}
+	return s.runWrappedWithLocks(ctx, "forget", extra, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+		args := restic.BuildForgetArgs(s.cfg.Maintenance.Forget)
+		code, forgetErr := s.restic.Run(ctx, args, nil, stdout, stderr)
+		if forgetErr == nil && code != 0 {
+			forgetErr = fmt.Errorf("restic forget exited with code %d", code)
+		}
+		if forgetErr != nil {
+			_, _ = fmt.Fprintf(stderr, "ERROR: restic forget failed (exit %d): %v\n", nonZero(code), forgetErr)
+		}
+
+		var chownErr error
+		if s.cfg.Maintenance.Chown.Enabled && ctx.Err() == nil {
+			if cErr := s.chown(ctx, s.cfg.Maintenance.Chown, stdout); cErr != nil {
+				_, _ = fmt.Fprintf(stderr, "ERROR: chown after forget failed: %v\n", cErr)
+				chownErr = fmt.Errorf("%w: %w", errMaintenanceChown, cErr)
+			}
+		}
+
+		if forgetErr != nil {
+			return nonZero(code), errors.Join(forgetErr, chownErr)
+		}
+		if chownErr != nil {
+			return 1, chownErr
+		}
+		return 0, nil
+	})
+}
+
+// Check runs one sharded restic check under a shared maintenance lock.
+// A non-positive subsetNum selects the rotating shard for the current day.
+func (s *Service) Check(ctx context.Context, subsetNum, subsetCount int, extraArgs []string) (int, error) {
+	if subsetCount <= 0 {
+		subsetCount = s.cfg.Maintenance.Check.SubsetCount
+	}
+	if subsetCount < 1 {
+		return 1, fmt.Errorf("subset count %d must be at least 1", subsetCount)
+	}
+	if subsetNum <= 0 {
+		subsetNum = defaultShard(s.now(), subsetCount)
+	}
+	if subsetNum > subsetCount {
+		return 1, fmt.Errorf("subset number %d exceeds subset count %d", subsetNum, subsetCount)
+	}
+
+	operation := fmt.Sprintf("check_%d_of_%d", subsetNum, subsetCount)
+	extra := []lockSpec{{name: repoMaintenanceLock, exclusive: false}}
+	return s.runWrappedWithLocks(ctx, operation, extra, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+		args := restic.BuildCheckArgs(subsetNum, subsetCount, extraArgs)
+		code, err := s.restic.Run(ctx, args, nil, stdout, stderr)
+		if err == nil && code != 0 {
+			err = fmt.Errorf("restic check %s exited with code %d", operation, code)
+		}
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "ERROR: restic check %s failed (exit %d): %v\n", operation, nonZero(code), err)
+			return nonZero(code), err
+		}
+		return 0, nil
+	})
+}
+
+// CheckShards validates all requested shards and runs Check sequentially for each shard.
+func (s *Service) CheckShards(ctx context.Context, shards []int, subsetCount int, extraArgs []string) (int, error) {
+	if subsetCount <= 0 {
+		subsetCount = s.cfg.Maintenance.Check.SubsetCount
+	}
+	if subsetCount < 1 {
+		return 1, fmt.Errorf("subset count %d must be at least 1", subsetCount)
+	}
+	if len(shards) == 0 {
+		return s.Check(ctx, 0, subsetCount, extraArgs)
+	}
+	for _, shard := range shards {
+		if shard < 1 || shard > subsetCount {
+			return 1, fmt.Errorf("shard %d is outside range 1..%d", shard, subsetCount)
+		}
+	}
+
+	var errs []error
+	firstCode := 0
+	for _, shard := range shards {
+		if err := ctx.Err(); err != nil {
+			if len(errs) == 0 || !errors.Is(errs[len(errs)-1], err) {
+				errs = append(errs, err)
+			}
+			if firstCode == 0 {
+				firstCode = 1
+			}
+			break
+		}
+		code, err := s.Check(ctx, shard, subsetCount, extraArgs)
+		if err != nil {
+			errs = append(errs, err)
+			if firstCode == 0 {
+				firstCode = nonZero(code)
+			}
+		}
+	}
+	return firstCode, errors.Join(errs...)
+}
+
+// Mirror runs one named mirror target, or all enabled mirror targets in parallel when targetName is empty.
+func (s *Service) Mirror(ctx context.Context, targetName string) (int, error) {
+	if targetName != "" {
+		m, ok := s.cfg.Mirrors[targetName]
+		if !ok {
+			return 1, fmt.Errorf("unknown mirror target %q", targetName)
+		}
+		if !m.Enabled {
+			return 1, fmt.Errorf("mirror target %q is disabled", targetName)
+		}
+		return s.runOneMirror(ctx, targetName, m)
+	}
+
+	names := s.enabledMirrorNames()
+	if len(names) == 0 {
+		return 0, nil
+	}
+
+	type result struct {
+		code int
+		err  error
+	}
+	results := make([]result, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
+		wg.Add(1)
+		go func(idx int, mirrorName string) {
+			defer wg.Done()
+			c, e := s.runOneMirror(ctx, mirrorName, s.cfg.Mirrors[mirrorName])
+			results[idx] = result{code: c, err: e}
+		}(i, name)
+	}
+	wg.Wait()
+
+	var errs []error
+	firstCode := 0
+	for _, r := range results {
+		if r.err != nil {
+			errs = append(errs, r.err)
+			if firstCode == 0 {
+				firstCode = nonZero(r.code)
+			}
+		}
+	}
+	return firstCode, errors.Join(errs...)
+}
+
+func (s *Service) runOneMirror(ctx context.Context, name string, m config.MirrorConfig) (int, error) {
+	opName := "mirror_" + name
+	extra := []lockSpec{{name: repoMaintenanceLock, exclusive: false}}
+	return s.runWrappedWithLocks(ctx, opName, extra, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+		if !s.cfg.Repository.AllowInsecureSecretPerms && m.ConfigFile != "" {
+			if err := config.CheckSecretFilePerm(m.ConfigFile); err != nil {
+				_, _ = fmt.Fprintf(stderr, "ERROR: mirror %q config permissions failed: %v\n", name, err)
+				return 1, err
+			}
+		}
+		code, err := mirror.Run(ctx, s.runner, m, s.sleep, stdout, stderr)
+		if err == nil && code != 0 {
+			err = fmt.Errorf("mirror %q exited with code %d", name, code)
+		}
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "ERROR: mirror %q failed (exit %d): %v\n", name, nonZero(code), err)
+			return nonZero(code), err
+		}
+		return 0, nil
+	})
+}
+
+// Daily runs backup, forget with chown, and parallel check and mirror tasks under an exclusive daily lock.
+func (s *Service) Daily(ctx context.Context) (code int, retErr error) {
+	release, err := s.locker.Acquire(ctx, dailyLock, s.cfg.Runtime.LockTimeout.Duration)
+	if err != nil {
+		exitCode := 1
+		if errors.Is(err, lock.ErrTimeout) {
+			exitCode = ExitCodeLockTimeout
+		}
+		if s.consoleErr != nil {
+			_, _ = fmt.Fprintf(s.consoleErr, "ERROR: lock for %s failed: %v\n", dailyLock, err)
+		}
+		s.pushMetricBestEffort("restic_status", float64(exitCode), map[string]string{"operation": dailyLock}, s.consoleErr)
+		return exitCode, err
+	}
+	defer func() {
+		if rErr := release(); rErr != nil {
+			if s.consoleErr != nil {
+				_, _ = fmt.Fprintf(s.consoleErr, "ERROR: release lock for %s failed: %v\n", dailyLock, rErr)
+			}
+			if retErr == nil {
+				retErr = rErr
+				code = nonZero(code)
+			}
+		}
+	}()
+
+	var errs []error
+	firstCode := 0
+	record := func(stepCode int, stepErr error) {
+		if stepErr != nil {
+			errs = append(errs, stepErr)
+			if firstCode == 0 {
+				firstCode = nonZero(stepCode)
+			}
+		}
+	}
+	recordCtxErr := func(ctxErr error) {
+		if ctxErr == nil {
+			return
+		}
+		for _, existing := range errs {
+			if errors.Is(existing, ctxErr) {
+				return
+			}
+		}
+		record(1, ctxErr)
+	}
+
+	if len(s.cfg.Backup.Targets) > 0 {
+		bCode, bErr := s.Backup(ctx, "")
+		record(bCode, bErr)
+		if err := ctx.Err(); err != nil {
+			recordCtxErr(err)
+			return firstCode, errors.Join(errs...)
+		}
+	}
+
+	fCode, fErr := s.Forget(ctx)
+	record(fCode, fErr)
+	if err := ctx.Err(); err != nil {
+		recordCtxErr(err)
+		return firstCode, errors.Join(errs...)
+	}
+
+	// Do not start check or mirrors when forget timed out on a lock or chown failed.
+	if errors.Is(fErr, lock.ErrTimeout) || errors.Is(fErr, errMaintenanceChown) {
+		if s.consoleErr != nil {
+			_, _ = fmt.Fprintf(s.consoleErr, "ERROR: skip check and mirrors after forget lock timeout or chown failure\n")
+		}
+		return firstCode, errors.Join(errs...)
+	}
+
+	mirrorNames := s.enabledMirrorNames()
+	type taskRes struct {
+		code int
+		err  error
+	}
+	results := make([]taskRes, 1+len(mirrorNames))
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		c, e := s.Check(ctx, 0, 0, nil)
+		results[0] = taskRes{code: c, err: e}
+	}()
+
+	for i, name := range mirrorNames {
+		wg.Add(1)
+		go func(idx int, mirrorName string) {
+			defer wg.Done()
+			c, e := s.runOneMirror(ctx, mirrorName, s.cfg.Mirrors[mirrorName])
+			results[idx] = taskRes{code: c, err: e}
+		}(i+1, name)
+	}
+	wg.Wait()
+
+	for _, r := range results {
+		record(r.code, r.err)
+	}
+	return firstCode, errors.Join(errs...)
+}
+
+// ExportMetrics pushes per-host latest snapshot timestamps and current lock count to metrics.
+func (s *Service) ExportMetrics(ctx context.Context) (int, error) {
+	const opName = "last-snap-export"
+	return s.runWrapped(ctx, opName, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+		now := s.now()
+		_, _ = fmt.Fprintf(stdout, "Starting last snapshot export %s (%d)\n", now.Format(time.RFC3339), now.Unix())
+
+		rawSnaps, err := s.restic.ListSnapshotsJSON(ctx, stderr)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 1, err
+		}
+
+		maxAgeDays := s.cfg.Maintenance.MetricsExport.EffectiveMaxSnapshotAgeDays()
+		maxAge := time.Duration(maxAgeDays) * 24 * time.Hour
+		kept, skipped, err := restic.ParseLatestSnapshots(rawSnaps, now, maxAge)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 1, err
+		}
+
+		for _, sk := range skipped {
+			_, _ = fmt.Fprintf(stdout, "Skip export for %s (%s): older than %d days\n",
+				sk.Hostname, sk.Time.Format(time.RFC3339), maxAgeDays)
+		}
+
+		var errs []error
+		for _, hs := range kept {
+			if err := ctx.Err(); err != nil {
+				_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", err)
+				errs = append(errs, err)
+				return 1, errors.Join(errs...)
+			}
+			ts := hs.Time.Unix()
+			_, _ = fmt.Fprintf(stdout, "Host %s=%d (%s)\n", hs.Hostname, ts, hs.Time.Format(time.RFC3339))
+			if pErr := s.metrics.Push(ctx, "restic_last_snap", float64(ts), map[string]string{
+				"host":      hs.Hostname,
+				"operation": opName,
+			}); pErr != nil {
+				_, _ = fmt.Fprintf(stderr, "ERROR: push restic_last_snap for %s: %v\n", hs.Hostname, pErr)
+				errs = append(errs, pErr)
+			}
+		}
+
+		if err := ctx.Err(); err != nil {
+			_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			errs = append(errs, err)
+			return 1, errors.Join(errs...)
+		}
+
+		lockIDs, err := s.restic.ListLockIDs(ctx, stderr)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			errs = append(errs, err)
+			return 1, errors.Join(errs...)
+		}
+
+		_, _ = fmt.Fprintf(stdout, "Lock count = %d\n", len(lockIDs))
+		if pErr := s.metrics.Push(ctx, "restic_lock_count", float64(len(lockIDs)), map[string]string{
+			"operation": opName,
+		}); pErr != nil {
+			_, _ = fmt.Fprintf(stderr, "ERROR: push restic_lock_count: %v\n", pErr)
+			errs = append(errs, pErr)
+		}
+
+		if len(errs) > 0 {
+			return 1, errors.Join(errs...)
+		}
+		return 0, nil
+	})
+}
+
+// UnlockStale inspects repository locks and unlocks locks that exceed configured age limits.
+func (s *Service) UnlockStale(ctx context.Context) (int, error) {
+	const opName = "rm_stale_locks"
+	return s.runWrapped(ctx, opName, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+		ids, err := s.restic.ListLockIDs(ctx, stderr)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 1, err
+		}
+
+		now := s.now()
+		var locks []restic.LockInfo
+		var inspectErrs []error
+		for _, id := range ids {
+			if err := ctx.Err(); err != nil {
+				_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", err)
+				return 1, err
+			}
+			info, iErr := s.restic.InspectLock(ctx, id, stderr)
+			if iErr != nil {
+				if err := ctx.Err(); err != nil {
+					_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", err)
+					return 1, err
+				}
+				_, _ = fmt.Fprintf(stderr, "WARNING: inspect lock %s failed: %v\n", id, iErr)
+				inspectErrs = append(inspectErrs, iErr)
+				continue
+			}
+			ageHours := int(now.Sub(info.Time).Hours())
+			_, _ = fmt.Fprintf(stdout, "Check lock %s from %s: exclusive=%t time=%s age=%dh\n",
+				info.ID, info.Hostname, info.Exclusive, info.Time.Format(time.RFC3339), ageHours)
+			locks = append(locks, info)
+		}
+
+		if len(ids) > 0 && len(locks) == 0 && len(inspectErrs) > 0 {
+			return 1, errors.Join(inspectErrs...)
+		}
+
+		stale := restic.EvaluateStaleLocks(
+			locks,
+			now,
+			s.cfg.Maintenance.StaleLocks.ExclusiveMaxAge.Duration,
+			s.cfg.Maintenance.StaleLocks.SharedMaxAge.Duration,
+		)
+		if len(stale) == 0 {
+			_, _ = fmt.Fprintln(stdout, "No stale locks")
+			s.pushMetricBestEffort("restic_stale_locks_unlocked", 0, map[string]string{"operation": opName}, stderr)
+			return 0, nil
+		}
+
+		for _, sl := range stale {
+			_, _ = fmt.Fprintf(stdout, "Stale lock found: %s from %s (exclusive=%t, age=%s)\n",
+				sl.Lock.ID, sl.Lock.Hostname, sl.Lock.Exclusive, sl.Age.Truncate(time.Minute))
+		}
+
+		code, err := s.restic.Unlock(ctx, stdout, stderr)
+		if err == nil && code != 0 {
+			err = fmt.Errorf("restic unlock exited with code %d", code)
+		}
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "ERROR: restic unlock failed (exit %d): %v\n", nonZero(code), err)
+			return nonZero(code), err
+		}
+
+		s.pushMetricBestEffort("restic_stale_locks_unlocked", float64(len(stale)), map[string]string{"operation": opName}, stderr)
+		if s.cfg.Maintenance.StaleLocks.ExitNonZeroOnUnlock {
+			return 1, nil
+		}
+		return 0, nil
+	})
+}
+
+// ResticPassthrough runs restic interactively with configured credentials and global flags.
+func (s *Service) ResticPassthrough(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	return s.restic.Run(ctx, args, stdin, stdout, stderr)
+}
+
+func (s *Service) enabledMirrorNames() []string {
+	var names []string
+	for name, m := range s.cfg.Mirrors {
+		if m.Enabled {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+func defaultShard(now time.Time, subsetCount int) int {
+	if subsetCount == 7 {
+		return isoWeekday(now)
+	}
+	day := now.UTC().Unix() / 86400
+	mod := day % int64(subsetCount)
+	if mod < 0 {
+		mod += int64(subsetCount)
+	}
+	return int(mod) + 1
+}
+
+func isoWeekday(t time.Time) int {
+	wd := int(t.Weekday())
+	if wd == 0 {
+		return 7
+	}
+	return wd
+}
+
+func nonZero(code int) int {
+	if code == 0 {
+		return 1
+	}
+	return code
+}

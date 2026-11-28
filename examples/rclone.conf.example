@@ -1,0 +1,25 @@
+# Example rclone configuration for offsite cloud mirrors.
+# Store this file at /etc/restic/secrets/rclone.conf with mode 0600.
+#
+# TLS verification notes:
+# - rclone ignores no_check_certificate inside remote sections.
+# - To verify a private CA, set ca_cert_file under [mirrors.cloud] in config.toml.
+#   Alternatively, install the CA certificate in the OS trust store.
+# - For a co-located MinIO instance on loopback, you can use http://127.0.0.1:9000.
+
+[local-minio]
+type = s3
+provider = Minio
+env_auth = false
+access_key_id = REPLACE_WITH_LOCAL_ACCESS_KEY
+secret_access_key = REPLACE_WITH_LOCAL_SECRET_KEY
+region = other-v4-signature
+endpoint = https://127.0.0.1:9000
+acl = private
+
+[cloud-s3]
+type = s3
+provider = IDrive
+access_key_id = REPLACE_WITH_CLOUD_ACCESS_KEY
+secret_access_key = REPLACE_WITH_CLOUD_SECRET_KEY
+endpoint = s3.example-cloud.com

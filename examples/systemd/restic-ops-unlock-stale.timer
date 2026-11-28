@@ -1,0 +1,9 @@
+[Unit]
+Description=Check and unlock stale restic locks every 30 minutes
+
+[Timer]
+OnCalendar=*:0/30
+AccuracySec=1m
+
+[Install]
+WantedBy=timers.target

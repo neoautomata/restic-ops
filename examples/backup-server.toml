@@ -1,0 +1,170 @@
+# Central backup server configuration for restic-ops (for example, TrueNAS).
+# Runs host backups, retention pruning, sharded checks, lock unlocks, and metrics export.
+# Enable optional NAS profiles, router hooks, ownership updates, and mirrors below.
+
+[repository]
+restic_binary = "/usr/bin/restic"
+uri_file = "/etc/restic/secrets/repo"
+password_file = "/etc/restic/secrets/repo_pass"
+# Uncomment for S3 or MinIO repositories:
+# s3_access_key_file = "/etc/restic/secrets/access_key"
+# s3_secret_key_file = "/etc/restic/secrets/secret_key"
+# Set ca_cert_file instead of insecure_tls when you use a private CA.
+# ca_cert_file = "/etc/restic/ca.pem"
+insecure_tls = false
+auto_update = false
+auto_update_fail_backup = false
+
+[runtime]
+log_dir = "/var/log/restic"
+lock_dir = "/run/lock/restic-ops"
+dropin_dir = "/etc/restic/conf.d"
+lock_timeout = "30m"
+
+[telemetry.metrics]
+enabled = false
+endpoint = "https://vmetrics.example.internal/api/v1/import/prometheus"
+# ca_cert_file = "/etc/restic/ca.pem"
+insecure_tls = false
+timeout = "10s"
+
+[telemetry.logs]
+enabled = false
+endpoint = "https://vlogs.example.internal/insert/jsonline"
+# ca_cert_file = "/etc/restic/ca.pem"
+insecure_tls = false
+timeout = "10s"
+batch_size = 50
+flush_interval = "2s"
+
+[backup]
+one_file_system = true
+exclude_caches = true
+targets = [
+  "/etc",
+  "/home",
+  "/root",
+  "/var/local",
+  "/var/spool/cron/crontabs",
+]
+excludes = [
+  "**/.cache/**",
+  "**/cache/**",
+  "**/Cache/**",
+  "**/.Trash/**",
+  "**/.local/share/Trash/**",
+  "**/Trash/**",
+  "/tmp/**",
+  "/var/tmp/**",
+  "/var/cache/**",
+  "**/*.crdownload",
+  "**/*.part",
+  "**/*.tmp",
+  "**/lost+found",
+  "**/.hist.d/**",
+  "**/node_modules/**",
+  "**/__pycache__/**",
+  "/usr/local/go/**",
+  "**/Downloads/**",
+  "**/virtualbox vms/**",
+  "**/VirtualBox VMs/**",
+]
+
+# Uncomment to add a NAS profile. Run it with: restic-ops backup --profile nas
+# [backup.profiles.nas]
+# one_file_system = true
+# exclude_caches = true
+# host_override = "nas"
+# run_hooks = false
+# targets = [
+#   "/mnt/nas/backups",
+#   "/mnt/nas/documents",
+#   "/mnt/nas/photos",
+#   "/mnt/nas/shared",
+# ]
+# excludes = [
+#   "**/.cache/**",
+#   "**/cache/**",
+#   "**/.Trash/**",
+#   "**/Trash/**",
+#   "**/Downloads/**",
+#   "**/virtualbox vms/**",
+#   "**/VirtualBox VMs/**",
+#   "**/*.crdownload",
+#   "**/*.part",
+#   "**/*.tmp",
+#   "**/Thumbs.db",
+#   "**/.DS_Store",
+# ]
+#
+# [backup.profiles.nas.post_chown]
+# enabled = true
+# path = "/mnt/nas/s3/restic"
+# uid = 473
+# gid = -1
+
+[hooks.opnsense]
+enabled = false
+host = "router.example.internal"
+key_file = "/etc/restic/secrets/opnsense_key"
+secret_file = "/etc/restic/secrets/opnsense_secret"
+backup_dir = "/var/local/opnsense"
+file_prefix = "opnsense-router-config-"
+retention_days = 30
+# ca_cert_file = "/etc/restic/ca.pem"
+insecure_tls = false
+
+[maintenance.forget]
+prune = true
+keep_hourly = 6
+keep_daily = 6
+keep_weekly = 7
+keep_monthly = 15
+keep_yearly = 24
+keep_tags = ["indef"]
+
+[maintenance.check]
+subset_count = 7
+
+# Runs after forget and before check and offsite mirrors start.
+[maintenance.chown]
+enabled = false
+path = "/mnt/nas/s3/restic"
+uid = 473
+gid = -1
+
+[maintenance.stale_locks]
+exclusive_max_age = "4h"
+shared_max_age = "8h"
+exit_nonzero_on_unlock = false
+
+[maintenance.metrics_export]
+max_snapshot_age_days = 60
+
+[mirrors.cloud]
+enabled = false
+type = "rclone"
+binary = "/usr/bin/rclone"
+config_file = "/etc/restic/secrets/rclone.conf"
+source = "local-minio:restic"
+destination = "cloud-s3:restic-backups"
+transfers = 32
+delete_during = true
+fast_list = true
+cleanup = true
+# Trust private CAs with ca_cert_file or the OS trust store instead of insecure_tls.
+# ca_cert_file = "/etc/restic/ca.pem"
+insecure_tls = false
+
+[mirrors.offsite_minio]
+enabled = false
+type = "mc"
+binary = "/usr/local/bin/mc"
+source = "local-minio/restic"
+destination = "offsite-minio/restic"
+remove = true
+overwrite = true
+max_attempts = 5
+retry_delay = "5s"
+# Install private CA certificates in ~/.mc/certs/CAs/ or the OS trust store.
+insecure_tls = false

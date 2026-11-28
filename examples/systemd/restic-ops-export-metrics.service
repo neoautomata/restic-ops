@@ -1,0 +1,15 @@
+[Unit]
+Description=Export snapshot timestamps and lock count for restic
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/restic-ops --config /etc/restic/config.toml --quiet export-metrics
+TimeoutStartSec=5m
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+CacheDirectory=restic-ops
+Environment=RESTIC_CACHE_DIR=/var/cache/restic-ops

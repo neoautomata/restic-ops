@@ -1,0 +1,17 @@
+# Example root crontab for a backup server (alternative to systemd timers).
+# restic-ops manages OS locks, local logs, and telemetry for every command.
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# Run daily pipeline: backup, forget with chown, then parallel check and mirrors.
+47 2 * * * /usr/local/bin/restic-ops --config /etc/restic/config.toml --quiet daily
+
+# Run NAS backup profile three times daily (00:09, 12:09, 18:09).
+# Uncomment this line after you enable [backup.profiles.nas] in config.toml.
+# 9 0,12,18 * * * /usr/local/bin/restic-ops --config /etc/restic/config.toml --quiet backup --profile nas
+
+# Export latest snapshot timestamps and lock count every 2 minutes.
+*/2 * * * * /usr/local/bin/restic-ops --config /etc/restic/config.toml --quiet export-metrics
+
+# Check and unlock stale repository locks every 30 minutes.
+*/30 * * * * /usr/local/bin/restic-ops --config /etc/restic/config.toml --quiet unlock-stale

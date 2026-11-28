@@ -1,0 +1,84 @@
+# Proxmox VE host configuration for restic-ops.
+# Runs SQLite cluster database dumps and VM configuration exports before backup.
+
+[repository]
+restic_binary = "/usr/bin/restic"
+uri_file = "/etc/restic/secrets/repo"
+password_file = "/etc/restic/secrets/repo_pass"
+# Uncomment for S3 or MinIO repositories:
+# s3_access_key_file = "/etc/restic/secrets/access_key"
+# s3_secret_key_file = "/etc/restic/secrets/secret_key"
+# Set ca_cert_file instead of insecure_tls when you use a private CA.
+# ca_cert_file = "/etc/restic/ca.pem"
+insecure_tls = false
+auto_update = false
+auto_update_fail_backup = false
+
+[runtime]
+log_dir = "/var/log/restic"
+lock_dir = "/run/lock/restic-ops"
+dropin_dir = "/etc/restic/conf.d"
+lock_timeout = "30m"
+
+[telemetry.metrics]
+enabled = false
+endpoint = "https://vmetrics.example.internal/api/v1/import/prometheus"
+# ca_cert_file = "/etc/restic/ca.pem"
+insecure_tls = false
+timeout = "10s"
+
+[telemetry.logs]
+enabled = false
+endpoint = "https://vlogs.example.internal/insert/jsonline"
+# ca_cert_file = "/etc/restic/ca.pem"
+insecure_tls = false
+timeout = "10s"
+batch_size = 50
+flush_interval = "2s"
+
+[backup]
+one_file_system = true
+exclude_caches = true
+targets = [
+  "/etc",
+  "/home",
+  "/root",
+  "/usr/local",
+  "/var/lib/pve",
+  "/var/lib/pve-cluster",
+  "/var/lib/pve-firewall",
+  "/var/lib/pve-manager",
+  "/var/local",
+  "/var/spool/cron",
+]
+excludes = [
+  "**/.cache/**",
+  "**/cache/**",
+  "**/Cache/**",
+  "**/.Trash/**",
+  "**/.local/share/Trash/**",
+  "**/Trash/**",
+  "/tmp/**",
+  "/var/tmp/**",
+  "/var/cache/**",
+  "**/*.crdownload",
+  "**/*.part",
+  "**/*.tmp",
+  "**/lost+found",
+  "**/.hist.d/**",
+  "**/node_modules/**",
+  "**/__pycache__/**",
+  "/usr/local/go/**",
+  "**/Downloads/**",
+  "**/virtualbox vms/**",
+  "**/VirtualBox VMs/**",
+]
+
+[hooks.proxmox]
+enabled = true
+config_db = "/var/lib/pve-cluster/config.db"
+backup_dir = "/var/local/pve_backups"
+retention_days = 30
+dump_vm_configs = true
+sqlite_binary = "/usr/bin/sqlite3"
+qm_binary = "/usr/sbin/qm"

@@ -1,0 +1,13 @@
+[Unit]
+Description=Run daily server pipeline with restic-ops (backup, forget, chown, check, mirrors)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/restic-ops --config /etc/restic/config.toml --quiet daily
+KillMode=mixed
+TimeoutStopSec=6m
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

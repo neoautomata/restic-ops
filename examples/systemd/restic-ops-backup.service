@@ -1,0 +1,13 @@
+[Unit]
+Description=Run host backup with restic-ops
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/restic-ops --config /etc/restic/config.toml --quiet backup
+KillMode=mixed
+TimeoutStopSec=6m
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

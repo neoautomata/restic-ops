@@ -1,0 +1,209 @@
+package restic
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"path/filepath"
+	"strings"
+
+	"github.com/neoautomata/restic-ops/internal/config"
+	"github.com/neoautomata/restic-ops/internal/runner"
+)
+
+var resticUnsetEnv = []string{
+	"RESTIC_REPOSITORY",
+	"RESTIC_REPOSITORY_FILE",
+	"RESTIC_PASSWORD",
+	"RESTIC_PASSWORD_FILE",
+	"RESTIC_PASSWORD_COMMAND",
+	"RESTIC_CACERT",
+	"RESTIC_TLS_CLIENT_CERT",
+	"AWS_ACCESS_KEY_ID",
+	"AWS_SECRET_ACCESS_KEY",
+	"AWS_SESSION_TOKEN",
+	"AWS_PROFILE",
+	"AWS_SHARED_CREDENTIALS_FILE",
+	"AWS_CONFIG_FILE",
+	"AWS_ENDPOINT_URL",
+}
+
+func unsetEnvCopy() []string {
+	return append([]string(nil), resticUnsetEnv...)
+}
+
+// Client runs restic with configured credentials and repository settings.
+type Client struct {
+	repo   config.RepositoryConfig
+	runner runner.Runner
+}
+
+// NewClient constructs a restic Client.
+func NewClient(repo config.RepositoryConfig, r runner.Runner) *Client {
+	return &Client{
+		repo:   repo,
+		runner: r,
+	}
+}
+
+func (c *Client) loadEnv() (map[string]string, error) {
+	enforcePerm := !c.repo.AllowInsecureSecretPerms
+	if strings.TrimSpace(c.repo.PasswordFile) == "" {
+		return nil, errors.New("load repository password file: path is empty")
+	}
+	if _, err := config.ReadSecretFile(c.repo.PasswordFile, enforcePerm); err != nil {
+		return nil, fmt.Errorf("load repository password file: %w", err)
+	}
+
+	repoURI := strings.TrimSpace(c.repo.URI)
+	if repoURI == "" {
+		if strings.TrimSpace(c.repo.URIFile) == "" {
+			return nil, errors.New("load repository URI: uri and uri_file are empty")
+		}
+		rawURI, err := config.ReadSecretFile(c.repo.URIFile, enforcePerm)
+		if err != nil {
+			return nil, fmt.Errorf("load repository URI: %w", err)
+		}
+		repoURI = strings.TrimSpace(rawURI)
+		if repoURI == "" {
+			return nil, fmt.Errorf("load repository URI: secret file %q is empty", filepath.Clean(c.repo.URIFile))
+		}
+	}
+
+	env := map[string]string{
+		"RESTIC_REPOSITORY":    repoURI,
+		"RESTIC_PASSWORD_FILE": filepath.Clean(c.repo.PasswordFile),
+	}
+
+	if c.repo.S3AccessKeyFile != "" || c.repo.S3SecretKeyFile != "" {
+		if c.repo.S3AccessKeyFile == "" || c.repo.S3SecretKeyFile == "" {
+			return nil, errors.New("load S3 credentials: set both s3_access_key_file and s3_secret_key_file")
+		}
+		ak, err := config.ReadSecretFile(c.repo.S3AccessKeyFile, enforcePerm)
+		if err != nil {
+			return nil, fmt.Errorf("load S3 access key: %w", err)
+		}
+		sk, err := config.ReadSecretFile(c.repo.S3SecretKeyFile, enforcePerm)
+		if err != nil {
+			return nil, fmt.Errorf("load S3 secret key: %w", err)
+		}
+		env["AWS_ACCESS_KEY_ID"] = ak
+		env["AWS_SECRET_ACCESS_KEY"] = sk
+	}
+
+	return env, nil
+}
+
+// Run starts restic with repository TLS flags and streams stdout and stderr.
+func (c *Client) Run(ctx context.Context, subArgs []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	if c.runner == nil {
+		return 1, errors.New("restic runner is nil")
+	}
+	env, err := c.loadEnv()
+	if err != nil {
+		return 1, err
+	}
+	args := append(BuildGlobalFlags(c.repo), subArgs...)
+	return c.runner.Run(ctx, runner.CommandSpec{
+		Name:     c.repo.ResticBinary,
+		Args:     args,
+		Env:      env,
+		UnsetEnv: unsetEnvCopy(),
+		Stdin:    stdin,
+		Stdout:   stdout,
+		Stderr:   stderr,
+	})
+}
+
+// Capture runs restic and returns the captured stdout bytes.
+func (c *Client) Capture(ctx context.Context, subArgs []string, stderr io.Writer) ([]byte, int, error) {
+	var out bytes.Buffer
+	code, err := c.Run(ctx, subArgs, nil, &out, stderr)
+	return out.Bytes(), code, err
+}
+
+// ListSnapshotsJSON runs restic snapshots with JSON output grouped by host.
+func (c *Client) ListSnapshotsJSON(ctx context.Context, stderr io.Writer) ([]byte, error) {
+	out, code, err := c.Capture(ctx, []string{"--json", "snapshots", "--latest", "1", "--group-by", "host"}, stderr)
+	if err != nil {
+		return nil, fmt.Errorf("list restic snapshots: %w", err)
+	}
+	if code != 0 {
+		return nil, fmt.Errorf("list restic snapshots: restic exited with code %d", code)
+	}
+	return out, nil
+}
+
+// ListLockIDs runs restic list locks and returns parsed hexadecimal lock IDs.
+func (c *Client) ListLockIDs(ctx context.Context, stderr io.Writer) ([]string, error) {
+	out, code, err := c.Capture(ctx, []string{"--quiet", "--no-lock", "list", "locks"}, stderr)
+	if err != nil {
+		return nil, fmt.Errorf("list restic locks: %w", err)
+	}
+	if code != 0 {
+		return nil, fmt.Errorf("list restic locks: restic exited with code %d", code)
+	}
+	return ParseLockIDs(out)
+}
+
+// InspectLock runs restic cat lock for id and parses its metadata.
+func (c *Client) InspectLock(ctx context.Context, id string, stderr io.Writer) (LockInfo, error) {
+	if !isHexID(id) {
+		return LockInfo{}, fmt.Errorf("inspect lock %q: lock ID must be hexadecimal", id)
+	}
+	out, code, err := c.Capture(ctx, []string{"--no-lock", "cat", "lock", "--", id}, stderr)
+	if err != nil {
+		return LockInfo{}, fmt.Errorf("inspect lock %q: %w", id, err)
+	}
+	if code != 0 {
+		return LockInfo{}, fmt.Errorf("inspect lock %q: restic exited with code %d", id, code)
+	}
+	return ParseLockInfo(id, out)
+}
+
+// Unlock runs restic unlock without acquiring a repository lock.
+func (c *Client) Unlock(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+	return c.Run(ctx, []string{"--no-lock", "unlock"}, nil, stdout, stderr)
+}
+
+// Version runs restic version without repository credentials and returns the version token.
+func (c *Client) Version(ctx context.Context, stderr io.Writer) (string, error) {
+	if c.runner == nil {
+		return "", errors.New("restic runner is nil")
+	}
+	var out bytes.Buffer
+	code, err := c.runner.Run(ctx, runner.CommandSpec{
+		Name:     c.repo.ResticBinary,
+		Args:     []string{"version"},
+		UnsetEnv: unsetEnvCopy(),
+		Stdout:   &out,
+		Stderr:   stderr,
+	})
+	if err != nil {
+		return "", fmt.Errorf("query restic version (exit %d): %w", code, err)
+	}
+	if code != 0 {
+		return "", fmt.Errorf("query restic version: restic exited with code %d", code)
+	}
+	ver := ParseVersion(out.Bytes())
+	if ver == "" {
+		return "", errors.New("parse restic version: invalid version output")
+	}
+	return ver, nil
+}
+
+// SelfUpdate runs restic self-update to update the restic binary.
+func (c *Client) SelfUpdate(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+	if c.runner == nil {
+		return 1, errors.New("restic runner is nil")
+	}
+	return c.runner.Run(ctx, runner.CommandSpec{
+		Name:     c.repo.ResticBinary,
+		Args:     []string{"self-update"},
+		UnsetEnv: unsetEnvCopy(),
+		Stdout:   stdout,
+		Stderr:   stderr,
+	})
+}

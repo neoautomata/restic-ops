@@ -1,0 +1,99 @@
+# Windows client configuration for restic-ops.
+# Save this file at C:\restic\config.toml.
+# Restrict C:\restic\secrets\ ACLs to SYSTEM and Administrators with install.ps1.
+
+[repository]
+restic_binary = 'C:\restic\restic.exe'
+uri_file = 'C:\restic\secrets\repo'
+password_file = 'C:\restic\secrets\repo_pass'
+# Uncomment for S3 or MinIO repositories:
+# s3_access_key_file = 'C:\restic\secrets\access_key'
+# s3_secret_key_file = 'C:\restic\secrets\secret_key'
+# Set ca_cert_file instead of insecure_tls when you use a private CA.
+# ca_cert_file = 'C:\restic\ca.pem'
+insecure_tls = false
+# Set auto_update to true to run `restic self-update` before each backup.
+auto_update = false
+auto_update_fail_backup = false
+
+[runtime]
+log_dir = 'C:\restic\logs'
+lock_dir = 'C:\restic\locks'
+dropin_dir = 'C:\restic\conf.d'
+lock_timeout = "30m"
+
+[telemetry.metrics]
+enabled = false
+endpoint = "https://vmetrics.example.internal/api/v1/import/prometheus"
+# ca_cert_file = 'C:\restic\ca.pem'
+insecure_tls = false
+timeout = "10s"
+
+[telemetry.logs]
+enabled = false
+endpoint = "https://vlogs.example.internal/insert/jsonline"
+# ca_cert_file = 'C:\restic\ca.pem'
+insecure_tls = false
+timeout = "10s"
+batch_size = 50
+flush_interval = "2s"
+
+[backup]
+one_file_system = false
+# Enable VSS when running as NT AUTHORITY\SYSTEM to read locked files.
+use_vss = true
+# Skip directories that contain a CACHEDIR.TAG file.
+exclude_caches = true
+# Match exclude patterns without case sensitivity on Windows (--iexclude).
+exclude_case_insensitive = true
+targets = [
+  'C:\Users',
+  'C:\restic\config.toml',
+]
+excludes = [
+  # Windows virtual memory, recycle bin, and OS upgrade staging
+  'C:\pagefile.sys',
+  'C:\swapfile.sys',
+  'C:\hiberfil.sys',
+  '**\$Recycle.Bin\**',
+  '**\System Volume Information\**',
+  'C:\Recovery\**',
+  'C:\Windows.old\**',
+  'C:\$WINDOWS.~BT\**',
+  'C:\$WinREAgent\**',
+  'C:\Windows\Temp\**',
+  'C:\Windows\WinSxS\Temp\**',
+  'C:\PerfLogs\**',
+
+  # User AppData temp folders, caches, and crash dumps
+  '**\AppData\Local\Temp\**',
+  '**\AppData\LocalLow\Temp\**',
+  '**\AppData\Local\Microsoft\Windows\INetCache\**',
+  '**\AppData\Local\Microsoft\Windows\WebCache\**',
+  '**\AppData\Local\Packages\**\TempState\**',
+  '**\AppData\Local\Packages\**\AC\INetCache\**',
+  '**\AppData\Local\Package Cache\**',
+  '**\AppData\Local\Diagnostics\**',
+  '**\AppData\Local\CrashDumps\**',
+
+  # Browser and cloud-drive local caches
+  '**\AppData\Local\Google\Chrome\User Data\*\Cache\**',
+  '**\AppData\Local\Google\Chrome\User Data\*\Code Cache\**',
+  '**\AppData\Local\Microsoft\Edge\User Data\*\Cache\**',
+  '**\AppData\Local\Mozilla\Firefox\Profiles\*\cache2\**',
+  '**\AppData\Local\Google\DriveFS\**',
+  '**\OneDriveTemp\**',
+
+  # Registry hives, temporary files, downloads, and VM artifacts
+  '**\NTUSER.DAT*',
+  '**\UsrClass.dat*',
+  '**\Downloads\**',
+  '**\VirtualBox VMs\**',
+  '**\node_modules\**',
+  '**\__pycache__\**',
+  '**\*.crdownload',
+  '**\*.tmp',
+  '**\*.temp',
+  '**\Thumbs.db',
+  '**\desktop.ini',
+]

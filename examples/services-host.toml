@@ -1,0 +1,110 @@
+# Container and database services host configuration for restic-ops.
+# Enable optional hooks below to snapshot SQLite, VictoriaMetrics, and VictoriaLogs.
+
+[repository]
+restic_binary = "/usr/bin/restic"
+uri_file = "/etc/restic/secrets/repo"
+password_file = "/etc/restic/secrets/repo_pass"
+# Uncomment for S3 or MinIO repositories:
+# s3_access_key_file = "/etc/restic/secrets/access_key"
+# s3_secret_key_file = "/etc/restic/secrets/secret_key"
+# Set ca_cert_file instead of insecure_tls when you use a private CA.
+# ca_cert_file = "/etc/restic/ca.pem"
+insecure_tls = false
+auto_update = false
+auto_update_fail_backup = false
+
+[runtime]
+log_dir = "/var/log/restic"
+lock_dir = "/run/lock/restic-ops"
+dropin_dir = "/etc/restic/conf.d"
+lock_timeout = "30m"
+
+[telemetry.metrics]
+enabled = false
+endpoint = "https://vmetrics.example.internal/api/v1/import/prometheus"
+# ca_cert_file = "/etc/restic/ca.pem"
+insecure_tls = false
+timeout = "10s"
+
+[telemetry.logs]
+enabled = false
+endpoint = "https://vlogs.example.internal/insert/jsonline"
+# ca_cert_file = "/etc/restic/ca.pem"
+insecure_tls = false
+timeout = "10s"
+batch_size = 50
+flush_interval = "2s"
+
+[backup]
+one_file_system = true
+exclude_caches = true
+targets = [
+  "/etc",
+  "/home",
+  "/opt/quadlet_data",
+  "/root",
+  "/usr/local",
+  "/var/docker",
+  "/var/lib/docker/volumes/*_*",
+  "/var/local",
+  "/var/spool/cron",
+]
+excludes = [
+  "**/.cache/**",
+  "**/cache/**",
+  "**/Cache/**",
+  "**/Cache_Data/**",
+  "**/.Trash/**",
+  "**/.local/share/Trash/**",
+  "**/Trash/**",
+  "/tmp/**",
+  "/var/tmp/**",
+  "/var/cache/**",
+  "**/*.crdownload",
+  "**/*.part",
+  "**/*.tmp",
+  "**/lost+found",
+  "**/.hist.d/**",
+  "**/node_modules/**",
+  "**/__pycache__/**",
+  "**/.venv/**",
+  "**/venv/**",
+  "/usr/local/go/**",
+  "**/Downloads/**",
+  "**/virtualbox vms/**",
+  "**/VirtualBox VMs/**",
+]
+
+# Uncomment and edit for each host-specific SQLite database:
+# [[hooks.sqlite]]
+# name = "vaultwarden"
+# source_db = "/opt/quadlet_data/vw/data/db.sqlite3"
+# backup_dir = "/opt/quadlet_data/vw/data"
+# file_prefix = "backup-"
+# file_suffix = ".sqlite3"
+# retention_days = 10
+# sqlite_binary = "/usr/bin/sqlite3"
+
+[hooks.victoriametrics]
+enabled = false
+endpoint = "http://127.0.0.1:8428"
+# Set podman_container to call the loopback endpoint inside a container.
+# Leave podman_container empty to call endpoint directly from the host.
+podman_container = "vmetrics-db"
+podman_binary = "podman"
+# Direct HTTP mode supports ca_cert_file and insecure_tls only when podman_container is empty.
+# ca_cert_file = "/etc/restic/ca.pem"
+insecure_tls = false
+
+[hooks.victorialogs]
+enabled = false
+endpoint = "http://127.0.0.1:9428"
+# Set podman_pod to call the loopback endpoint inside a pod via helper_image.
+# Leave podman_pod empty to call endpoint directly from the host.
+podman_pod = "vmetrics"
+helper_image = "alpine"
+podman_binary = "podman"
+# Direct HTTP mode supports ca_cert_file and insecure_tls only when podman_pod is empty.
+# ca_cert_file = "/etc/restic/ca.pem"
+insecure_tls = false

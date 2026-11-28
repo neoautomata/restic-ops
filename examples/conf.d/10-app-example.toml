@@ -1,0 +1,30 @@
+# Example drop-in file for an application or external service.
+# Install as root at /etc/restic/conf.d/10-myapp.toml with mode 0644.
+# On Windows, install at C:\restic\conf.d\10-myapp.toml.
+#
+# Non-root users and setup scripts can check this file without root access:
+#   restic-ops inspect --has-target /var/lib/myapp --has-hook myapp-snap --has-hook myapp-unsnap
+
+[backup]
+targets = [
+  "/var/lib/myapp",
+]
+extra_excludes = [
+  "/var/lib/myapp/tmp/**",
+]
+
+[[hooks.sqlite]]
+name = "myapp-db"
+source_db = "/var/lib/myapp/data.sqlite3"
+backup_dir = "/var/lib/myapp/backups"
+file_prefix = "myapp-"
+file_suffix = ".sqlite3"
+retention_days = 7
+
+[[hooks.pre]]
+name = "myapp-snap"
+command = "/usr/local/bin/myapp-snap.sh"
+
+[[hooks.post]]
+name = "myapp-unsnap"
+command = "/usr/local/bin/myapp-unsnap.sh"
