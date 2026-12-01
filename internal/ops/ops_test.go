@@ -18,6 +18,7 @@ import (
 
 	"github.com/neoautomata/restic-ops/internal/config"
 	"github.com/neoautomata/restic-ops/internal/lock"
+	"github.com/neoautomata/restic-ops/internal/restic"
 	"github.com/neoautomata/restic-ops/internal/runner"
 	"github.com/neoautomata/restic-ops/internal/telemetry"
 )
@@ -165,6 +166,7 @@ hostname = "testhost"
 log_dir = "` + filepath.ToSlash(filepath.Join(dir, "logs")) + `"
 lock_dir = "` + filepath.ToSlash(filepath.Join(dir, "locks")) + `"
 lock_timeout = "5s"
+network_wait_timeout = "0s"
 
 [backup]
 targets = ["` + filepath.ToSlash(targetDir) + `"]
@@ -490,6 +492,66 @@ func TestBackupAutoUpdateFailBackupAndCancel(t *testing.T) {
 		}
 		if got := sr.snapshotEvents(); len(got) != 1 || got[0] != "fake-restic self-update" {
 			t.Fatalf("expected no commands after canceled self-update, got %v", got)
+		}
+	})
+
+	t.Run("unsupported self-update warns and skips during backup when AutoUpdateFailBackup is false", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		cfg.Repository.AutoUpdate = true
+		cfg.Repository.AutoUpdateFailBackup = false
+		metrics := &recordingMetrics{}
+		var errBuf bytes.Buffer
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				if spec.Name == "fake-restic" && len(spec.Args) > 0 {
+					switch spec.Args[0] {
+					case "self-update":
+						_, _ = spec.Stderr.Write([]byte(`unknown command "self-update" for "restic"` + "\n"))
+						return 1, errors.New("exit status 1")
+					case "version":
+						_, _ = spec.Stdout.Write([]byte("restic 0.18.0\n"))
+					}
+				}
+				return 0, nil
+			},
+		}
+		svc := NewService(Dependencies{Config: cfg, Metrics: metrics, Runner: sr, ConsoleErr: &errBuf})
+		code, err := svc.Backup(context.Background(), "")
+		if code != 0 || err != nil {
+			t.Fatalf("expected backup to succeed when self-update is unsupported, got code=%d err=%v", code, err)
+		}
+		if samples := metrics.find("restic_self_update_status"); len(samples) != 0 {
+			t.Fatalf("expected no restic_self_update_status metric when unsupported self-update is skipped, got %+v", samples)
+		}
+		if !strings.Contains(errBuf.String(), "WARNING: restic binary does not include self-update") {
+			t.Fatalf("expected unsupported self-update warning on stderr, got %q", errBuf.String())
+		}
+		if strings.Contains(errBuf.String(), "ERROR: restic self-update failed") {
+			t.Fatalf("unexpected ERROR log for skipped unsupported self-update: %q", errBuf.String())
+		}
+	})
+
+	t.Run("unsupported self-update still fails backup when AutoUpdateFailBackup is true", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		cfg.Repository.AutoUpdate = true
+		cfg.Repository.AutoUpdateFailBackup = true
+		metrics := &recordingMetrics{}
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				if spec.Name == "fake-restic" && len(spec.Args) > 0 && spec.Args[0] == "self-update" {
+					_, _ = spec.Stderr.Write([]byte(`unknown command "self-update" for "restic"` + "\n"))
+					return 1, errors.New("exit status 1")
+				}
+				return 0, nil
+			},
+		}
+		svc := NewService(Dependencies{Config: cfg, Metrics: metrics, Runner: sr})
+		code, err := svc.Backup(context.Background(), "")
+		if code != 1 || !errors.Is(err, restic.ErrSelfUpdateUnsupported) {
+			t.Fatalf("expected ErrSelfUpdateUnsupported exit 1, got code=%d err=%v", code, err)
+		}
+		if samples := metrics.find("restic_self_update_status"); len(samples) != 1 || samples[0].value != 1 {
+			t.Fatalf("expected restic_self_update_status=1, got %+v", samples)
 		}
 	})
 }
@@ -982,6 +1044,29 @@ func TestSelfUpdateSuccessFailureAndVersionWarning(t *testing.T) {
 		}
 		if got := metrics.find("restic_self_update_status"); len(got) != 1 || got[0].value != 2 {
 			t.Fatalf("expected restic_self_update_status=2, got %+v", got)
+		}
+	})
+
+	t.Run("explicit self-update fails clearly when restic lacks self-update command", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		metrics := &recordingMetrics{}
+		var errBuf bytes.Buffer
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				_, _ = spec.Stderr.Write([]byte(`unknown command "self-update" for "restic"` + "\n"))
+				return 1, errors.New("exit status 1")
+			},
+		}
+		svc := NewService(Dependencies{Config: cfg, Metrics: metrics, Runner: sr, ConsoleErr: &errBuf})
+		code, err := svc.SelfUpdate(context.Background())
+		if code != 1 || !errors.Is(err, restic.ErrSelfUpdateUnsupported) {
+			t.Fatalf("expected ErrSelfUpdateUnsupported exit 1, got code=%d err=%v", code, err)
+		}
+		if got := metrics.find("restic_self_update_status"); len(got) != 1 || got[0].value != 1 {
+			t.Fatalf("expected restic_self_update_status=1, got %+v", got)
+		}
+		if !strings.Contains(errBuf.String(), "does not include self-update") {
+			t.Fatalf("expected unsupported self-update error on stderr, got %q", errBuf.String())
 		}
 	})
 

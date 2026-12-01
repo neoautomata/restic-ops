@@ -11,3 +11,5 @@ TimeoutStopSec=6m
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
+CacheDirectory=restic-ops
+Environment=RESTIC_CACHE_DIR=/var/cache/restic-ops

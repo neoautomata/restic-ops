@@ -16,6 +16,7 @@ import (
 	"github.com/neoautomata/restic-ops/internal/restic"
 	"github.com/neoautomata/restic-ops/internal/runner"
 	"github.com/neoautomata/restic-ops/internal/telemetry"
+	"github.com/neoautomata/restic-ops/internal/tools"
 )
 
 const (
@@ -49,36 +50,40 @@ type StreamFactory func(logDir, operation string, ship telemetry.LogShipper, con
 
 // Service coordinates backup, maintenance, mirror, and telemetry operations.
 type Service struct {
-	cfg        *config.Config
-	locker     lock.Locker
-	metrics    telemetry.MetricsClient
-	logs       telemetry.LogShipper
-	runner     runner.Runner
-	restic     *restic.Client
-	hooks      *hooks.Manager
-	now        func() time.Time
-	sleep      mirror.SleepFunc
-	chown      ChownFunc
-	newStreams StreamFactory
-	consoleOut io.Writer
-	consoleErr io.Writer
+	cfg          *config.Config
+	locker       lock.Locker
+	metrics      telemetry.MetricsClient
+	logs         telemetry.LogShipper
+	runner       runner.Runner
+	restic       *restic.Client
+	hooks        *hooks.Manager
+	tools        *tools.Manager
+	now          func() time.Time
+	sleep        mirror.SleepFunc
+	networkProbe NetworkProbeFunc
+	chown        ChownFunc
+	newStreams   StreamFactory
+	consoleOut   io.Writer
+	consoleErr   io.Writer
 }
 
 // Dependencies holds injectable dependencies for Service.
 type Dependencies struct {
-	Config     *config.Config
-	Locker     lock.Locker
-	Metrics    telemetry.MetricsClient
-	Logs       telemetry.LogShipper
-	Runner     runner.Runner
-	Restic     *restic.Client
-	Hooks      *hooks.Manager
-	Now        func() time.Time
-	Sleep      mirror.SleepFunc
-	Chown      ChownFunc
-	NewStreams StreamFactory
-	ConsoleOut io.Writer
-	ConsoleErr io.Writer
+	Config       *config.Config
+	Locker       lock.Locker
+	Metrics      telemetry.MetricsClient
+	Logs         telemetry.LogShipper
+	Runner       runner.Runner
+	Restic       *restic.Client
+	Hooks        *hooks.Manager
+	Tools        *tools.Manager
+	Now          func() time.Time
+	Sleep        mirror.SleepFunc
+	NetworkProbe NetworkProbeFunc
+	Chown        ChownFunc
+	NewStreams   StreamFactory
+	ConsoleOut   io.Writer
+	ConsoleErr   io.Writer
 }
 
 // NewService constructs a Service and applies defaults for omitted dependencies.
@@ -97,7 +102,7 @@ func NewService(d Dependencies) *Service {
 	}
 	rc := d.Restic
 	if rc == nil {
-		rc = restic.NewClient(cfg.Repository, r)
+		rc = restic.NewClient(cfg.Repository, r).WithCacheDir(cfg.Runtime.CacheDir)
 	}
 	hm := d.Hooks
 	if hm == nil {
@@ -123,20 +128,31 @@ func NewService(d Dependencies) *Service {
 	if newStreams == nil {
 		newStreams = runner.NewStreamOutputs
 	}
+	probe := d.NetworkProbe
+	if probe == nil {
+		probe = defaultNetworkProbe
+	}
+	tm := d.Tools
+	if tm == nil {
+		tm = tools.NewManager(cfg.Tools.Dir, cfg.Tools.Timeout.Duration)
+		tm.Now = now
+	}
 	return &Service{
-		cfg:        cfg,
-		locker:     lk,
-		metrics:    mc,
-		logs:       ls,
-		runner:     r,
-		restic:     rc,
-		hooks:      hm,
-		now:        now,
-		sleep:      d.Sleep,
-		chown:      chownFn,
-		newStreams: newStreams,
-		consoleOut: runner.NewSyncWriter(d.ConsoleOut),
-		consoleErr: runner.NewSyncWriter(d.ConsoleErr),
+		cfg:          cfg,
+		locker:       lk,
+		metrics:      mc,
+		logs:         ls,
+		runner:       r,
+		restic:       rc,
+		hooks:        hm,
+		tools:        tm,
+		now:          now,
+		sleep:        d.Sleep,
+		networkProbe: probe,
+		chown:        chownFn,
+		newStreams:   newStreams,
+		consoleOut:   runner.NewSyncWriter(d.ConsoleOut),
+		consoleErr:   runner.NewSyncWriter(d.ConsoleErr),
 	}
 }
 
@@ -218,14 +234,15 @@ func releaseLocks(releases []lock.ReleaseFunc, operation string, errOut io.Write
 	return errors.Join(errs...)
 }
 
-func (s *Service) runWrapped(ctx context.Context, operation string, fn func(ctx context.Context, stdout, stderr io.Writer) (int, error)) (int, error) {
-	return s.runWrappedWithLocks(ctx, operation, nil, fn)
+func (s *Service) runWrapped(ctx context.Context, operation string, needRepo bool, fn func(ctx context.Context, stdout, stderr io.Writer) (int, error)) (int, error) {
+	return s.runWrappedWithLocks(ctx, operation, nil, needRepo, fn)
 }
 
 func (s *Service) runWrappedWithLocks(
 	ctx context.Context,
 	operation string,
 	extraLocks []lockSpec,
+	needRepo bool,
 	fn func(ctx context.Context, stdout, stderr io.Writer) (int, error),
 ) (code int, retErr error) {
 	// Acquire all locks before opening log files so a blocked caller never truncates active logs.
@@ -258,6 +275,9 @@ func (s *Service) runWrappedWithLocks(
 		}
 	}()
 
+	// Wait for network before opening log streams so remote log shipping does not flush while offline.
+	waitRes, waitErr := s.waitForNetwork(ctx, needRepo, s.consoleOut)
+
 	streams, err := s.newStreams(s.cfg.Runtime.LogDir, operation, s.logs, s.consoleOut, s.consoleErr)
 	if err != nil {
 		writeLogLine(s.consoleErr, "ERROR: open logs for %s failed: %v\n", operation, err)
@@ -270,11 +290,23 @@ func (s *Service) runWrappedWithLocks(
 		_ = streams.Close()
 	}()
 
-	s.pushMetricBestEffort("restic_start", float64(s.now().Unix()), labels, streams.Stderr)
+	for _, msg := range waitRes.InfoMessages {
+		writeLogLine(streams.Stdout, "%s\n", msg)
+	}
+	for _, msg := range waitRes.WarnMessages {
+		writeLogLine(streams.Stderr, "%s\n", msg)
+	}
 
-	code, retErr = fn(ctx, streams.Stdout, streams.Stderr)
-	if retErr != nil {
-		code = nonZero(code)
+	if waitErr != nil {
+		writeLogLine(streams.Stderr, "ERROR: %v\n", waitErr)
+		code, retErr = 1, waitErr
+	} else {
+		s.pushMetricBestEffort("restic_start", float64(s.now().Unix()), labels, streams.Stderr)
+
+		code, retErr = fn(ctx, streams.Stdout, streams.Stderr)
+		if retErr != nil {
+			code = nonZero(code)
+		}
 	}
 
 	// Close and flush streams before releasing locks and pushing final metrics.
@@ -308,11 +340,14 @@ func (s *Service) Backup(ctx context.Context, profileName string) (int, error) {
 	}
 
 	extra := []lockSpec{{name: repoMaintenanceLock, exclusive: false}}
-	return s.runWrappedWithLocks(ctx, eff.Operation, extra, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+	return s.runWrappedWithLocks(ctx, eff.Operation, extra, true, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
 		if err := ctx.Err(); err != nil {
 			return 1, err
 		}
-		if s.cfg.Repository.AutoUpdate {
+		if err := s.ensureManagedRestic(ctx, stdout, stderr); err != nil {
+			return 1, err
+		}
+		if s.cfg.Repository.AutoUpdate && !(s.resticManagedByTools() && s.cfg.Tools.EffectiveAutoUpdate()) {
 			writeLogLine(stdout, "[restic-ops] auto_update is active. Start restic self-update.\n")
 			upCode, upErr := s.restic.SelfUpdate(ctx, stdout, stderr)
 			if upErr != nil {
@@ -320,14 +355,18 @@ func (s *Service) Backup(ctx context.Context, profileName string) (int, error) {
 			} else if upCode != 0 {
 				upErr = fmt.Errorf("restic self-update exited with code %d", upCode)
 			}
-			s.pushMetricBestEffort("restic_self_update_status", float64(upCode), map[string]string{"operation": eff.Operation}, stderr)
-			if upErr != nil {
-				writeLogLine(stderr, "ERROR: restic self-update failed (exit %d): %v\n", upCode, upErr)
-				if ctx.Err() != nil {
-					return upCode, ctx.Err()
-				}
-				if s.cfg.Repository.AutoUpdateFailBackup {
-					return upCode, fmt.Errorf("restic self-update failed: %w", upErr)
+			if errors.Is(upErr, restic.ErrSelfUpdateUnsupported) && !s.cfg.Repository.AutoUpdateFailBackup && ctx.Err() == nil {
+				writeLogLine(stderr, "WARNING: restic binary does not include self-update. Skip auto-update and set repository.auto_update = false.\n")
+			} else {
+				s.pushMetricBestEffort("restic_self_update_status", float64(upCode), map[string]string{"operation": eff.Operation}, stderr)
+				if upErr != nil {
+					writeLogLine(stderr, "ERROR: restic self-update failed (exit %d): %v\n", upCode, upErr)
+					if ctx.Err() != nil {
+						return upCode, ctx.Err()
+					}
+					if s.cfg.Repository.AutoUpdateFailBackup {
+						return upCode, fmt.Errorf("restic self-update failed: %w", upErr)
+					}
 				}
 			}
 			if err := ctx.Err(); err != nil {
@@ -440,12 +479,23 @@ func (s *Service) Backup(ctx context.Context, profileName string) (int, error) {
 
 // SelfUpdate updates the restic binary and reports the resulting version.
 func (s *Service) SelfUpdate(ctx context.Context) (int, error) {
-	return s.runWrapped(ctx, "self-update", func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
-		code, err := s.restic.SelfUpdate(ctx, stdout, stderr)
-		if err != nil {
-			code = nonZero(code)
-		} else if code != 0 {
-			err = fmt.Errorf("restic self-update exited with code %d", code)
+	return s.runWrapped(ctx, "self-update", false, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+		var (
+			code int
+			err  error
+		)
+		if s.resticManagedByTools() {
+			err = s.ensureManagedTools(ctx, []string{"restic"}, true, true, stdout, stderr)
+			if err != nil {
+				code = 1
+			}
+		} else {
+			code, err = s.restic.SelfUpdate(ctx, stdout, stderr)
+			if err != nil {
+				code = nonZero(code)
+			} else if code != 0 {
+				err = fmt.Errorf("restic self-update exited with code %d", code)
+			}
 		}
 		s.pushMetricBestEffort("restic_self_update_status", float64(code), map[string]string{"operation": "self-update"}, stderr)
 		if err != nil {
@@ -468,7 +518,10 @@ func (s *Service) SelfUpdate(ctx context.Context) (int, error) {
 // Forget runs restic forget and optional synchronous chown under an exclusive maintenance lock.
 func (s *Service) Forget(ctx context.Context) (int, error) {
 	extra := []lockSpec{{name: repoMaintenanceLock, exclusive: true}}
-	return s.runWrappedWithLocks(ctx, "forget", extra, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+	return s.runWrappedWithLocks(ctx, "forget", extra, true, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+		if err := s.ensureManagedRestic(ctx, stdout, stderr); err != nil {
+			return 1, err
+		}
 		args := restic.BuildForgetArgs(s.cfg.Maintenance.Forget)
 		code, forgetErr := s.restic.Run(ctx, args, nil, stdout, stderr)
 		if forgetErr == nil && code != 0 {
@@ -514,7 +567,10 @@ func (s *Service) Check(ctx context.Context, subsetNum, subsetCount int, extraAr
 
 	operation := fmt.Sprintf("check_%d_of_%d", subsetNum, subsetCount)
 	extra := []lockSpec{{name: repoMaintenanceLock, exclusive: false}}
-	return s.runWrappedWithLocks(ctx, operation, extra, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+	return s.runWrappedWithLocks(ctx, operation, extra, true, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+		if err := s.ensureManagedRestic(ctx, stdout, stderr); err != nil {
+			return 1, err
+		}
 		args := restic.BuildCheckArgs(subsetNum, subsetCount, extraArgs)
 		code, err := s.restic.Run(ctx, args, nil, stdout, stderr)
 		if err == nil && code != 0 {
@@ -623,7 +679,10 @@ func (s *Service) Mirror(ctx context.Context, targetName string) (int, error) {
 func (s *Service) runOneMirror(ctx context.Context, name string, m config.MirrorConfig) (int, error) {
 	opName := "mirror_" + name
 	extra := []lockSpec{{name: repoMaintenanceLock, exclusive: false}}
-	return s.runWrappedWithLocks(ctx, opName, extra, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+	return s.runWrappedWithLocks(ctx, opName, extra, false, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+		if err := s.ensureManagedMirrorTool(ctx, m.Type, m.Binary, stdout, stderr); err != nil {
+			return 1, err
+		}
 		if !s.cfg.Repository.AllowInsecureSecretPerms && m.ConfigFile != "" {
 			if err := config.CheckSecretFilePerm(m.ConfigFile); err != nil {
 				writeLogLine(stderr, "ERROR: mirror %q has invalid config permissions: %v\n", name, err)
@@ -669,6 +728,18 @@ func (s *Service) Daily(ctx context.Context) (code int, retErr error) {
 		s.pushMetricBestEffort("restic_end", float64(s.now().Unix()), labels, s.consoleErr)
 		s.pushMetricBestEffort("restic_status", float64(code), labels, s.consoleErr)
 	}()
+
+	waitRes, waitErr := s.waitForNetwork(ctx, true, s.consoleOut)
+	for _, msg := range waitRes.InfoMessages {
+		writeLogLine(s.consoleOut, "%s\n", msg)
+	}
+	for _, msg := range waitRes.WarnMessages {
+		writeLogLine(s.consoleErr, "%s\n", msg)
+	}
+	if waitErr != nil {
+		writeLogLine(s.consoleErr, "ERROR: %v\n", waitErr)
+		return 1, waitErr
+	}
 
 	s.pushMetricBestEffort("restic_start", float64(s.now().Unix()), labels, s.consoleErr)
 
@@ -750,7 +821,10 @@ func (s *Service) Daily(ctx context.Context) (code int, retErr error) {
 // ExportMetrics pushes per-host latest snapshot timestamps and current lock count to metrics.
 func (s *Service) ExportMetrics(ctx context.Context) (int, error) {
 	const opName = "last-snap-export"
-	return s.runWrapped(ctx, opName, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+	return s.runWrapped(ctx, opName, true, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+		if err := s.ensureManagedRestic(ctx, stdout, stderr); err != nil {
+			return 1, err
+		}
 		now := s.now()
 		writeLogLine(stdout, "Starting last snapshot export %s (%d)\n", now.Format(time.RFC3339), now.Unix())
 
@@ -825,7 +899,10 @@ func (s *Service) ExportMetrics(ctx context.Context) (int, error) {
 // UnlockStale inspects repository locks and unlocks locks that exceed configured age limits.
 func (s *Service) UnlockStale(ctx context.Context) (int, error) {
 	const opName = "rm_stale_locks"
-	return s.runWrapped(ctx, opName, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+	return s.runWrapped(ctx, opName, true, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+		if err := s.ensureManagedRestic(ctx, stdout, stderr); err != nil {
+			return 1, err
+		}
 		ids, err := s.restic.ListLockIDs(ctx, stderr)
 		if err != nil {
 			writeLogLine(stderr, "ERROR: %v\n", err)
@@ -896,6 +973,12 @@ func (s *Service) UnlockStale(ctx context.Context) (int, error) {
 
 // ResticPassthrough runs restic interactively with configured credentials and global flags.
 func (s *Service) ResticPassthrough(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	if s.resticManagedByTools() {
+		// Auto-install missing managed restic on first run without triggering cooldown updates during interactive commands.
+		if err := s.ensureManagedTools(ctx, []string{"restic"}, false, false, stdout, stderr); err != nil {
+			return 1, err
+		}
+	}
 	return s.restic.Run(ctx, args, stdin, stdout, stderr)
 }
 

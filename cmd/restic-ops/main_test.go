@@ -1787,3 +1787,164 @@ func TestCompiledBinaryCLI(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateWarnsWhenAutoUpdateUnsupported(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell stub required")
+	}
+
+	dir := t.TempDir()
+	passFile := filepath.Join(dir, "pass")
+	if err := os.WriteFile(passFile, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	unsupportedRestic := writeExecutableScript(t, dir, "restic-distro", `
+if [ "${1:-}" = "self-update" ]; then
+  echo 'unknown command "self-update" for "restic"' >&2
+  exit 1
+fi
+exit 0
+`)
+	supportedRestic := writeExecutableScript(t, dir, "restic-upstream", `
+if [ "${1:-}" = "self-update" ] && [ "${2:-}" = "--help" ]; then
+  echo "Update the restic binary"
+  exit 0
+fi
+exit 0
+`)
+
+	writeCfg := func(name, resticBin string) string {
+		p := filepath.Join(dir, name)
+		body := `
+[repository]
+restic_binary = "` + filepath.ToSlash(resticBin) + `"
+uri = "local:/tmp/repo"
+password_file = "` + filepath.ToSlash(passFile) + `"
+auto_update = true
+
+[backup]
+targets = ["` + filepath.ToSlash(dir) + `"]
+`
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"--config", writeCfg("distro.toml", unsupportedRestic), "validate"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("validate failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "does not include self-update") {
+		t.Fatalf("expected self-update warning for distro binary, got stderr=%q", errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--config", writeCfg("upstream.toml", supportedRestic), "validate"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("validate failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	if strings.Contains(errBuf.String(), "does not include self-update") {
+		t.Fatalf("unexpected self-update warning for upstream binary, got stderr=%q", errBuf.String())
+	}
+}
+
+func TestToolsCommandAndValidateManagedBinaries(t *testing.T) {
+	dir := t.TempDir()
+	passFile := filepath.Join(dir, "pass")
+	if err := os.WriteFile(passFile, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	toolsDir := filepath.Join(dir, "managed-bin")
+
+	managedCfg := filepath.Join(dir, "managed.toml")
+	body := `
+[repository]
+uri = "local:/tmp/repo"
+password_file = "` + filepath.ToSlash(passFile) + `"
+
+[tools]
+managed = true
+dir = "` + filepath.ToSlash(toolsDir) + `"
+auto_update = true
+update_interval = "24h"
+
+[backup]
+targets = ["` + filepath.ToSlash(dir) + `"]
+
+[mirrors.offsite]
+enabled = true
+type = "rclone"
+source = "/tmp/repo"
+destination = "b2:bucket"
+`
+	if err := os.WriteFile(managedCfg, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Validate succeeds even before managed binaries are downloaded.
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"--config", managedCfg, "validate"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("validate failed for uninstalled managed tools: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "is not installed yet") || !strings.Contains(out.String(), "Configuration is valid") {
+		t.Fatalf("unexpected validate output: %q", out.String())
+	}
+
+	// `tools status` and `tools status --json` work without invoking upstream downloads.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--config", managedCfg, "tools", "status"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("tools status failed: code=%d err=%q", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Managed tools: true") || !strings.Contains(out.String(), "- restic: missing") || !strings.Contains(out.String(), "- rclone: missing") {
+		t.Fatalf("unexpected tools status output: %q", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--config", managedCfg, "tools", "status", "--json"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("tools status --json failed: code=%d err=%q", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"tool": "restic"`) || !strings.Contains(out.String(), `"tool": "rclone"`) {
+		t.Fatalf("unexpected tools status JSON: %q", out.String())
+	}
+
+	// Usage and invalid arguments return exit code 0 for --help and 2 for invalid options.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"tools", "--help"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("tools --help returned %d, want 0", code)
+	}
+	for _, badArgs := range [][]string{
+		{"tools"},
+		{"tools", "unknown"},
+		{"tools", "sync", "--tool", "invalid"},
+		{"tools", "update", "extra"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if code := run(badArgs, nil, &out, &errBuf); code != 2 {
+			t.Errorf("args %v returned %d, want 2 (err=%q)", badArgs, code, errBuf.String())
+		}
+	}
+
+	// `tools sync` rejects unmanaged config cleanly.
+	unmanagedCfg := filepath.Join(dir, "unmanaged.toml")
+	if err := os.WriteFile(unmanagedCfg, []byte(`
+[repository]
+uri = "local:/tmp/repo"
+password_file = "`+filepath.ToSlash(passFile)+`"
+
+[backup]
+targets = ["`+filepath.ToSlash(dir)+`"]
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--config", unmanagedCfg, "tools", "sync"}, nil, &out, &errBuf); code != 1 {
+		t.Fatalf("expected exit 1 for tools sync when unmanaged, got %d (err=%q)", code, errBuf.String())
+	}
+}

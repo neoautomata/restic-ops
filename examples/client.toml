@@ -11,15 +11,27 @@ password_file = "/etc/restic/secrets/repo_pass"
 # Set ca_cert_file instead of insecure_tls when you use a private CA.
 # ca_cert_file = "/etc/restic/ca.pem"
 insecure_tls = false
-# Set auto_update to true to run `restic self-update` before each backup.
+# Set auto_update to true only with upstream restic binaries that include self-update.
 auto_update = false
 auto_update_fail_backup = false
 
 [runtime]
 log_dir = "/var/log/restic"
 lock_dir = "/run/lock/restic-ops"
+# cache_dir = "/var/cache/restic-ops"
 dropin_dir = "/etc/restic/conf.d"
 lock_timeout = "30m"
+# Wait for Wi-Fi or DNS to reach remote endpoints before starting. Set "0s" to disable.
+network_wait_timeout = "5m"
+
+[tools]
+# Set managed = true to download and update restic, rclone, and mc outside OS packages.
+managed = false
+dir = "/var/lib/restic-ops/bin"
+auto_update = true
+update_interval = "24h"
+fail_on_error = false
+timeout = "2m"
 
 [telemetry.metrics]
 enabled = false

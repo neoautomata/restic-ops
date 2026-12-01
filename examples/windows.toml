@@ -19,8 +19,20 @@ auto_update_fail_backup = false
 [runtime]
 log_dir = 'C:\restic\logs'
 lock_dir = 'C:\restic\locks'
+# cache_dir = 'C:\restic\cache'
 dropin_dir = 'C:\restic\conf.d'
 lock_timeout = "30m"
+# Wait for Wi-Fi or DNS to reach remote endpoints before starting. Set "0s" to disable.
+network_wait_timeout = "5m"
+
+[tools]
+# Set managed = true to download and update restic, rclone, and mc outside OS packages.
+managed = false
+dir = 'C:\restic\bin'
+auto_update = true
+update_interval = "24h"
+fail_on_error = false
+timeout = "2m"
 
 [telemetry.metrics]
 enabled = false

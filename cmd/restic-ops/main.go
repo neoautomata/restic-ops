@@ -23,6 +23,7 @@ import (
 	"github.com/neoautomata/restic-ops/internal/config"
 	"github.com/neoautomata/restic-ops/internal/detect"
 	"github.com/neoautomata/restic-ops/internal/ops"
+	"github.com/neoautomata/restic-ops/internal/restic"
 	"github.com/neoautomata/restic-ops/internal/runner"
 	"github.com/neoautomata/restic-ops/internal/telemetry"
 )
@@ -272,6 +273,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runWithService(configPath, quiet, stdout, stderr, func(ctx context.Context, svc *ops.Service) (int, error) {
 			return svc.SelfUpdate(ctx)
 		})
+
+	case "tools":
+		return runToolsCommand(configPath, quiet, subArgs, stdout, stderr)
 
 	case "restic":
 		if len(subArgs) > 0 && subArgs[0] == "--" {
@@ -605,16 +609,40 @@ func runValidateForOS(cfg *config.Config, goos string, stdout, stderr io.Writer)
 		checkCA("hooks.victorialogs.ca_cert_file", cfg.Hooks.VictoriaLogs.CACertFile)
 	}
 
-	checkBin := func(label, bin string) {
-		if strings.TrimSpace(bin) == "" {
-			return
-		}
-		if _, err := exec.LookPath(bin); err != nil {
-			errs = append(errs, fmt.Errorf("%s binary %q not found: %w", label, bin, err))
+	if cfg.Tools.Managed {
+		if info, err := os.Lstat(cfg.Tools.Dir); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				errs = append(errs, fmt.Errorf("tools.dir %q must not be a symbolic link", cfg.Tools.Dir))
+			} else if !info.IsDir() {
+				errs = append(errs, fmt.Errorf("tools.dir %q is not a directory", cfg.Tools.Dir))
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("tools.dir %q: %w", cfg.Tools.Dir, err))
 		}
 	}
 
-	checkBin("restic", cfg.Repository.ResticBinary)
+	checkBin := func(label, bin string) bool {
+		if strings.TrimSpace(bin) == "" {
+			return false
+		}
+		if _, err := exec.LookPath(bin); err != nil {
+			errs = append(errs, fmt.Errorf("%s binary %q not found: %w", label, bin, err))
+			return false
+		}
+		return true
+	}
+
+	checkManagedOrBin := func(tool, label, bin string) bool {
+		if cfg.Tools.IsManagedBinary(tool, bin) {
+			if _, err := os.Stat(bin); errors.Is(err, os.ErrNotExist) {
+				writeStdout(stdout, stderr, fmt.Sprintf("NOTE: managed %s binary %q is not installed yet. restic-ops installs it on first run or via \"restic-ops tools sync\".\n", tool, bin))
+				return false
+			}
+		}
+		return checkBin(label, bin)
+	}
+
+	resticFound := checkManagedOrBin("restic", "restic", cfg.Repository.ResticBinary)
 	for _, s := range cfg.Hooks.SQLite {
 		checkBin("sqlite", s.SQLiteBinary)
 	}
@@ -656,7 +684,17 @@ func runValidateForOS(cfg *config.Config, goos string, stdout, stderr io.Writer)
 			continue
 		}
 		checkCA("mirrors."+name+".ca_cert_file", m.CACertFile)
-		checkBin("mirror "+name, m.Binary)
+		checkManagedOrBin(m.Type, "mirror "+name, m.Binary)
+	}
+
+	if cfg.Repository.AutoUpdate && resticFound && !(cfg.Tools.IsManagedBinary("restic", cfg.Repository.ResticBinary) && cfg.Tools.EffectiveAutoUpdate()) {
+		probeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		supported, err := restic.NewClient(cfg.Repository, runner.ExecRunner{}).SupportsSelfUpdate(probeCtx)
+		cancel()
+		if err == nil && !supported {
+			writeErrf(stderr, "WARNING: restic binary %q does not include self-update. Set repository.auto_update = false or install an upstream restic release.\n",
+				cfg.Repository.ResticBinary)
+		}
 	}
 
 	if cfg.Maintenance.StaleLocks.ExclusiveMaxAge.Duration < resticMinUnlockAge {
@@ -950,6 +988,95 @@ func runCheckCommand(configPath string, quiet bool, args []string, stdout, stder
 	})
 }
 
+func runToolsCommand(configPath string, quiet bool, args []string, stdout, stderr io.Writer) int {
+	const usage = "Usage: restic-ops tools <status|sync|update> [flags]"
+	if len(args) == 0 {
+		writeErrf(stderr, "%s\n", usage)
+		return 2
+	}
+	if args[0] == "-h" || args[0] == "--help" {
+		writeErrf(stderr, "%s\n\nActions:\n  status [--json]       Show managed tool paths, versions, and cooldown timestamps\n  sync [--tool <name>]  Install missing managed tools and run due cooldown updates\n  update [--tool <name>] Force an immediate update check for managed tools\n", usage)
+		return 0
+	}
+
+	action := args[0]
+	actionArgs := args[1:]
+
+	switch action {
+	case "status":
+		jsonFlag := &onceBoolFlag{name: "json"}
+		if _, code, ok := parseSubcommandFlags("tools status", "Usage: restic-ops tools status [--json]", actionArgs, func(fs *flag.FlagSet) {
+			fs.Var(jsonFlag, "json", "Print machine-readable JSON output")
+		}, false, stderr); !ok {
+			return code
+		}
+		cfg, err := config.Load(configPath)
+		if err != nil {
+			writeErrf(stderr, "ERROR: %v\n", err)
+			return 1
+		}
+		svc := ops.NewService(ops.Dependencies{Config: cfg})
+		entries := svc.ToolsStatus()
+		if jsonFlag.value {
+			if err := writeJSON(stdout, entries); err != nil {
+				writeErrf(stderr, "ERROR: encode JSON: %v\n", err)
+				return 1
+			}
+			return 0
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Managed tools: %t\nDirectory: %s\nAuto-update: %t (interval=%s)\n\n",
+			cfg.Tools.Managed, cfg.Tools.Dir, cfg.Tools.EffectiveAutoUpdate(), cfg.Tools.UpdateInterval.Duration)
+		for _, e := range entries {
+			state := "missing"
+			if e.Installed {
+				state = "installed"
+			}
+			ver := e.Version
+			if ver == "" {
+				ver = "unknown"
+			}
+			fmt.Fprintf(&b, "  - %s: %s (version=%s, path=%s)\n", e.Tool, state, ver, e.Path)
+			if !e.CheckedAt.IsZero() {
+				fmt.Fprintf(&b, "    checked=%s", e.CheckedAt.UTC().Format(time.RFC3339))
+				if !e.NextCheckAt.IsZero() {
+					fmt.Fprintf(&b, " next_check=%s", e.NextCheckAt.UTC().Format(time.RFC3339))
+				}
+				b.WriteByte('\n')
+			}
+		}
+		if !writeStdout(stdout, stderr, b.String()) {
+			return 1
+		}
+		return 0
+
+	case "sync", "update":
+		toolFlag := &onceStringFlag{name: "tool", rejectEmpty: true}
+		subUsage := fmt.Sprintf("Usage: restic-ops tools %s [--tool <restic|rclone|mc>]", action)
+		if _, code, ok := parseSubcommandFlags("tools "+action, subUsage, actionArgs, func(fs *flag.FlagSet) {
+			fs.Var(toolFlag, "tool", "Target one tool: restic, rclone, or mc")
+		}, false, stderr); !ok {
+			return code
+		}
+		if toolFlag.set {
+			switch toolFlag.value {
+			case "restic", "rclone", "mc":
+			default:
+				writeErrf(stderr, "ERROR: unsupported --tool %q (expected restic, rclone, or mc)\n", toolFlag.value)
+				return 2
+			}
+		}
+		force := action == "update"
+		return runWithService(configPath, quiet, stdout, stderr, func(ctx context.Context, svc *ops.Service) (int, error) {
+			return svc.SyncTools(ctx, toolFlag.value, force)
+		})
+
+	default:
+		writeErrf(stderr, "ERROR: unknown tools action %q\n%s\n", action, usage)
+		return 2
+	}
+}
+
 func buildService(cfg *config.Config, quiet bool, stdout, stderr io.Writer) (*ops.Service, error) {
 	var consoleOut, consoleErr io.Writer
 	if !quiet {
@@ -1051,6 +1178,8 @@ Subcommands:
       Inspect repository locks and unlock stale locks
   self-update
       Run restic self-update and report the updated version
+  tools <status|sync|update> [--tool <name>] [--json]
+      Inspect, install, or update managed restic, rclone, and mc binaries
   restic -- [args...]
       Run interactive restic commands with configured credentials
   inspect [--profile <name>] [--json] [--has-target <path>] [--has-hook <name>] [--has-dropin <file>]

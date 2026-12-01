@@ -38,12 +38,31 @@ func (d *Duration) UnmarshalText(text []byte) error {
 type Config struct {
 	Repository  RepositoryConfig        `toml:"repository"`
 	Runtime     RuntimeConfig           `toml:"runtime"`
+	Tools       ToolsConfig             `toml:"tools"`
 	Telemetry   TelemetryConfig         `toml:"telemetry"`
 	Backup      BackupConfig            `toml:"backup"`
 	Hooks       HooksConfig             `toml:"hooks"`
 	Maintenance MaintenanceConfig       `toml:"maintenance"`
 	Mirrors     map[string]MirrorConfig `toml:"mirrors"`
 	DropIns     []LoadedDropIn          `toml:"-"`
+}
+
+// ToolsConfig defines managed binary downloads and updates for restic, rclone, and mc.
+type ToolsConfig struct {
+	Managed        bool     `toml:"managed"`
+	Dir            string   `toml:"dir"`
+	AutoUpdate     *bool    `toml:"auto_update"`
+	UpdateInterval Duration `toml:"update_interval"`
+	FailOnError    bool     `toml:"fail_on_error"`
+	Timeout        Duration `toml:"timeout"`
+}
+
+// EffectiveAutoUpdate reports whether managed tools check for updates on cooldown.
+func (c ToolsConfig) EffectiveAutoUpdate() bool {
+	if c.AutoUpdate == nil {
+		return true
+	}
+	return *c.AutoUpdate
 }
 
 // RepositoryConfig defines the restic binary, repository location, and credentials.
@@ -61,13 +80,15 @@ type RepositoryConfig struct {
 	AutoUpdateFailBackup     bool   `toml:"auto_update_fail_backup"`
 }
 
-// RuntimeConfig defines logging, locking, drop-in directory, and host identity settings.
+// RuntimeConfig defines logging, locking, cache, drop-in, network wait, and host identity settings.
 type RuntimeConfig struct {
-	Hostname    string   `toml:"hostname"`
-	LogDir      string   `toml:"log_dir"`
-	LockDir     string   `toml:"lock_dir"`
-	DropInDir   string   `toml:"dropin_dir"`
-	LockTimeout Duration `toml:"lock_timeout"`
+	Hostname           string   `toml:"hostname"`
+	LogDir             string   `toml:"log_dir"`
+	LockDir            string   `toml:"lock_dir"`
+	CacheDir           string   `toml:"cache_dir"`
+	DropInDir          string   `toml:"dropin_dir"`
+	LockTimeout        Duration `toml:"lock_timeout"`
+	NetworkWaitTimeout Duration `toml:"network_wait_timeout"`
 }
 
 // TelemetryConfig defines optional metrics and log shipping endpoints.
@@ -389,13 +410,126 @@ func isDefined(md *toml.MetaData, key ...string) bool {
 	return md != nil && md.IsDefined(key...)
 }
 
-func applyDefaults(cfg *Config, goos string, md *toml.MetaData) {
-	if cfg.Repository.ResticBinary == "" {
+func defaultToolBinaryForOS(tool, goos string) string {
+	switch tool {
+	case "restic":
 		if goos == "windows" {
-			cfg.Repository.ResticBinary = `C:\restic\restic.exe`
-		} else {
-			cfg.Repository.ResticBinary = "/usr/bin/restic"
+			return `C:\restic\restic.exe`
 		}
+		return "/usr/bin/restic"
+	case "rclone":
+		if goos == "windows" {
+			return "rclone.exe"
+		}
+		return "/usr/bin/rclone"
+	case "mc":
+		if goos == "windows" {
+			return "mc.exe"
+		}
+		return "/usr/local/bin/mc"
+	default:
+		return ""
+	}
+}
+
+func toolBinaryFilename(tool, goos string) string {
+	if goos == "windows" {
+		return tool + ".exe"
+	}
+	return tool
+}
+
+func joinPathForOS(goos, dir, name string) string {
+	if goos == "windows" {
+		return strings.TrimRight(dir, `\/`) + `\` + name
+	}
+	return path.Join(dir, name)
+}
+
+// BinaryPath returns the managed executable path for tool on the current OS.
+func (c ToolsConfig) BinaryPath(tool string) string {
+	return c.BinaryPathForOS(tool, runtime.GOOS)
+}
+
+// BinaryPathForOS returns the managed executable path for tool on goos.
+func (c ToolsConfig) BinaryPathForOS(tool, goos string) string {
+	dir := strings.TrimSpace(c.Dir)
+	if dir == "" {
+		return ""
+	}
+	return joinPathForOS(goos, dir, toolBinaryFilename(tool, goos))
+}
+
+// IsManagedBinary reports whether binPath matches the managed location for tool.
+func (c ToolsConfig) IsManagedBinary(tool, binPath string) bool {
+	if !c.Managed {
+		return false
+	}
+	want := c.BinaryPath(tool)
+	if want == "" || strings.TrimSpace(binPath) == "" {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(filepath.Clean(binPath), filepath.Clean(want))
+	}
+	return filepath.Clean(binPath) == filepath.Clean(want)
+}
+
+// ManagedTools returns the configured managed tools required by this host in deterministic order.
+func (c *Config) ManagedTools() []string {
+	if !c.Tools.Managed {
+		return nil
+	}
+	var out []string
+	if c.Tools.IsManagedBinary("restic", c.Repository.ResticBinary) {
+		out = append(out, "restic")
+	}
+	needRclone := false
+	needMC := false
+	for _, m := range c.Mirrors {
+		if !m.Enabled {
+			continue
+		}
+		if m.Type == "rclone" && c.Tools.IsManagedBinary("rclone", m.Binary) {
+			needRclone = true
+		}
+		if m.Type == "mc" && c.Tools.IsManagedBinary("mc", m.Binary) {
+			needMC = true
+		}
+	}
+	if needRclone {
+		out = append(out, "rclone")
+	}
+	if needMC {
+		out = append(out, "mc")
+	}
+	return out
+}
+
+func applyDefaults(cfg *Config, goos string, md *toml.MetaData) {
+	if cfg.Tools.Dir == "" {
+		if goos == "windows" {
+			cfg.Tools.Dir = `C:\restic\bin`
+		} else {
+			cfg.Tools.Dir = "/var/lib/restic-ops/bin"
+		}
+	}
+	if cfg.Tools.AutoUpdate == nil {
+		cfg.Tools.AutoUpdate = boolPtr(true)
+	}
+	if !isDefined(md, "tools", "update_interval") && cfg.Tools.UpdateInterval.Duration == 0 {
+		cfg.Tools.UpdateInterval.Duration = 24 * time.Hour
+	}
+	if !isDefined(md, "tools", "timeout") && cfg.Tools.Timeout.Duration == 0 {
+		cfg.Tools.Timeout.Duration = 2 * time.Minute
+	}
+
+	defaultRestic := defaultToolBinaryForOS("restic", goos)
+	if cfg.Repository.ResticBinary == "" {
+		cfg.Repository.ResticBinary = defaultRestic
+	}
+	if cfg.Tools.Managed && cfg.Repository.ResticBinary == defaultRestic && strings.TrimSpace(cfg.Tools.Dir) != "" {
+		cfg.Repository.ResticBinary = cfg.Tools.BinaryPathForOS("restic", goos)
 	}
 
 	if cfg.Runtime.Hostname == "" {
@@ -428,6 +562,9 @@ func applyDefaults(cfg *Config, goos string, md *toml.MetaData) {
 	}
 	if !isDefined(md, "runtime", "lock_timeout") && cfg.Runtime.LockTimeout.Duration == 0 {
 		cfg.Runtime.LockTimeout.Duration = 30 * time.Minute
+	}
+	if !isDefined(md, "runtime", "network_wait_timeout") && cfg.Runtime.NetworkWaitTimeout.Duration == 0 {
+		cfg.Runtime.NetworkWaitTimeout.Duration = 5 * time.Minute
 	}
 
 	if !isDefined(md, "telemetry", "metrics", "timeout") && cfg.Telemetry.Metrics.Timeout.Duration == 0 {
@@ -495,24 +632,24 @@ func applyDefaults(cfg *Config, goos string, md *toml.MetaData) {
 
 	for name, m := range cfg.Mirrors {
 		if m.Type == "rclone" {
+			defaultBin := defaultToolBinaryForOS("rclone", goos)
 			if m.Binary == "" {
-				if goos == "windows" {
-					m.Binary = "rclone.exe"
-				} else {
-					m.Binary = "/usr/bin/rclone"
-				}
+				m.Binary = defaultBin
+			}
+			if cfg.Tools.Managed && m.Binary == defaultBin && strings.TrimSpace(cfg.Tools.Dir) != "" {
+				m.Binary = cfg.Tools.BinaryPathForOS("rclone", goos)
 			}
 			if !isDefined(md, "mirrors", name, "transfers") && m.Transfers == 0 {
 				m.Transfers = 32
 			}
 		}
 		if m.Type == "mc" {
+			defaultBin := defaultToolBinaryForOS("mc", goos)
 			if m.Binary == "" {
-				if goos == "windows" {
-					m.Binary = "mc.exe"
-				} else {
-					m.Binary = "/usr/local/bin/mc"
-				}
+				m.Binary = defaultBin
+			}
+			if cfg.Tools.Managed && m.Binary == defaultBin && strings.TrimSpace(cfg.Tools.Dir) != "" {
+				m.Binary = cfg.Tools.BinaryPathForOS("mc", goos)
 			}
 			if !isDefined(md, "mirrors", name, "max_attempts") && m.MaxAttempts == 0 {
 				m.MaxAttempts = 5
@@ -640,11 +777,36 @@ func (c *Config) Validate() error {
 	if isWhitespaceOnly(c.Runtime.LockDir) {
 		errs = append(errs, errors.New("runtime.lock_dir must not be whitespace-only"))
 	}
+	if isWhitespaceOnly(c.Runtime.CacheDir) {
+		errs = append(errs, errors.New("runtime.cache_dir must not be whitespace-only"))
+	}
+	if strings.ContainsRune(c.Runtime.CacheDir, 0) {
+		errs = append(errs, errors.New("runtime.cache_dir contains a null byte"))
+	}
 	if isWhitespaceOnly(c.Runtime.DropInDir) {
 		errs = append(errs, errors.New("runtime.dropin_dir must not be whitespace-only"))
 	}
 	if c.Runtime.LockTimeout.Duration <= 0 {
 		errs = append(errs, errors.New("runtime.lock_timeout must be positive"))
+	}
+	if c.Runtime.NetworkWaitTimeout.Duration < 0 {
+		errs = append(errs, errors.New("runtime.network_wait_timeout must not be negative"))
+	}
+
+	if isWhitespaceOnly(c.Tools.Dir) {
+		errs = append(errs, errors.New("tools.dir must not be whitespace-only"))
+	}
+	if strings.ContainsRune(c.Tools.Dir, 0) {
+		errs = append(errs, errors.New("tools.dir contains a null byte"))
+	}
+	if c.Tools.Managed {
+		addErr(checkChownPath("tools.dir", c.Tools.Dir))
+	}
+	if c.Tools.UpdateInterval.Duration < 0 {
+		errs = append(errs, errors.New("tools.update_interval must not be negative"))
+	}
+	if c.Tools.Timeout.Duration <= 0 {
+		errs = append(errs, errors.New("tools.timeout must be positive"))
 	}
 
 	if c.Telemetry.Metrics.Timeout.Duration <= 0 {

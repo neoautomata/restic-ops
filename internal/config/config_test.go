@@ -2011,3 +2011,266 @@ func TestSecretFileSecurity(t *testing.T) {
 		t.Fatalf("expected non-regular rejection for directory, got %v", err)
 	}
 }
+
+func TestRuntimeCacheDirAndNetworkWaitConfig(t *testing.T) {
+	base := `
+[repository]
+uri = "local:/srv/repo"
+password_file = "/etc/restic/secrets/repo_pass"
+
+[backup]
+targets = ["/etc"]
+`
+
+	tests := []struct {
+		name        string
+		extra       string
+		wantCache   string
+		wantWait    time.Duration
+		wantErrText string
+	}{
+		{
+			name:      "defaults apply when omitted",
+			extra:     "",
+			wantCache: "",
+			wantWait:  5 * time.Minute,
+		},
+		{
+			name: "explicit zero disables network wait",
+			extra: `
+[runtime]
+network_wait_timeout = "0s"
+`,
+			wantCache: "",
+			wantWait:  0,
+		},
+		{
+			name: "custom cache_dir and network_wait_timeout preserved",
+			extra: `
+[runtime]
+cache_dir = "/var/cache/custom-restic"
+network_wait_timeout = "10m"
+`,
+			wantCache: "/var/cache/custom-restic",
+			wantWait:  10 * time.Minute,
+		},
+		{
+			name: "negative network_wait_timeout rejected",
+			extra: `
+[runtime]
+network_wait_timeout = "-1s"
+`,
+			wantErrText: "runtime.network_wait_timeout must not be negative",
+		},
+		{
+			name: "whitespace cache_dir rejected",
+			extra: `
+[runtime]
+cache_dir = "   "
+`,
+			wantErrText: "runtime.cache_dir must not be whitespace-only",
+		},
+		{
+			name: "null byte in cache_dir rejected",
+			extra: `
+[runtime]
+cache_dir = "/var/cache/a\u0000b"
+`,
+			wantErrText: "runtime.cache_dir contains a null byte",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := config.Parse([]byte(base+tc.extra), "linux")
+			if tc.wantErrText != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrText) {
+					t.Fatalf("got err=%v, want substring %q", err, tc.wantErrText)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected parse error: %v", err)
+			}
+			if cfg.Runtime.CacheDir != tc.wantCache {
+				t.Errorf("Runtime.CacheDir = %q, want %q", cfg.Runtime.CacheDir, tc.wantCache)
+			}
+			if cfg.Runtime.NetworkWaitTimeout.Duration != tc.wantWait {
+				t.Errorf("Runtime.NetworkWaitTimeout = %s, want %s", cfg.Runtime.NetworkWaitTimeout.Duration, tc.wantWait)
+			}
+		})
+	}
+}
+
+func TestToolsConfigDefaultsAndValidation(t *testing.T) {
+	base := `
+[repository]
+uri = "local:/srv/repo"
+password_file = "/etc/restic/secrets/repo_pass"
+
+[backup]
+targets = ["/etc"]
+`
+
+	t.Run("linux defaults when unmanaged", func(t *testing.T) {
+		cfg, err := config.Parse([]byte(base), "linux")
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		if cfg.Tools.Managed {
+			t.Errorf("Tools.Managed = true, want false")
+		}
+		if cfg.Tools.Dir != "/var/lib/restic-ops/bin" {
+			t.Errorf("Tools.Dir = %q, want /var/lib/restic-ops/bin", cfg.Tools.Dir)
+		}
+		if !cfg.Tools.EffectiveAutoUpdate() {
+			t.Errorf("Tools.EffectiveAutoUpdate() = false, want true")
+		}
+		if cfg.Tools.UpdateInterval.Duration != 24*time.Hour {
+			t.Errorf("Tools.UpdateInterval = %s, want 24h", cfg.Tools.UpdateInterval.Duration)
+		}
+		if cfg.Tools.Timeout.Duration != 2*time.Minute {
+			t.Errorf("Tools.Timeout = %s, want 2m", cfg.Tools.Timeout.Duration)
+		}
+		if cfg.Repository.ResticBinary != "/usr/bin/restic" {
+			t.Errorf("ResticBinary = %q, want /usr/bin/restic", cfg.Repository.ResticBinary)
+		}
+		if got := cfg.ManagedTools(); len(got) != 0 {
+			t.Errorf("ManagedTools() = %v, want empty", got)
+		}
+	})
+
+	t.Run("managed mode resolves default restic, rclone, and mc binaries while preserving custom paths", func(t *testing.T) {
+		raw := base + `
+[tools]
+managed = true
+dir = "/opt/restic-tools"
+auto_update = false
+update_interval = "12h"
+timeout = "90s"
+
+[mirrors.cloud]
+enabled = true
+type = "rclone"
+source = "/srv/repo"
+destination = "b2:bucket"
+
+[mirrors.local_s3]
+enabled = true
+type = "mc"
+source = "/srv/repo"
+destination = "minio/restic"
+
+[mirrors.custom_rclone]
+enabled = true
+type = "rclone"
+binary = "/custom/rclone"
+source = "/srv/repo"
+destination = "s3:bucket"
+`
+		cfg, err := config.Parse([]byte(raw), "linux")
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		if cfg.Repository.ResticBinary != "/opt/restic-tools/restic" {
+			t.Errorf("ResticBinary = %q, want /opt/restic-tools/restic", cfg.Repository.ResticBinary)
+		}
+		if cfg.Mirrors["cloud"].Binary != "/opt/restic-tools/rclone" {
+			t.Errorf("cloud mirror binary = %q, want /opt/restic-tools/rclone", cfg.Mirrors["cloud"].Binary)
+		}
+		if cfg.Mirrors["local_s3"].Binary != "/opt/restic-tools/mc" {
+			t.Errorf("local_s3 mirror binary = %q, want /opt/restic-tools/mc", cfg.Mirrors["local_s3"].Binary)
+		}
+		if cfg.Mirrors["custom_rclone"].Binary != "/custom/rclone" {
+			t.Errorf("custom_rclone mirror binary = %q, want /custom/rclone", cfg.Mirrors["custom_rclone"].Binary)
+		}
+		if cfg.Tools.EffectiveAutoUpdate() {
+			t.Errorf("EffectiveAutoUpdate() = true, want false")
+		}
+		if runtime.GOOS != "windows" {
+			want := []string{"restic", "rclone", "mc"}
+			if got := cfg.ManagedTools(); !reflect.DeepEqual(got, want) {
+				t.Errorf("ManagedTools() = %v, want %v", got, want)
+			}
+		}
+	})
+
+	t.Run("managed mode overrides template default /usr/bin/restic", func(t *testing.T) {
+		raw := `
+[repository]
+restic_binary = "/usr/bin/restic"
+uri = "local:/srv/repo"
+password_file = "/etc/restic/secrets/repo_pass"
+
+[tools]
+managed = true
+
+[backup]
+targets = ["/etc"]
+`
+		cfg, err := config.Parse([]byte(raw), "linux")
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		if cfg.Repository.ResticBinary != "/var/lib/restic-ops/bin/restic" {
+			t.Errorf("ResticBinary = %q, want /var/lib/restic-ops/bin/restic", cfg.Repository.ResticBinary)
+		}
+	})
+
+	t.Run("windows defaults when managed", func(t *testing.T) {
+		raw := base + `
+[tools]
+managed = true
+`
+		cfg, err := config.Parse([]byte(raw), "windows")
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		if cfg.Tools.Dir != `C:\restic\bin` {
+			t.Errorf("Tools.Dir = %q, want C:\\restic\\bin", cfg.Tools.Dir)
+		}
+		if cfg.Repository.ResticBinary != `C:\restic\bin\restic.exe` {
+			t.Errorf("ResticBinary = %q, want C:\\restic\\bin\\restic.exe", cfg.Repository.ResticBinary)
+		}
+	})
+
+	validationCases := []struct {
+		name    string
+		extra   string
+		wantErr string
+	}{
+		{
+			name:    "whitespace dir rejected",
+			extra:   "[tools]\ndir = \"   \"\n",
+			wantErr: "tools.dir must not be whitespace-only",
+		},
+		{
+			name:    "relative dir rejected when managed",
+			extra:   "[tools]\nmanaged = true\ndir = \"relative/bin\"\n",
+			wantErr: "tools.dir must be an absolute path",
+		},
+		{
+			name:    "root dir rejected when managed",
+			extra:   "[tools]\nmanaged = true\ndir = \"/\"\n",
+			wantErr: "tools.dir must not be the filesystem root",
+		},
+		{
+			name:    "negative update_interval rejected",
+			extra:   "[tools]\nupdate_interval = \"-5m\"\n",
+			wantErr: "tools.update_interval must not be negative",
+		},
+		{
+			name:    "zero timeout rejected",
+			extra:   "[tools]\ntimeout = \"0s\"\n",
+			wantErr: "tools.timeout must be positive",
+		},
+	}
+
+	for _, tc := range validationCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := config.Parse([]byte(base+tc.extra), "linux"); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got err=%v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}

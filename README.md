@@ -81,7 +81,8 @@ Pass `--skip-build` to install a prebuilt `./restic-ops` binary without Go.
    ```
 
    `install.sh` installs `systemd` units atomically.
-   `restic-ops-export-metrics.service` and `restic-ops-unlock-stale.service` set `KillMode=mixed`, `TimeoutStopSec=1m`, `NoNewPrivileges=true`, `PrivateTmp=true`, `ProtectSystem=full`, and `ProtectHome=read-only`.
+   All `systemd` service units set `CacheDirectory=restic-ops` and `Environment=RESTIC_CACHE_DIR=/var/cache/restic-ops`.
+   `restic-ops-export-metrics.service` and `restic-ops-unlock-stale.service` also set `TimeoutStopSec=1m`, `NoNewPrivileges=true`, `PrivateTmp=true`, `ProtectSystem=full`, and `ProtectHome=read-only`.
    For local repositories under `/home` or `/root`, override `ProtectHome` on `restic-ops-unlock-stale.service` so `restic unlock` can remove locks.
    To schedule jobs with `anacron` or `cron` instead of `systemd`, see `examples/anacrontab.example` and `examples/server-crontab.example`.
 
@@ -188,17 +189,18 @@ All other subcommands reject positional arguments with exit code `2`.
 
 | Subcommand | Description |
 | --- | --- |
-| `backup [--profile <name>]` | Runs optional `self-update`, exports `restic` version, runs hooks, archives targets, and runs optional `post_chown`. Default backup runs hooks. Named profiles skip hooks unless `run_hooks = true`. |
+| `backup [--profile <name>]` | Runs optional `self-update`, exports `restic` version, runs hooks, archives targets, and runs optional `post_chown`. Default backup runs hooks. Named profiles skip hooks unless `run_hooks = true`. If `restic` omits `self-update` and `auto_update_fail_backup` is `false`, `backup` logs a warning and skips the update. |
 | `daily` | Runs default `backup` when targets exist, then `forget` and synchronous `chown`, then parallel `check` and enabled `mirrors`. Emits `restic_start`, `restic_end`, and `restic_status` for `operation="daily"`. |
 | `forget` | Runs `restic forget` (with `--prune` by default) and optional synchronous `chown`. |
 | `check [--subset N/M \| --shards 1,3,5 [--count M] \| --count M] [-- extra restic args...]` | Runs sharded `restic check --read-data-subset`. Rejects positional arguments before `--`, `--count 0`, duplicate shard numbers, and combining `--subset` with `--shards` or `--count` (exit code `2`). When `subset_count` is `7`, `check` selects `<ISO weekday>/7` (Monday `1` through Sunday `7`). Otherwise, it selects `((UTC epoch day mod M) + 1)/M`. |
 | `mirror [--target <name>]` | Runs all enabled offsite mirrors in parallel, or runs one named enabled mirror. |
 | `export-metrics` | Exports `restic_last_snap` per active host and `restic_lock_count`. Skips hosts older than `max_snapshot_age_days` unless set to `0`. |
 | `unlock-stale` | Evaluates repository locks against `exclusive_max_age` and `shared_max_age`, and runs `restic unlock` when stale locks exist. Exits `1` after unlocking when `exit_nonzero_on_unlock = true`. |
-| `self-update` | Runs `restic self-update` and exports `restic_self_update_status` and `restic_version_info`. |
+| `self-update` | Runs `restic self-update` (or forces a managed `restic` update when `tools.managed = true`) and exports `restic_self_update_status` and `restic_version_info`. |
+| `tools <status\|sync\|update> [--tool <name>] [--json]` | Inspects, installs, or updates managed `restic`, `rclone`, and `mc` binaries outside OS packages. `status` lists paths, versions, and cooldown timestamps without root access. `sync` installs missing tools and runs due cooldown updates. `update` forces an immediate upstream query. |
 | `restic -- [args...]` | Runs ad-hoc interactive `restic` commands with configured credentials and TLS flags. |
 | `inspect [--profile <name>] [--json] [--has-target <path>] [--has-hook <name>] [--has-dropin <file>]` | Lists or asserts effective targets, hooks, and drop-ins without root access or secrets. With `--profile <name>`, `inspect` reports `run_hooks` and lists hooks only when `run_hooks` is `true`. Assertion flags repeat and exit `0` only when all match. |
-| `validate` | Validates configuration syntax, non-empty secret files, secret and `conf.d` permissions, PEM CA certificate files, and required binaries. Validates that `backup.exclude_files` and profile `exclude_files` exist and are readable regular files. Fails on Windows when `maintenance.chown.enabled` or any `post_chown.enabled` is `true`. Warns when stale-lock thresholds are under `30m`. |
+| `validate` | Validates configuration syntax, non-empty secret files, secret and `conf.d` permissions, PEM CA certificate files, and required binaries. Validates that `backup.exclude_files` and profile `exclude_files` exist and are readable regular files. Fails on Windows when `maintenance.chown.enabled` or any `post_chown.enabled` is `true`. Warns when `auto_update = true` on a `restic` binary without `self-update`, or when stale-lock thresholds are under `30m`. |
 | `init-config [--template <name>] [--detect] [--config-dir <dir>] [--output <path>]` | Prints or writes a starter `config.toml` with optional host detection and path rewriting for the configuration directory. Rejects `--output -` with exit code `2` (omit `--output` to write to `stdout`). |
 | `help` | Prints CLI usage to `stdout` and exits `0`. |
 
@@ -227,7 +229,8 @@ Starter configurations live in `examples/`:
 | Section | Key Defaults and Behavior |
 | --- | --- |
 | `[repository]` | `restic_binary` defaults to `/usr/bin/restic` on Unix or `C:\restic\restic.exe` on Windows. Set `ca_cert_file` or `insecure_tls`, never both. `auto_update`, `auto_update_fail_backup`, and `allow_insecure_secret_perms` default to `false`. |
-| `[runtime]` | `lock_timeout` defaults to `"30m"`. `log_dir`, `lock_dir`, and `dropin_dir` use OS defaults. |
+| `[runtime]` | `lock_timeout` defaults to `"30m"`. `network_wait_timeout` defaults to `"5m"` (`"0s"` disables startup network waiting). `cache_dir` is optional and overrides `RESTIC_CACHE_DIR`. `log_dir`, `lock_dir`, and `dropin_dir` use OS defaults. |
+| `[tools]` | `managed` defaults to `false`. When `true`, `restic-ops` stores `restic`, `rclone`, and `mc` in `dir` (`/var/lib/restic-ops/bin` on Unix, `C:\restic\bin` on Windows), installs missing tools on first run, and updates them on `update_interval` (default `"24h"`) when `auto_update` is `true` (default). `timeout` defaults to `"2m"`. `fail_on_error` defaults to `false`. |
 | `[telemetry.metrics]` | Disabled by default. `timeout` defaults to `"10s"`. |
 | `[telemetry.logs]` | Disabled by default. `timeout` defaults to `"10s"`, `batch_size` to `50`, and `flush_interval` to `"2s"`. |
 | `[backup]` | `one_file_system` defaults to `true` on Unix and `false` on Windows. `init-config` writes all exclude rules explicitly into `config.toml`. |
@@ -330,6 +333,7 @@ It does not push `restic_start` or `restic_end`, and it does not truncate the ru
 | `export-metrics` | `last-snap-export` |
 | `unlock-stale` | `rm_stale_locks` |
 | `self-update` | `self-update` |
+| `tools sync` / `tools update` | `tools-sync` / `tools-update` |
 
 > [!NOTE]
 > `restic unlock` removes repository locks older than 30 minutes once `unlock-stale` finds a lock exceeding `exclusive_max_age` or `shared_max_age`.
@@ -340,7 +344,9 @@ It does not push `restic_start` or `restic_end`, and it does not truncate the ru
 | --- | --- |
 | Secret permissions and `O_NOFOLLOW` | Unix opens secrets with `O_NOFOLLOW` and `O_NONBLOCK`, rejects symlinks and non-regular files, and caps reads at `1 MiB`. Unix rejects group or other permission bits (`mode & 0077 == 0`, such as `0400` or `0600`). Root runs require root ownership, and non-root runs require root or current-user ownership. Setting `repository.allow_insecure_secret_perms = true` skips mode and owner validation while still rejecting symlinks and non-regular files. Windows rejects symlinks and non-regular files and caps reads at `1 MiB`. `install.ps1` restricts `$InstallDir` and `$ConfDDir` to `SYSTEM`, `Administrators`, and read-only `Users` using universal SIDs. It restricts `$SecretsDir`, `$LogsDir`, and `$LocksDir` to `SYSTEM` and `Administrators`. |
 | Config and drop-in file guards | `config.toml` and `conf.d/*.toml` reject symlinks, FIFOs, and other non-regular files, and cap reads at `10 MiB`. On Unix, they also reject group-writable or world-writable modes (`mode & 0022 != 0`) and untrusted owners. |
-| Environment isolation | `restic` invocations clear 21 ambient `RESTIC_*` and `AWS_*` credential, repository, endpoint, and TLS variables via `UnsetEnv` before injecting configured values. Variables such as `RESTIC_CACHE_DIR` remain unchanged. |
+| Environment isolation | `restic` invocations clear 21 ambient `RESTIC_*` and `AWS_*` credential, repository, endpoint, and TLS variables via `UnsetEnv` before injecting configured values. `runtime.cache_dir` sets `RESTIC_CACHE_DIR` explicitly. When unset, ambient `RESTIC_CACHE_DIR` stays unchanged, and `restic-ops` supplies a fallback cache directory if `RESTIC_CACHE_DIR`, `XDG_CACHE_HOME`, and `HOME` (or `LocalAppData` on Windows) are all absent. |
+| Startup network readiness | Wrapped operations wait up to `runtime.network_wait_timeout` for remote `s3:` or `rest:` repository TCP endpoints before opening remote log streams or pushing `restic_start`. Local or non-TCP repositories wait best-effort for enabled telemetry endpoints. |
+| Managed binary downloads | Managed downloads enforce HTTPS, host allowlists on redirects, size limits, and SHA-256 verification before extracting or replacing binaries. Symlink destinations fail closed, and updates write to private temporary files before atomic rename under an exclusive `tools` lock. |
 | HTTP redirect and response validation | All telemetry and hook HTTP clients reject redirects to prevent SSRF and HTTPS-to-HTTP downgrades. `hooks.opnsense` enforces `https`, caps downloads at `64 MiB`, and validates strict XML. VictoriaMetrics and VictoriaLogs hooks validate JSON responses. |
 | `daily` and `repo_maintenance` locking | `daily` acquires the exclusive `daily` pipeline lock. `forget` acquires the exclusive `repo_maintenance` lock. `backup`, `check`, and `mirror` acquire the shared `repo_maintenance` lock alongside their per-operation exclusive lock. |
 | Lock-before-log-truncation | Operations acquire OS locks before opening local log files so contending runs never overwrite an active run's logs. |

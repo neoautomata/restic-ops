@@ -587,4 +587,71 @@ func TestClientNilRunner(t *testing.T) {
 	if code, err := c.SelfUpdate(context.Background(), nil, nil); code != 1 || err == nil {
 		t.Fatalf("expected error on nil runner SelfUpdate, got code=%d err=%v", code, err)
 	}
+	if _, err := c.SupportsSelfUpdate(context.Background()); err == nil {
+		t.Fatalf("expected error on nil runner SupportsSelfUpdate")
+	}
+}
+
+func TestClientSelfUpdateUnsupportedDetection(t *testing.T) {
+	t.Run("limitedBuffer caps stored bytes and reports full write length", func(t *testing.T) {
+		b := &limitedBuffer{max: 8}
+		n, err := b.Write([]byte("1234567890"))
+		if err != nil || n != 10 {
+			t.Fatalf("Write got n=%d err=%v, want 10, nil", n, err)
+		}
+		if b.String() != "12345678" {
+			t.Fatalf("buffer = %q, want 12345678", b.String())
+		}
+	})
+
+	t.Run("SelfUpdate classifies unknown command stderr and streams stderr", func(t *testing.T) {
+		sr := &stubRunner{
+			fn: func(_ int, spec runner.CommandSpec) (int, error) {
+				_, _ = spec.Stderr.Write([]byte(`unknown command "self-update" for "restic"` + "\n"))
+				return 1, errors.New("exit status 1")
+			},
+		}
+		c := NewClient(config.RepositoryConfig{ResticBinary: "restic"}, sr)
+		var stderr bytes.Buffer
+		code, err := c.SelfUpdate(context.Background(), &bytes.Buffer{}, &stderr)
+		if code != 1 || !errors.Is(err, ErrSelfUpdateUnsupported) {
+			t.Fatalf("got code=%d err=%v, want code=1 ErrSelfUpdateUnsupported", code, err)
+		}
+		if !strings.Contains(stderr.String(), `unknown command "self-update"`) {
+			t.Fatalf("expected stderr to be streamed, got %q", stderr.String())
+		}
+	})
+
+	t.Run("SupportsSelfUpdate handles supported, unsupported, and error results", func(t *testing.T) {
+		supported := NewClient(config.RepositoryConfig{ResticBinary: "restic"}, &stubRunner{
+			fn: func(_ int, spec runner.CommandSpec) (int, error) {
+				if !reflect.DeepEqual(spec.Args, []string{"self-update", "--help"}) {
+					t.Fatalf("unexpected args %v", spec.Args)
+				}
+				return 0, nil
+			},
+		})
+		if ok, err := supported.SupportsSelfUpdate(context.Background()); err != nil || !ok {
+			t.Fatalf("supported got (%t, %v), want (true, nil)", ok, err)
+		}
+
+		unsupported := NewClient(config.RepositoryConfig{ResticBinary: "restic"}, &stubRunner{
+			fn: func(_ int, spec runner.CommandSpec) (int, error) {
+				_, _ = spec.Stderr.Write([]byte(`unknown command "self-update" for "restic"` + "\n"))
+				return 1, errors.New("exit status 1")
+			},
+		})
+		if ok, err := unsupported.SupportsSelfUpdate(context.Background()); err != nil || ok {
+			t.Fatalf("unsupported got (%t, %v), want (false, nil)", ok, err)
+		}
+
+		otherErr := NewClient(config.RepositoryConfig{ResticBinary: "restic"}, &stubRunner{
+			fn: func(_ int, _ runner.CommandSpec) (int, error) {
+				return 1, errors.New("permission denied")
+			},
+		})
+		if ok, err := otherErr.SupportsSelfUpdate(context.Background()); err == nil || ok {
+			t.Fatalf("otherErr got (%t, %v), want (false, err)", ok, err)
+		}
+	})
 }
