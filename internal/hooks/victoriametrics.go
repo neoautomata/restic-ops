@@ -20,14 +20,10 @@ type vmetricsSnapshotResponse struct {
 	Msg      string `json:"msg"`
 }
 
-func (m *Manager) runVMetricsPre(ctx context.Context, cfg config.VMetricsHookConfig, stdout, stderr io.Writer) error {
+func validateVMetricsConfig(cfg config.VMetricsHookConfig) error {
 	if err := validateHTTPURL("hooks.victoriametrics.endpoint", cfg.Endpoint); err != nil {
 		return err
 	}
-	targetURL := strings.TrimRight(cfg.Endpoint, "/") + "/snapshot/create"
-	writeLogLine(stdout, "[hook:victoriametrics] creating snapshot via %s\n", targetURL)
-
-	var body []byte
 	if cfg.PodmanContainer != "" {
 		if cfg.CACertFile != "" || cfg.InsecureTLS {
 			return errors.New("hooks.victoriametrics cannot use ca_cert_file or insecure_tls with podman_container")
@@ -35,6 +31,19 @@ func (m *Manager) runVMetricsPre(ctx context.Context, cfg config.VMetricsHookCon
 		if err := validatePodmanToken("hooks.victoriametrics.podman_container", cfg.PodmanContainer); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func (m *Manager) runVMetricsPre(ctx context.Context, cfg config.VMetricsHookConfig, stdout, stderr io.Writer) error {
+	if err := validateVMetricsConfig(cfg); err != nil {
+		return err
+	}
+	targetURL := strings.TrimRight(cfg.Endpoint, "/") + "/snapshot/create"
+	writeLogLine(stdout, "[hook:victoriametrics] creating snapshot via %s\n", targetURL)
+
+	var body []byte
+	if cfg.PodmanContainer != "" {
 		buf := limitedBuffer{limit: maxVMetricsResponseBytes}
 		// Omit -it flags so non-interactive schedulers do not fail when allocating a TTY.
 		args := []string{"exec", cfg.PodmanContainer, "wget", "-O", "-", "--post-data=", "--", targetURL}
@@ -58,7 +67,7 @@ func (m *Manager) runVMetricsPre(ctx context.Context, cfg config.VMetricsHookCon
 }
 
 func (m *Manager) runVMetricsPost(ctx context.Context, cfg config.VMetricsHookConfig, stdout, stderr io.Writer) error {
-	if err := validateHTTPURL("hooks.victoriametrics.endpoint", cfg.Endpoint); err != nil {
+	if err := validateVMetricsConfig(cfg); err != nil {
 		return err
 	}
 	targetURL := strings.TrimRight(cfg.Endpoint, "/") + "/snapshot/delete_all"
@@ -66,12 +75,6 @@ func (m *Manager) runVMetricsPost(ctx context.Context, cfg config.VMetricsHookCo
 
 	var body []byte
 	if cfg.PodmanContainer != "" {
-		if cfg.CACertFile != "" || cfg.InsecureTLS {
-			return errors.New("hooks.victoriametrics cannot use ca_cert_file or insecure_tls with podman_container")
-		}
-		if err := validatePodmanToken("hooks.victoriametrics.podman_container", cfg.PodmanContainer); err != nil {
-			return err
-		}
 		buf := limitedBuffer{limit: maxVMetricsResponseBytes}
 		args := []string{"exec", cfg.PodmanContainer, "wget", "-O", "-", "--post-data=", "--", targetURL}
 		code, err := m.runPodmanCommand(ctx, cfg.Timeout.Duration, cfg.PodmanBinary, args, &buf, stderr)

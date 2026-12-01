@@ -27,3 +27,9 @@ func TestDefaultConfigPathForOS(t *testing.T) {
 		t.Fatalf("DefaultConfigPath() = %q, want %q", got, want)
 	}
 }
+
+func TestCheckChownPathForwardSlashUNCSubpath(t *testing.T) {
+	if err := checkChownPath("maintenance.chown.path", "//server/share/subdir"); err != nil {
+		t.Fatalf("checkChownPath valid forward-slash UNC subpath returned error: %v", err)
+	}
+}

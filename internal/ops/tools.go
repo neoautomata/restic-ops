@@ -78,7 +78,7 @@ func (s *Service) ensureManagedTools(
 				continue
 			}
 			writeLogLine(stderr, "ERROR: update managed %s failed: %v\n", name, err)
-			if s.cfg.Tools.FailOnError || forceUpdate {
+			if s.cfg.Tools.FailOnError || forceUpdate || errors.Is(err, tools.ErrUnsafePath) {
 				errs = append(errs, fmt.Errorf("update managed %s: %w", name, err))
 			}
 			continue
@@ -128,7 +128,8 @@ func (s *Service) SyncTools(ctx context.Context, toolFilter string, forceUpdate 
 	} else {
 		targetTools = s.cfg.ManagedTools()
 		if len(targetTools) == 0 {
-			targetTools = []string{"restic"}
+			writeLogLine(s.consoleOut, "[restic-ops] no managed tools are configured.\n")
+			return 0, nil
 		}
 	}
 

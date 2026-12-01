@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -148,6 +149,49 @@ func TestResolveCacheDir(t *testing.T) {
 	}
 }
 
+func TestDetectCacheDirWithDeps(t *testing.T) {
+	t.Run("darwin root resolves passwd home Library Caches", func(t *testing.T) {
+		currentUserCalled := false
+		got := detectCacheDirWithDeps("", cacheDetectDeps{
+			goos:    "darwin",
+			getenv:  func(string) string { return "" },
+			geteuid: func() int { return 0 },
+			currentUser: func() (*user.User, error) {
+				currentUserCalled = true
+				return &user.User{HomeDir: "/var/root"}, nil
+			},
+			tempDir: func() string { return "/tmp" },
+		})
+		if !currentUserCalled {
+			t.Fatalf("expected user.Current to be called for darwin root")
+		}
+		want := filepath.Join("/var/root", "Library", "Caches", "restic")
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("linux root skips user.Current and uses defaultUnixRootCacheDir", func(t *testing.T) {
+		currentUserCalled := false
+		got := detectCacheDirWithDeps("", cacheDetectDeps{
+			goos:    "linux",
+			getenv:  func(string) string { return "" },
+			geteuid: func() int { return 0 },
+			currentUser: func() (*user.User, error) {
+				currentUserCalled = true
+				return &user.User{HomeDir: "/root"}, nil
+			},
+			tempDir: func() string { return "/tmp" },
+		})
+		if currentUserCalled {
+			t.Fatalf("expected user.Current to be skipped for linux root")
+		}
+		if got != defaultUnixRootCacheDir {
+			t.Fatalf("got %q, want %q", got, defaultUnixRootCacheDir)
+		}
+	})
+}
+
 func TestClientSubprocessCacheDirInjection(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell stub required")
@@ -210,6 +254,56 @@ env > "$TEST_ENV_FILE"
 		}
 		if os.Geteuid() == 0 && got != defaultUnixRootCacheDir {
 			t.Fatalf("root fallback RESTIC_CACHE_DIR = %q, want %q", got, defaultUnixRootCacheDir)
+		}
+	})
+
+	t.Run("whitespace-only ambient RESTIC_CACHE_DIR is unset when HOME is present", func(t *testing.T) {
+		t.Setenv("RESTIC_CACHE_DIR", "   ")
+		t.Setenv("HOME", dir)
+		t.Setenv("XDG_CACHE_HOME", "")
+
+		client := NewClient(config.RepositoryConfig{
+			ResticBinary: script,
+			URI:          "/srv/repo",
+			PasswordFile: pwFile,
+		}, runner.ExecRunner{})
+
+		code, err := client.Run(context.Background(), []string{"snapshots"}, nil, &bytes.Buffer{}, &bytes.Buffer{})
+		if err != nil || code != 0 {
+			t.Fatalf("Run failed: code=%d err=%v", code, err)
+		}
+		raw, err := os.ReadFile(dumpPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		childEnv := parseEnvDump(string(raw))
+		if val, exists := childEnv["RESTIC_CACHE_DIR"]; exists {
+			t.Fatalf("expected whitespace-only RESTIC_CACHE_DIR to be unset, got %q", val)
+		}
+	})
+
+	t.Run("whitespace-only ambient RESTIC_CACHE_DIR is overridden with fallback when HOME is empty", func(t *testing.T) {
+		t.Setenv("RESTIC_CACHE_DIR", " \t ")
+		t.Setenv("HOME", "")
+		t.Setenv("XDG_CACHE_HOME", "")
+
+		client := NewClient(config.RepositoryConfig{
+			ResticBinary: script,
+			URI:          "/srv/repo",
+			PasswordFile: pwFile,
+		}, runner.ExecRunner{})
+
+		code, err := client.Run(context.Background(), []string{"snapshots"}, nil, &bytes.Buffer{}, &bytes.Buffer{})
+		if err != nil || code != 0 {
+			t.Fatalf("Run failed: code=%d err=%v", code, err)
+		}
+		raw, err := os.ReadFile(dumpPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := parseEnvDump(string(raw))["RESTIC_CACHE_DIR"]
+		if got == "" || got == " \t " {
+			t.Fatalf("expected non-blank fallback RESTIC_CACHE_DIR, got %q", got)
 		}
 	})
 }

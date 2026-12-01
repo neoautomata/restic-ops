@@ -71,15 +71,33 @@ func resolveCacheDir(e cacheEnv) string {
 	}
 }
 
+type cacheDetectDeps struct {
+	goos        string
+	getenv      func(string) string
+	geteuid     func() int
+	currentUser func() (*user.User, error)
+	tempDir     func() string
+}
+
 func detectCacheDir(configuredDir string) string {
+	return detectCacheDirWithDeps(configuredDir, cacheDetectDeps{
+		goos:        runtime.GOOS,
+		getenv:      os.Getenv,
+		geteuid:     os.Geteuid,
+		currentUser: user.Current,
+		tempDir:     os.TempDir,
+	})
+}
+
+func detectCacheDirWithDeps(configuredDir string, deps cacheDetectDeps) string {
 	env := cacheEnv{
-		goos:           runtime.GOOS,
+		goos:           deps.goos,
 		configuredDir:  configuredDir,
-		resticCacheDir: os.Getenv("RESTIC_CACHE_DIR"),
-		xdgCacheHome:   os.Getenv("XDG_CACHE_HOME"),
-		home:           os.Getenv("HOME"),
-		localAppData:   os.Getenv("LocalAppData"),
-		euid:           os.Geteuid(),
+		resticCacheDir: deps.getenv("RESTIC_CACHE_DIR"),
+		xdgCacheHome:   deps.getenv("XDG_CACHE_HOME"),
+		home:           deps.getenv("HOME"),
+		localAppData:   deps.getenv("LocalAppData"),
+		euid:           deps.geteuid(),
 	}
 	// Resolve passwd and temp paths only when ambient cache variables are absent.
 	if strings.TrimSpace(env.configuredDir) == "" && strings.TrimSpace(env.resticCacheDir) == "" {
@@ -90,13 +108,18 @@ func detectCacheDir(configuredDir string) string {
 			needFallback = strings.TrimSpace(env.xdgCacheHome) == "" && strings.TrimSpace(env.home) == ""
 		}
 		if needFallback {
-			if env.goos != "windows" && env.euid != 0 {
-				if u, err := user.Current(); err == nil {
+			if env.goos != "windows" && (env.euid != 0 || env.goos == "darwin") {
+				if u, err := deps.currentUser(); err == nil && u != nil {
 					env.passwdHome = u.HomeDir
 				}
 			}
-			env.tempDir = os.TempDir()
+			env.tempDir = deps.tempDir()
 		}
 	}
 	return resolveCacheDir(env)
+}
+
+func hasBlankAmbientCacheDir() bool {
+	val, ok := os.LookupEnv("RESTIC_CACHE_DIR")
+	return ok && strings.TrimSpace(val) == ""
 }

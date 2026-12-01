@@ -592,6 +592,79 @@ func TestClientNilRunner(t *testing.T) {
 	}
 }
 
+type failingWriter struct {
+	err error
+}
+
+func (w failingWriter) Write(_ []byte) (int, error) {
+	return 0, w.err
+}
+
+func TestClientRemoteAddress(t *testing.T) {
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+		t.Setenv(key, "")
+	}
+
+	dir := t.TempDir()
+	uriFile := writeSecret(t, dir, "repo.uri", "rest:https://backup.example.com/repo\n", 0o600)
+	emptyURIFile := writeSecret(t, dir, "empty.uri", "   \n", 0o600)
+
+	t.Run("inline remote URI", func(t *testing.T) {
+		c := NewClient(config.RepositoryConfig{
+			URI: "s3:HTTPS://truenas.example.com:9000/restic",
+		}, &stubRunner{})
+		addr, remote, err := c.RemoteAddress()
+		if err != nil || !remote || addr != "truenas.example.com:9000" {
+			t.Fatalf("RemoteAddress got (%q, %t, %v), want (truenas.example.com:9000, true, nil)", addr, remote, err)
+		}
+	})
+
+	t.Run("URIFile remote URI", func(t *testing.T) {
+		c := NewClient(config.RepositoryConfig{
+			URIFile: uriFile,
+		}, &stubRunner{})
+		addr, remote, err := c.RemoteAddress()
+		if err != nil || !remote || addr != "backup.example.com:443" {
+			t.Fatalf("RemoteAddress got (%q, %t, %v), want (backup.example.com:443, true, nil)", addr, remote, err)
+		}
+	})
+
+	t.Run("local URI returns false", func(t *testing.T) {
+		c := NewClient(config.RepositoryConfig{
+			URI: "/srv/restic",
+		}, &stubRunner{})
+		addr, remote, err := c.RemoteAddress()
+		if err != nil || remote || addr != "" {
+			t.Fatalf("RemoteAddress got (%q, %t, %v), want (\"\", false, nil)", addr, remote, err)
+		}
+	})
+
+	t.Run("empty URI and URIFile returns error", func(t *testing.T) {
+		c := NewClient(config.RepositoryConfig{}, &stubRunner{})
+		if _, _, err := c.RemoteAddress(); err == nil {
+			t.Fatalf("expected error for empty URI and URIFile")
+		}
+	})
+
+	t.Run("missing URIFile returns error", func(t *testing.T) {
+		c := NewClient(config.RepositoryConfig{
+			URIFile: filepath.Join(dir, "missing.uri"),
+		}, &stubRunner{})
+		if _, _, err := c.RemoteAddress(); err == nil {
+			t.Fatalf("expected error for missing URIFile")
+		}
+	})
+
+	t.Run("empty URIFile returns error", func(t *testing.T) {
+		c := NewClient(config.RepositoryConfig{
+			URIFile: emptyURIFile,
+		}, &stubRunner{})
+		if _, _, err := c.RemoteAddress(); err == nil {
+			t.Fatalf("expected error for empty URIFile")
+		}
+	})
+}
+
 func TestClientSelfUpdateUnsupportedDetection(t *testing.T) {
 	t.Run("limitedBuffer caps stored bytes and reports full write length", func(t *testing.T) {
 		b := &limitedBuffer{max: 8}
@@ -607,7 +680,9 @@ func TestClientSelfUpdateUnsupportedDetection(t *testing.T) {
 	t.Run("SelfUpdate classifies unknown command stderr and streams stderr", func(t *testing.T) {
 		sr := &stubRunner{
 			fn: func(_ int, spec runner.CommandSpec) (int, error) {
-				_, _ = spec.Stderr.Write([]byte(`unknown command "self-update" for "restic"` + "\n"))
+				if _, err := spec.Stderr.Write([]byte(`unknown command "self-update" for "restic"` + "\n")); err != nil {
+					t.Errorf("write stderr: %v", err)
+				}
 				return 1, errors.New("exit status 1")
 			},
 		}
@@ -619,6 +694,42 @@ func TestClientSelfUpdateUnsupportedDetection(t *testing.T) {
 		}
 		if !strings.Contains(stderr.String(), `unknown command "self-update"`) {
 			t.Fatalf("expected stderr to be streamed, got %q", stderr.String())
+		}
+	})
+
+	t.Run("SelfUpdate classifies unknown command even when caller stderr writer fails", func(t *testing.T) {
+		sr := &stubRunner{
+			fn: func(_ int, spec runner.CommandSpec) (int, error) {
+				if _, err := spec.Stderr.Write([]byte(`unknown command "self-update" for "restic"` + "\n")); err == nil {
+					t.Errorf("expected failing caller writer error")
+				}
+				return 1, errors.New("exit status 1")
+			},
+		}
+		c := NewClient(config.RepositoryConfig{ResticBinary: "restic"}, sr)
+		code, err := c.SelfUpdate(context.Background(), &bytes.Buffer{}, failingWriter{err: errors.New("broken pipe")})
+		if code != 1 || !errors.Is(err, ErrSelfUpdateUnsupported) {
+			t.Fatalf("got code=%d err=%v, want code=1 ErrSelfUpdateUnsupported", code, err)
+		}
+	})
+
+	t.Run("SelfUpdate classifies unknown command on stdout", func(t *testing.T) {
+		sr := &stubRunner{
+			fn: func(_ int, spec runner.CommandSpec) (int, error) {
+				if _, err := spec.Stdout.Write([]byte(`unknown command "self-update" for "restic"` + "\n")); err != nil {
+					t.Errorf("write stdout: %v", err)
+				}
+				return 1, nil
+			},
+		}
+		c := NewClient(config.RepositoryConfig{ResticBinary: "restic"}, sr)
+		var stdout bytes.Buffer
+		code, err := c.SelfUpdate(context.Background(), &stdout, &bytes.Buffer{})
+		if code != 1 || !errors.Is(err, ErrSelfUpdateUnsupported) {
+			t.Fatalf("got code=%d err=%v, want code=1 ErrSelfUpdateUnsupported", code, err)
+		}
+		if !strings.Contains(stdout.String(), `unknown command "self-update"`) {
+			t.Fatalf("expected stdout to be streamed, got %q", stdout.String())
 		}
 	})
 
@@ -637,7 +748,9 @@ func TestClientSelfUpdateUnsupportedDetection(t *testing.T) {
 
 		unsupported := NewClient(config.RepositoryConfig{ResticBinary: "restic"}, &stubRunner{
 			fn: func(_ int, spec runner.CommandSpec) (int, error) {
-				_, _ = spec.Stderr.Write([]byte(`unknown command "self-update" for "restic"` + "\n"))
+				if _, err := spec.Stderr.Write([]byte(`unknown command "self-update" for "restic"` + "\n")); err != nil {
+					t.Errorf("write stderr: %v", err)
+				}
 				return 1, errors.New("exit status 1")
 			},
 		})

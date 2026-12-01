@@ -167,7 +167,7 @@ func assertProcessTerminated(t *testing.T, pid int) {
 			return
 		}
 		if time.Now().After(deadline) {
-			// Kill leaked test grandchild before failing so the test leaves no orphan behind.
+			// Ignore kill error because the test process may have exited already.
 			_ = proc.Kill()
 			t.Fatalf("grandchild pid %d still alive after Run returned (signal 0 err=%v)", pid, sigErr)
 		}
@@ -284,7 +284,7 @@ func TestExecRunnerSignalCancellationAndWaitDelay(t *testing.T) {
 		select {
 		case res = <-done:
 		case <-time.After(3 * time.Second):
-			// Kill the leaked grandchild before failing the test.
+			// Ignore kill error because the test process may have exited already.
 			_ = proc.Kill()
 			t.Fatal("Run hung past WaitDelay on SIGTERM-ignoring process group")
 		}
@@ -300,6 +300,33 @@ func TestExecRunnerSignalCancellationAndWaitDelay(t *testing.T) {
 			t.Fatalf("Run exceeded WaitDelay on SIGTERM-ignoring process group: %v", elapsed)
 		}
 		assertProcessTerminated(t, grandchildPID)
+	})
+
+	t.Run("simultaneous exit and context cancellation stays race-free", func(t *testing.T) {
+		r := ExecRunner{WaitDelay: 200 * time.Millisecond}
+		for i := 0; i < 20; i++ {
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func(delay time.Duration) {
+				defer close(done)
+				time.Sleep(delay)
+				cancel()
+			}(time.Duration(i%5) * time.Millisecond)
+
+			code, err := r.Run(ctx, CommandSpec{
+				Name: "/bin/sh",
+				Args: []string{"-c", "exit 0"},
+			})
+			cancel()
+			<-done
+
+			if err == nil && code != 0 {
+				t.Fatalf("iteration %d: got code=%d with nil error", i, code)
+			}
+			if err != nil && code <= 0 {
+				t.Fatalf("iteration %d: got non-positive code=%d with err=%v", i, code, err)
+			}
+		}
 	})
 }
 

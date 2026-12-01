@@ -485,6 +485,7 @@ wait "$!"
 			}
 			defer func() {
 				if cmd.Process != nil {
+					// Process group may already have exited cleanly after handling the signal.
 					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 				}
 			}()

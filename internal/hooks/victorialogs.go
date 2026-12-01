@@ -15,14 +15,10 @@ import (
 
 const maxVLogsListBytes = 4 * 1024 * 1024
 
-func (m *Manager) runVLogsPre(ctx context.Context, cfg config.VLogsHookConfig, stdout, stderr io.Writer) error {
+func validateVLogsConfig(cfg config.VLogsHookConfig) error {
 	if err := validateHTTPURL("hooks.victorialogs.endpoint", cfg.Endpoint); err != nil {
 		return err
 	}
-	targetURL := strings.TrimRight(cfg.Endpoint, "/") + "/internal/partition/snapshot/create"
-	writeLogLine(stdout, "[hook:victorialogs] creating snapshot via %s\n", targetURL)
-
-	var body []byte
 	if cfg.PodmanPod != "" {
 		if cfg.CACertFile != "" || cfg.InsecureTLS {
 			return errors.New("hooks.victorialogs cannot use ca_cert_file or insecure_tls with podman_pod")
@@ -33,6 +29,19 @@ func (m *Manager) runVLogsPre(ctx context.Context, cfg config.VLogsHookConfig, s
 		if err := validatePodmanToken("hooks.victorialogs.helper_image", cfg.HelperImage); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func (m *Manager) runVLogsPre(ctx context.Context, cfg config.VLogsHookConfig, stdout, stderr io.Writer) error {
+	if err := validateVLogsConfig(cfg); err != nil {
+		return err
+	}
+	targetURL := strings.TrimRight(cfg.Endpoint, "/") + "/internal/partition/snapshot/create"
+	writeLogLine(stdout, "[hook:victorialogs] creating snapshot via %s\n", targetURL)
+
+	var body []byte
+	if cfg.PodmanPod != "" {
 		buf := limitedBuffer{limit: maxVLogsListBytes}
 		args := []string{"run", "--rm", "--pod", cfg.PodmanPod, cfg.HelperImage, "wget", "-O", "-", "--post-data=", "--", targetURL}
 		code, err := m.runPodmanCommand(ctx, cfg.Timeout.Duration, cfg.PodmanBinary, args, &buf, stderr)
@@ -56,7 +65,7 @@ func (m *Manager) runVLogsPre(ctx context.Context, cfg config.VLogsHookConfig, s
 }
 
 func (m *Manager) runVLogsPost(ctx context.Context, cfg config.VLogsHookConfig, stdout, stderr io.Writer) error {
-	if err := validateHTTPURL("hooks.victorialogs.endpoint", cfg.Endpoint); err != nil {
+	if err := validateVLogsConfig(cfg); err != nil {
 		return err
 	}
 	base := strings.TrimRight(cfg.Endpoint, "/")
@@ -65,15 +74,6 @@ func (m *Manager) runVLogsPost(ctx context.Context, cfg config.VLogsHookConfig, 
 
 	var rawList []byte
 	if cfg.PodmanPod != "" {
-		if cfg.CACertFile != "" || cfg.InsecureTLS {
-			return errors.New("hooks.victorialogs cannot use ca_cert_file or insecure_tls with podman_pod")
-		}
-		if err := validatePodmanToken("hooks.victorialogs.podman_pod", cfg.PodmanPod); err != nil {
-			return err
-		}
-		if err := validatePodmanToken("hooks.victorialogs.helper_image", cfg.HelperImage); err != nil {
-			return err
-		}
 		buf := limitedBuffer{limit: maxVLogsListBytes}
 		args := []string{"run", "--rm", "--pod", cfg.PodmanPod, cfg.HelperImage, "wget", "-O", "-", "--", listURL}
 		code, err := m.runPodmanCommand(ctx, cfg.Timeout.Duration, cfg.PodmanBinary, args, &buf, stderr)

@@ -92,6 +92,39 @@ func TestBuildMirrorArgs(t *testing.T) {
 		t.Fatalf("rclone insecure cleanup got %v want %v", got, wantCleanupInsecure)
 	}
 
+	rcloneWhitespace := config.MirrorConfig{
+		Type:        "rclone",
+		ConfigFile:  " \t ",
+		CACertFile:  "   ",
+		Source:      "local:restic",
+		Destination: "cloud:backups",
+		InsecureTLS: true,
+	}
+	wantSyncWhitespace := []string{"sync", "-v", "--no-check-certificate", "--", "local:restic", "cloud:backups"}
+	if got := BuildRcloneSyncArgs(rcloneWhitespace); !reflect.DeepEqual(got, wantSyncWhitespace) {
+		t.Fatalf("rclone whitespace sync got %v want %v", got, wantSyncWhitespace)
+	}
+	wantCleanupWhitespace := []string{"cleanup", "-v", "--no-check-certificate", "--", "cloud:backups"}
+	if got := BuildRcloneCleanupArgs(rcloneWhitespace); !reflect.DeepEqual(got, wantCleanupWhitespace) {
+		t.Fatalf("rclone whitespace cleanup got %v want %v", got, wantCleanupWhitespace)
+	}
+
+	rclonePadded := config.MirrorConfig{
+		Type:        "rclone",
+		ConfigFile:  "  /etc/restic/rclone.conf  ",
+		CACertFile:  "  /etc/ssl/ca.pem  ",
+		Source:      "local:restic",
+		Destination: "cloud:backups",
+	}
+	wantSyncPadded := []string{"sync", "-v", "--config=/etc/restic/rclone.conf", "--ca-cert=/etc/ssl/ca.pem", "--", "local:restic", "cloud:backups"}
+	if got := BuildRcloneSyncArgs(rclonePadded); !reflect.DeepEqual(got, wantSyncPadded) {
+		t.Fatalf("rclone padded sync got %v want %v", got, wantSyncPadded)
+	}
+	wantCleanupPadded := []string{"cleanup", "-v", "--config=/etc/restic/rclone.conf", "--ca-cert=/etc/ssl/ca.pem", "--", "cloud:backups"}
+	if got := BuildRcloneCleanupArgs(rclonePadded); !reflect.DeepEqual(got, wantCleanupPadded) {
+		t.Fatalf("rclone padded cleanup got %v want %v", got, wantCleanupPadded)
+	}
+
 	mcCfg := config.MirrorConfig{
 		Type:        "mc",
 		Source:      "-local/restic",
@@ -385,6 +418,28 @@ func TestRunRcloneSyncAndCleanup(t *testing.T) {
 		}
 		if len(sr.calls) != 1 {
 			t.Fatalf("expected cleanup to be skipped after cancel, got %d calls", len(sr.calls))
+		}
+	})
+
+	t.Run("whitespace-only ca_cert_file and config_file work with insecure_tls", func(t *testing.T) {
+		cfg := baseCfg
+		cfg.ConfigFile = "  \t "
+		cfg.CACertFile = "   "
+		cfg.InsecureTLS = true
+		sr := &stubRunner{}
+		code, err := Run(context.Background(), sr, cfg, nil, nil, nil)
+		if code != 0 || err != nil {
+			t.Fatalf("expected success, got code=%d err=%v", code, err)
+		}
+		if len(sr.calls) != 2 {
+			t.Fatalf("expected 2 calls, got %d", len(sr.calls))
+		}
+		for _, call := range sr.calls {
+			for _, arg := range call.Args {
+				if strings.HasPrefix(arg, "--ca-cert=") || strings.HasPrefix(arg, "--config=") {
+					t.Fatalf("unexpected blank flag %q in args %v", arg, call.Args)
+				}
+			}
 		}
 	})
 }

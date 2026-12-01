@@ -928,7 +928,11 @@ destination = "remote:dst"
 	if err := os.Chmod(unreadableExclude, 0o000); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(unreadableExclude, 0o600) })
+	t.Cleanup(func() {
+		if err := os.Chmod(unreadableExclude, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("restore permissions on %q: %v", unreadableExclude, err)
+		}
+	})
 
 	badExcludesCfg := writeCfg("bad-excludes.toml", `
 [repository]
@@ -1888,7 +1892,7 @@ destination = "b2:bucket"
 	if code := run([]string{"--config", managedCfg, "validate"}, nil, &out, &errBuf); code != 0 {
 		t.Fatalf("validate failed for uninstalled managed tools: code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
-	if !strings.Contains(out.String(), "is not installed yet") || !strings.Contains(out.String(), "Configuration is valid") {
+	if !strings.Contains(out.String(), "does not exist yet") || !strings.Contains(out.String(), "Configuration is valid") {
 		t.Fatalf("unexpected validate output: %q", out.String())
 	}
 
@@ -1911,11 +1915,13 @@ destination = "b2:bucket"
 		t.Fatalf("unexpected tools status JSON: %q", out.String())
 	}
 
-	// Usage and invalid arguments return exit code 0 for --help and 2 for invalid options.
-	out.Reset()
-	errBuf.Reset()
-	if code := run([]string{"tools", "--help"}, nil, &out, &errBuf); code != 0 {
-		t.Fatalf("tools --help returned %d, want 0", code)
+	// Usage and invalid arguments return exit code 0 for help flags and 2 for invalid options.
+	for _, helpArg := range []string{"-h", "-help", "--help"} {
+		out.Reset()
+		errBuf.Reset()
+		if code := run([]string{"tools", helpArg}, nil, &out, &errBuf); code != 0 {
+			t.Fatalf("tools %s returned %d, want 0", helpArg, code)
+		}
 	}
 	for _, badArgs := range [][]string{
 		{"tools"},
@@ -1947,4 +1953,164 @@ targets = ["`+filepath.ToSlash(dir)+`"]
 	if code := run([]string{"--config", unmanagedCfg, "tools", "sync"}, nil, &out, &errBuf); code != 1 {
 		t.Fatalf("expected exit 1 for tools sync when unmanaged, got %d (err=%q)", code, errBuf.String())
 	}
+}
+
+func TestValidateRejectsSymlinkManagedPathsAndToolsStatusTimestamps(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink test requires unix permissions")
+	}
+
+	dir := t.TempDir()
+	passFile := filepath.Join(dir, "pass")
+	if err := os.WriteFile(passFile, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("validate rejects dangling symlink managed binary", func(t *testing.T) {
+		toolsDir := filepath.Join(dir, "bin-dangling")
+		if err := os.MkdirAll(toolsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(dir, "does-not-exist"), filepath.Join(toolsDir, "restic")); err != nil {
+			t.Fatal(err)
+		}
+
+		cfgPath := filepath.Join(dir, "dangling.toml")
+		body := `
+[repository]
+uri = "local:/tmp/repo"
+password_file = "` + filepath.ToSlash(passFile) + `"
+
+[tools]
+managed = true
+dir = "` + filepath.ToSlash(toolsDir) + `"
+
+[backup]
+targets = ["` + filepath.ToSlash(dir) + `"]
+`
+		if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, errBuf bytes.Buffer
+		if code := run([]string{"--config", cfgPath, "validate"}, nil, &out, &errBuf); code != 1 {
+			t.Fatalf("expected validate to fail on dangling symlink binary, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "must not be a symbolic link") {
+			t.Fatalf("expected symlink error on stderr, got %q", errBuf.String())
+		}
+	})
+
+	t.Run("validate rejects symlink tools.dir", func(t *testing.T) {
+		realDir := filepath.Join(dir, "real-tools")
+		if err := os.MkdirAll(realDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := filepath.Join(dir, "link-tools")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, tc := range []struct {
+			name    string
+			cfgName string
+			dirVal  string
+		}{
+			{
+				name:    "without trailing slash",
+				cfgName: "linkdir.toml",
+				dirVal:  filepath.ToSlash(linkDir),
+			},
+			{
+				name:    "with trailing slash",
+				cfgName: "linkdir-slash.toml",
+				dirVal:  filepath.ToSlash(linkDir) + "/",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfgPath := filepath.Join(dir, tc.cfgName)
+				body := `
+[repository]
+uri = "local:/tmp/repo"
+password_file = "` + filepath.ToSlash(passFile) + `"
+
+[tools]
+managed = true
+dir = "` + tc.dirVal + `"
+
+[backup]
+targets = ["` + filepath.ToSlash(dir) + `"]
+`
+				if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				var out, errBuf bytes.Buffer
+				if code := run([]string{"--config", cfgPath, "validate"}, nil, &out, &errBuf); code != 1 {
+					t.Fatalf("expected validate to fail on symlink tools.dir (%s), got code=%d out=%q err=%q", tc.dirVal, code, out.String(), errBuf.String())
+				}
+				if !strings.Contains(errBuf.String(), "tools.dir") || !strings.Contains(errBuf.String(), "must not be a symbolic link") {
+					t.Fatalf("expected tools.dir symlink error on stderr (%s), got %q", tc.dirVal, errBuf.String())
+				}
+			})
+		}
+	})
+
+	t.Run("tools status prints installed version and cooldown timestamps", func(t *testing.T) {
+		toolsDir := filepath.Join(dir, "installed-tools")
+		if err := os.MkdirAll(toolsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		resticBin := filepath.Join(toolsDir, "restic")
+		if err := os.WriteFile(resticBin, []byte("#!/bin/sh\necho restic 0.18.0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stateJSON := `{
+  "tools": {
+    "restic": {
+      "version": "0.18.0",
+      "checked_at": "2026-12-01T10:00:00Z",
+      "updated_at": "2026-12-01T10:00:00Z"
+    }
+  }
+}
+`
+		if err := os.WriteFile(filepath.Join(toolsDir, ".state.json"), []byte(stateJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		cfgPath := filepath.Join(dir, "installed.toml")
+		body := `
+[repository]
+uri = "local:/tmp/repo"
+password_file = "` + filepath.ToSlash(passFile) + `"
+
+[tools]
+managed = true
+dir = "` + filepath.ToSlash(toolsDir) + `"
+auto_update = true
+update_interval = "24h"
+
+[backup]
+targets = ["` + filepath.ToSlash(dir) + `"]
+`
+		if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var out, errBuf bytes.Buffer
+		if code := run([]string{"--config", cfgPath, "tools", "status"}, nil, &out, &errBuf); code != 0 {
+			t.Fatalf("tools status failed: code=%d err=%q", code, errBuf.String())
+		}
+		got := out.String()
+		for _, want := range []string{
+			"- restic: installed (version=0.18.0",
+			"checked=2026-12-01T10:00:00Z",
+			"next_check=2026-12-02T10:00:00Z",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("expected %q in tools status output, got:\n%s", want, got)
+			}
+		}
+	})
 }

@@ -7,8 +7,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -23,7 +25,16 @@ const (
 	resticBZ2V1Base64 = "QlpoOTFBWSZTWa5BObMAAAJZgAAQaAPogBphnAAgACKADJtRk0KBpoZGTE0FvUGmlPcAFU28jvhnIs/F3JFOFCQrkE5swA=="
 	// bzip2-compressed "#!/bin/sh\necho restic-0.18.0\n"
 	resticBZ2V2Base64 = "QlpoOTFBWSZTWTnCAAEAAAJZgAAQaAPgQBphnAAgADFMJpoDTEKAZMnqNMhBs3G8myrQBmXziIJ4RD+LuSKcKEgc4QAAgA=="
+	// bzip2-compressed empty payload (0 bytes)
+	emptyBZ2Base64 = "QlpoORdyRThQkAAAAAA="
 )
+
+func writeResp(t *testing.T, w http.ResponseWriter, data []byte) {
+	t.Helper()
+	if _, err := w.Write(data); err != nil {
+		t.Errorf("write HTTP response: %v", err)
+	}
+}
 
 func mustDecodeBase64(t *testing.T, s string) []byte {
 	t.Helper()
@@ -138,20 +149,29 @@ func TestManagerResticInstallCooldownAndUpdate(t *testing.T) {
 		ver := currentVer.Load().(string)
 		switch r.URL.Path {
 		case "/repos/restic/restic/releases/latest":
+			if got := r.Header.Get("Accept"); got != "application/vnd.github+json" {
+				t.Errorf("restic metadata request Accept header = %q, want application/vnd.github+json", got)
+			}
 			metaHits.Add(1)
-			_, _ = w.Write([]byte(`{"tag_name":"v` + ver + `"}`))
+			writeResp(t, w, []byte(`{"tag_name":"v`+ver+`"}`))
 		case "/restic/restic/releases/download/v0.17.3/SHA256SUMS":
-			_, _ = w.Write([]byte(v1Sum + "  restic_0.17.3_linux_amd64.bz2\n"))
+			if got := r.Header.Get("Accept"); got != "" {
+				t.Errorf("checksum request must not send Accept header, got %q", got)
+			}
+			writeResp(t, w, []byte(v1Sum+"  restic_0.17.3_linux_amd64.bz2\n"))
 		case "/restic/restic/releases/download/v0.17.3/restic_0.17.3_linux_amd64.bz2":
+			if got := r.Header.Get("Accept"); got != "" {
+				t.Errorf("download request must not send Accept header, got %q", got)
+			}
 			downloadHits.Add(1)
 			http.Redirect(w, r, "/cdn/restic-v1.bz2", http.StatusFound)
 		case "/cdn/restic-v1.bz2":
-			_, _ = w.Write(v1BZ2)
+			writeResp(t, w, v1BZ2)
 		case "/restic/restic/releases/download/v0.18.0/SHA256SUMS":
-			_, _ = w.Write([]byte(v2Sum + "  restic_0.18.0_linux_amd64.bz2\n"))
+			writeResp(t, w, []byte(v2Sum+"  restic_0.18.0_linux_amd64.bz2\n"))
 		case "/restic/restic/releases/download/v0.18.0/restic_0.18.0_linux_amd64.bz2":
 			downloadHits.Add(1)
-			_, _ = w.Write(v2BZ2)
+			writeResp(t, w, v2BZ2)
 		default:
 			http.NotFound(w, r)
 		}
@@ -240,16 +260,16 @@ func TestManagerRcloneAndMCProviders(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/version.txt":
-			_, _ = w.Write([]byte("rclone v1.69.1\n"))
+			writeResp(t, w, []byte("rclone v1.69.1\n"))
 		case "/v1.69.1/SHA256SUMS":
-			_, _ = w.Write([]byte(rcloneSum + "  rclone-v1.69.1-linux-amd64.zip\n"))
+			writeResp(t, w, []byte(rcloneSum+"  rclone-v1.69.1-linux-amd64.zip\n"))
 		case "/v1.69.1/rclone-v1.69.1-linux-amd64.zip":
-			_, _ = w.Write(rcloneZip)
+			writeResp(t, w, rcloneZip)
 		case "/client/mc/release/linux-amd64/mc.sha256sum":
-			_, _ = w.Write([]byte(mcSum + "  mc.RELEASE.2025-08-13T08-35-41Z\n"))
+			writeResp(t, w, []byte(mcSum+"  mc.RELEASE.2025-08-13T08-35-41Z\n"))
 		case "/client/mc/release/linux-amd64/mc":
 			mcDownloads.Add(1)
-			_, _ = w.Write(mcBin)
+			writeResp(t, w, mcBin)
 		default:
 			http.NotFound(w, r)
 		}
@@ -302,9 +322,9 @@ func TestManagerSecurityGuards(t *testing.T) {
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/client/mc/release/linux-amd64/mc.sha256sum":
-				_, _ = w.Write([]byte(strings.Repeat("f", 64) + "  mc.RELEASE.2026-01-01T00-00-00Z\n"))
+				writeResp(t, w, []byte(strings.Repeat("f", 64)+"  mc.RELEASE.2026-01-01T00-00-00Z\n"))
 			case "/client/mc/release/linux-amd64/mc":
-				_, _ = w.Write(badPayload)
+				writeResp(t, w, badPayload)
 			default:
 				http.NotFound(w, r)
 			}
@@ -323,7 +343,7 @@ func TestManagerSecurityGuards(t *testing.T) {
 			HTTPClient: srv.Client(),
 			Endpoints:  Endpoints{MC: srv.URL},
 		}
-		if _, err := mgr.Ensure(context.Background(), "mc", true, 0, true); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+		if _, err := mgr.Ensure(context.Background(), "mc", true, 0, true); err == nil || !strings.Contains(err.Error(), "SHA-256 does not match") {
 			t.Fatalf("expected SHA-256 mismatch error, got %v", err)
 		}
 		got, err := os.ReadFile(existing)
@@ -343,7 +363,7 @@ func TestManagerSecurityGuards(t *testing.T) {
 
 	t.Run("rejects plain HTTP endpoint", func(t *testing.T) {
 		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = w.Write([]byte("insecure"))
+			writeResp(t, w, []byte("insecure"))
 		}))
 		defer httpSrv.Close()
 
@@ -391,8 +411,8 @@ func TestManagerSecurityGuards(t *testing.T) {
 			t.Fatal(err)
 		}
 		mgr := &Manager{Dir: symDir, GOOS: "linux", GOARCH: "amd64"}
-		if _, err := mgr.Ensure(context.Background(), "mc", false, 0, false); err == nil || !strings.Contains(err.Error(), "symbolic link") {
-			t.Fatalf("expected symlink dir rejection, got %v", err)
+		if _, err := mgr.Ensure(context.Background(), "mc", false, 0, false); !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("expected ErrUnsafePath for symlink dir, got %v", err)
 		}
 
 		realTarget := filepath.Join(realDir, "other")
@@ -403,8 +423,543 @@ func TestManagerSecurityGuards(t *testing.T) {
 			t.Fatal(err)
 		}
 		mgr2 := &Manager{Dir: realDir, GOOS: "linux", GOARCH: "amd64"}
-		if _, err := mgr2.Ensure(context.Background(), "mc", false, 0, false); err == nil || !strings.Contains(err.Error(), "symbolic link") {
-			t.Fatalf("expected symlink binary rejection, got %v", err)
+		if _, err := mgr2.Ensure(context.Background(), "mc", false, 0, false); !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("expected ErrUnsafePath for symlink binary, got %v", err)
+		}
+	})
+}
+
+func TestNewManagerAndNeedsWork(t *testing.T) {
+	mDefault := NewManager("/tmp/tools", 0)
+	if mDefault.Timeout != defaultDownloadTimeout {
+		t.Fatalf("NewManager default timeout = %v, want %v", mDefault.Timeout, defaultDownloadTimeout)
+	}
+	if mDefault.GOOS != runtime.GOOS || mDefault.GOARCH != runtime.GOARCH || mDefault.Now == nil {
+		t.Fatalf("NewManager defaults not initialized: %+v", mDefault)
+	}
+
+	mCustom := NewManager("/tmp/tools", 30*time.Second)
+	if mCustom.Timeout != 30*time.Second {
+		t.Fatalf("NewManager custom timeout = %v, want 30s", mCustom.Timeout)
+	}
+
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	mgr := &Manager{
+		Dir:    dir,
+		GOOS:   "linux",
+		GOARCH: "amd64",
+		Now:    func() time.Time { return now },
+	}
+
+	// Invalid tool names never need work.
+	if mgr.NeedsWork("../../bin/sh", true, time.Hour, true) {
+		t.Fatalf("NeedsWork must return false for invalid tool name")
+	}
+
+	// Missing binary needs work even when autoUpdate is false.
+	if !mgr.NeedsWork("restic", false, time.Hour, false) {
+		t.Fatalf("NeedsWork must return true when binary is missing")
+	}
+
+	// Install binary without state file.
+	if err := os.WriteFile(mgr.BinaryPath("restic"), []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if mgr.NeedsWork("restic", false, time.Hour, false) {
+		t.Fatalf("NeedsWork must return false when binary exists and autoUpdate is false")
+	}
+	if !mgr.NeedsWork("restic", false, time.Hour, true) {
+		t.Fatalf("NeedsWork must return true when forceUpdate is true")
+	}
+	if !mgr.NeedsWork("restic", true, 0, false) {
+		t.Fatalf("NeedsWork must return true when interval <= 0")
+	}
+	if !mgr.NeedsWork("restic", true, time.Hour, false) {
+		t.Fatalf("NeedsWork must return true when state entry is missing")
+	}
+
+	// Save a recent check timestamp: within cooldown -> false.
+	if err := saveState(dir, stateFile{
+		Tools: map[string]ToolState{
+			"restic": {Version: "0.18.0", CheckedAt: now.Add(-10 * time.Minute)},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if mgr.NeedsWork("restic", true, time.Hour, false) {
+		t.Fatalf("NeedsWork must return false within cooldown")
+	}
+
+	// Advance clock past cooldown -> true.
+	now = now.Add(time.Hour)
+	if !mgr.NeedsWork("restic", true, time.Hour, false) {
+		t.Fatalf("NeedsWork must return true after cooldown expires")
+	}
+
+	// Backward clock skew (CheckedAt in future) -> cooldown expired -> true.
+	now = now.Add(-2 * time.Hour)
+	if !mgr.NeedsWork("restic", true, time.Hour, false) {
+		t.Fatalf("NeedsWork must return true on backward clock skew")
+	}
+}
+
+func TestInvalidToolNamesRejected(t *testing.T) {
+	dir := t.TempDir()
+	mgr := &Manager{Dir: dir, GOOS: "linux", GOARCH: "amd64"}
+	badTools := []string{"", "../../bin/sh", "restic/..", "unknown", "RESTIC"}
+
+	for _, tool := range badTools {
+		if got := mgr.BinaryPath(tool); got != "" {
+			t.Fatalf("BinaryPath(%q) = %q, want empty string", tool, got)
+		}
+		if mgr.NeedsWork(tool, true, time.Hour, true) {
+			t.Fatalf("NeedsWork(%q) = true, want false", tool)
+		}
+		st := mgr.Status(tool, time.Hour)
+		if st.Tool != tool || st.Path != "" || st.Installed {
+			t.Fatalf("Status(%q) = %+v, want empty StatusEntry", tool, st)
+		}
+		if _, err := mgr.Ensure(context.Background(), tool, true, time.Hour, true); err == nil {
+			t.Fatalf("Ensure(%q) succeeded, want error", tool)
+		}
+	}
+}
+
+func TestStrictVersionAndURLValidation(t *testing.T) {
+	badTags := []string{"", "v", "v1.0?x=1", "v1.0#frag", "v1.0%20", "v1..0", "../bad", "very-bad"}
+	for _, tag := range badTags {
+		if _, err := parseResticVersionTag(tag); err == nil {
+			t.Fatalf("parseResticVersionTag(%q) succeeded, want error", tag)
+		}
+	}
+	for _, good := range []string{"v0.18.0", "0.18.0-rc1", "v1.2.3-beta.1"} {
+		if _, err := parseResticVersionTag(good); err != nil {
+			t.Fatalf("parseResticVersionTag(%q) failed: %v", good, err)
+		}
+	}
+
+	badRclone := []string{"", "invalid\n", "rclone very-bad-response\n", "rclone v1.0?x=1\n", "rclone v1..2\n", "rclone v1.0#f\n"}
+	for _, raw := range badRclone {
+		if _, err := parseRcloneVersionText([]byte(raw)); err == nil {
+			t.Fatalf("parseRcloneVersionText(%q) succeeded, want error", raw)
+		}
+	}
+
+	hosts := map[string]bool{"downloads.example.com": true}
+	urlCases := []struct {
+		raw     string
+		wantErr string
+	}{
+		{"https://user:pass@downloads.example.com/mc", "credentials"},
+		{"https://downloads.example.com/mc#section", "fragment"},
+		{"http://downloads.example.com/mc", "must use https"},
+		{"https://evil.example.com/mc", "not in allowlist"},
+	}
+	for _, tc := range urlCases {
+		u, err := url.Parse(tc.raw)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", tc.raw, err)
+		}
+		err = validateDownloadURL(u, hosts)
+		if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Fatalf("validateDownloadURL(%q) = %v, want substring %q", tc.raw, err, tc.wantErr)
+		}
+	}
+}
+
+func TestArchiveEdgeCases(t *testing.T) {
+	t.Run("corrupt bzip2", func(t *testing.T) {
+		var out bytes.Buffer
+		if err := extractBzip2(strings.NewReader("not-bzip2-data"), &out, maxExtractedBytes); err == nil {
+			t.Fatalf("expected error on corrupt bzip2")
+		}
+	})
+
+	t.Run("empty bzip2", func(t *testing.T) {
+		emptyBZ2 := mustDecodeBase64(t, emptyBZ2Base64)
+		var out bytes.Buffer
+		if err := extractBzip2(bytes.NewReader(emptyBZ2), &out, maxExtractedBytes); err == nil || !strings.Contains(err.Error(), "empty output") {
+			t.Fatalf("expected empty output error on empty bzip2, got %v", err)
+		}
+	})
+
+	t.Run("zip with symlink member is skipped", func(t *testing.T) {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+
+		// Add a symlink member named rclone.
+		symHeader := &zip.FileHeader{Name: "rclone-v1/rclone"}
+		symHeader.SetMode(os.ModeSymlink | 0o777)
+		sw, err := zw.CreateHeader(symHeader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sw.Write([]byte("/etc/passwd")); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		zipPath := filepath.Join(t.TempDir(), "sym.zip")
+		if err := os.WriteFile(zipPath, buf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := extractZipBinary(zipPath, "rclone", "rclone", &out, maxExtractedBytes); err == nil || !strings.Contains(err.Error(), "does not contain binary") {
+			t.Fatalf("expected symlink-only zip rejection, got %v", err)
+		}
+	})
+
+	t.Run("zip missing member", func(t *testing.T) {
+		zipPath := filepath.Join(t.TempDir(), "missing.zip")
+		if err := os.WriteFile(zipPath, makeZipBytes(t, map[string][]byte{"README.txt": []byte("hi")}), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := extractZipBinary(zipPath, "rclone", "rclone", &out, maxExtractedBytes); err == nil || !strings.Contains(err.Error(), "does not contain binary") {
+			t.Fatalf("expected missing binary error, got %v", err)
+		}
+	})
+
+	t.Run("zip duplicate member", func(t *testing.T) {
+		zipPath := filepath.Join(t.TempDir(), "dup.zip")
+		data := makeZipBytes(t, map[string][]byte{
+			"a/rclone": []byte("one"),
+			"b/rclone": []byte("two"),
+		})
+		if err := os.WriteFile(zipPath, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := extractZipBinary(zipPath, "rclone", "rclone", &out, maxExtractedBytes); err == nil || !strings.Contains(err.Error(), "multiple matching binaries") {
+			t.Fatalf("expected duplicate binary error, got %v", err)
+		}
+	})
+
+	t.Run("zip empty member", func(t *testing.T) {
+		zipPath := filepath.Join(t.TempDir(), "empty.zip")
+		data := makeZipBytes(t, map[string][]byte{"rclone": []byte{}})
+		if err := os.WriteFile(zipPath, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := extractZipBinary(zipPath, "rclone", "rclone", &out, maxExtractedBytes); err == nil || !strings.Contains(err.Error(), "file is empty") {
+			t.Fatalf("expected empty member error, got %v", err)
+		}
+	})
+
+	t.Run("windows restic exe zip extraction", func(t *testing.T) {
+		zipPath := filepath.Join(t.TempDir(), "restic-win.zip")
+		want := []byte("MZ-fake-windows-restic")
+		data := makeZipBytes(t, map[string][]byte{
+			"restic_0.18.0_windows_amd64.exe": want,
+		})
+		if err := os.WriteFile(zipPath, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := extractZipBinary(zipPath, "restic", "restic.exe", &out, maxExtractedBytes); err != nil {
+			t.Fatalf("windows restic zip extraction failed: %v", err)
+		}
+		if !bytes.Equal(out.Bytes(), want) {
+			t.Fatalf("extracted bytes = %q, want %q", out.Bytes(), want)
+		}
+	})
+}
+
+func TestStateRecoveryAndSymlinkFailClosed(t *testing.T) {
+	mcBin := []byte("#!/bin/sh\necho mc-good\n")
+	mcSum := sha256Hex(mcBin)
+	var hits atomic.Int32
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		switch r.URL.Path {
+		case "/client/mc/release/linux-amd64/mc.sha256sum":
+			writeResp(t, w, []byte(mcSum+"  mc.RELEASE.2026-01-01T00-00-00Z\n"))
+		case "/client/mc/release/linux-amd64/mc":
+			writeResp(t, w, mcBin)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	t.Run("corrupt state file self-heals", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, stateFilename), []byte("{corrupt-json"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mgr := &Manager{
+			Dir:        dir,
+			GOOS:       "linux",
+			GOARCH:     "amd64",
+			HTTPClient: srv.Client(),
+			Endpoints:  Endpoints{MC: srv.URL},
+		}
+		res, err := mgr.Ensure(context.Background(), "mc", true, time.Hour, false)
+		if err != nil || res.Action != ActionInstalled {
+			t.Fatalf("expected recovery install, got (%+v, %v)", res, err)
+		}
+		st, err := loadState(dir)
+		if err != nil || st.Tools["mc"].SHA256 != mcSum {
+			t.Fatalf("expected healed state file, got (%+v, %v)", st, err)
+		}
+	})
+
+	t.Run("symlink state file fails closed before any HTTP request", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix symlink test")
+		}
+		dir := t.TempDir()
+		target := filepath.Join(dir, "other.json")
+		if err := os.WriteFile(target, []byte(`{"tools":{}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(dir, stateFilename)); err != nil {
+			t.Fatal(err)
+		}
+		beforeHits := hits.Load()
+		mgr := &Manager{
+			Dir:        dir,
+			GOOS:       "linux",
+			GOARCH:     "amd64",
+			HTTPClient: srv.Client(),
+			Endpoints:  Endpoints{MC: srv.URL},
+		}
+		_, err := mgr.Ensure(context.Background(), "mc", true, time.Hour, false)
+		if !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("expected ErrUnsafePath, got %v", err)
+		}
+		if hits.Load() != beforeHits {
+			t.Fatalf("symlink state file must fail before issuing HTTP requests")
+		}
+	})
+
+	t.Run("symlink tools dir fails NeedsWork and Ensure within cooldown", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix symlink test")
+		}
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		base := t.TempDir()
+		realDir := filepath.Join(base, "real-tools")
+		if err := os.MkdirAll(realDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realDir, "mc"), mcBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := saveState(realDir, stateFile{
+			Tools: map[string]ToolState{
+				"mc": {
+					Version:   "2026-01-01T00-00-00Z",
+					SHA256:    mcSum,
+					CheckedAt: now.Add(-5 * time.Minute),
+					UpdatedAt: now.Add(-5 * time.Minute),
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := filepath.Join(base, "symlink-tools")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, dirCandidate := range []string{linkDir, linkDir + "/"} {
+			mgr := &Manager{
+				Dir:        dirCandidate,
+				GOOS:       "linux",
+				GOARCH:     "amd64",
+				Now:        func() time.Time { return now },
+				HTTPClient: srv.Client(),
+				Endpoints:  Endpoints{MC: srv.URL},
+			}
+			if st := mgr.Status("mc", time.Hour); st.Installed {
+				t.Fatalf("Status(dir=%q) must report Installed=false for symlinked tools dir", dirCandidate)
+			}
+			for _, autoUpdate := range []bool{false, true} {
+				if !mgr.NeedsWork("mc", autoUpdate, time.Hour, false) {
+					t.Fatalf("NeedsWork(dir=%q, autoUpdate=%v) must return true for symlinked tools dir", dirCandidate, autoUpdate)
+				}
+				beforeHits := hits.Load()
+				_, err := mgr.Ensure(context.Background(), "mc", autoUpdate, time.Hour, false)
+				if !errors.Is(err, ErrUnsafePath) {
+					t.Fatalf("Ensure(dir=%q, autoUpdate=%v) expected ErrUnsafePath, got %v", dirCandidate, autoUpdate, err)
+				}
+				if hits.Load() != beforeHits {
+					t.Fatalf("symlink tools dir (dir=%q, autoUpdate=%v) must fail before issuing HTTP requests", dirCandidate, autoUpdate)
+				}
+			}
+		}
+	})
+}
+
+func TestBinaryCorruptionRepairClockSkewAndActionPresent(t *testing.T) {
+	v1BZ2 := mustDecodeBase64(t, resticBZ2V1Base64)
+	v1Sum := sha256Hex(v1BZ2)
+	mcBin := []byte("#!/bin/sh\necho mc-good\n")
+	mcSum := sha256Hex(mcBin)
+	var resticDL, mcDL, metaHits atomic.Int32
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/restic/restic/releases/latest":
+			metaHits.Add(1)
+			writeResp(t, w, []byte(`{"tag_name":"v0.17.3"}`))
+		case "/restic/restic/releases/download/v0.17.3/SHA256SUMS":
+			writeResp(t, w, []byte(v1Sum+"  restic_0.17.3_linux_amd64.bz2\n"))
+		case "/restic/restic/releases/download/v0.17.3/restic_0.17.3_linux_amd64.bz2":
+			resticDL.Add(1)
+			writeResp(t, w, v1BZ2)
+		case "/client/mc/release/linux-amd64/mc.sha256sum":
+			writeResp(t, w, []byte(mcSum+"  mc.RELEASE.2026-01-01T00-00-00Z\n"))
+		case "/client/mc/release/linux-amd64/mc":
+			mcDL.Add(1)
+			writeResp(t, w, mcBin)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	mgr := &Manager{
+		Dir:        dir,
+		GOOS:       "linux",
+		GOARCH:     "amd64",
+		Now:        func() time.Time { return now },
+		HTTPClient: srv.Client(),
+		Endpoints: Endpoints{
+			ResticAPI:      srv.URL,
+			ResticDownload: srv.URL,
+			MC:             srv.URL,
+		},
+	}
+
+	// Install restic and mc.
+	if _, err := mgr.Ensure(context.Background(), "restic", true, 24*time.Hour, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Ensure(context.Background(), "mc", true, 24*time.Hour, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// ActionPresent when installed and autoUpdate is false makes zero HTTP requests.
+	prevMeta := metaHits.Load()
+	res, err := mgr.Ensure(context.Background(), "restic", false, 24*time.Hour, false)
+	if err != nil || res.Action != ActionPresent {
+		t.Fatalf("expected ActionPresent, got (%+v, %v)", res, err)
+	}
+	if metaHits.Load() != prevMeta {
+		t.Fatalf("ActionPresent must not make HTTP requests")
+	}
+
+	// Externally corrupt both binaries on disk.
+	if err := os.WriteFile(mgr.BinaryPath("restic"), []byte("corrupted"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mgr.BinaryPath("mc"), []byte("corrupted"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Force update detects mismatch on disk and repairs both binaries.
+	res, err = mgr.Ensure(context.Background(), "restic", true, 24*time.Hour, true)
+	if err != nil || res.Action != ActionUpdated {
+		t.Fatalf("expected restic repair ActionUpdated, got (%+v, %v)", res, err)
+	}
+	if resticDL.Load() != 2 {
+		t.Fatalf("expected restic re-download on corruption, got %d downloads", resticDL.Load())
+	}
+	gotRestic, err := os.ReadFile(mgr.BinaryPath("restic"))
+	if err != nil || !strings.Contains(string(gotRestic), "restic-0.17.3") {
+		t.Fatalf("restic binary not repaired: err=%v content=%q", err, string(gotRestic))
+	}
+
+	res, err = mgr.Ensure(context.Background(), "mc", true, 24*time.Hour, true)
+	if err != nil || res.Action != ActionUpdated {
+		t.Fatalf("expected mc repair ActionUpdated, got (%+v, %v)", res, err)
+	}
+	if mcDL.Load() != 2 {
+		t.Fatalf("expected mc re-download on corruption, got %d downloads", mcDL.Load())
+	}
+	gotMC, err := os.ReadFile(mgr.BinaryPath("mc"))
+	if err != nil || !bytes.Equal(gotMC, mcBin) {
+		t.Fatalf("mc binary not repaired: err=%v content=%q", err, string(gotMC))
+	}
+
+	// Backward clock skew triggers an update check instead of staying in cooldown.
+	now = now.Add(-2 * time.Hour)
+	prevMeta = metaHits.Load()
+	res, err = mgr.Ensure(context.Background(), "restic", true, 24*time.Hour, false)
+	if err != nil || res.Action != ActionUpToDate {
+		t.Fatalf("expected backward clock skew to check upstream and return ActionUpToDate, got (%+v, %v)", res, err)
+	}
+	if metaHits.Load() != prevMeta+1 {
+		t.Fatalf("expected metadata check on backward clock skew")
+	}
+}
+
+func TestHTTPErrorsAndRedirectGuards(t *testing.T) {
+	t.Run("HTTP 500 error", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "upstream failure", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		mgr := &Manager{
+			Dir:        t.TempDir(),
+			GOOS:       "linux",
+			GOARCH:     "amd64",
+			HTTPClient: srv.Client(),
+			Endpoints:  Endpoints{MC: srv.URL},
+		}
+		if _, err := mgr.Ensure(context.Background(), "mc", true, 0, true); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+			t.Fatalf("expected HTTP 500 error, got %v", err)
+		}
+	})
+
+	t.Run("more than 5 redirects rejected", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, r.URL.Path, http.StatusFound)
+		}))
+		defer srv.Close()
+
+		mgr := &Manager{
+			Dir:        t.TempDir(),
+			GOOS:       "linux",
+			GOARCH:     "amd64",
+			HTTPClient: srv.Client(),
+			Endpoints:  Endpoints{MC: srv.URL},
+		}
+		if _, err := mgr.Ensure(context.Background(), "mc", true, 0, true); err == nil || !strings.Contains(err.Error(), "stopped after 5 redirects") {
+			t.Fatalf("expected redirect limit error, got %v", err)
+		}
+	})
+
+	t.Run("HTTPS to HTTP downgrade redirect rejected", func(t *testing.T) {
+		plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			writeResp(t, w, []byte("downgraded"))
+		}))
+		defer plainSrv.Close()
+
+		tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, plainSrv.URL+"/mc", http.StatusFound)
+		}))
+		defer tlsSrv.Close()
+
+		mgr := &Manager{
+			Dir:        t.TempDir(),
+			GOOS:       "linux",
+			GOARCH:     "amd64",
+			HTTPClient: tlsSrv.Client(),
+			Endpoints:  Endpoints{MC: tlsSrv.URL},
+		}
+		if _, err := mgr.Ensure(context.Background(), "mc", true, 0, true); err == nil || !strings.Contains(err.Error(), "must use https") {
+			t.Fatalf("expected HTTPS downgrade rejection, got %v", err)
 		}
 	})
 }

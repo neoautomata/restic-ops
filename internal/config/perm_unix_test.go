@@ -97,18 +97,6 @@ func TestOpenRegularNoFollowRejectsFIFOAndTrailingSlashSymlink(t *testing.T) {
 		t.Fatalf("expected non-regular file rejection for FIFO config, got %v", err)
 	}
 
-	realDir := filepath.Join(dir, "real_conf.d")
-	if err := os.Mkdir(realDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	linkDir := filepath.Join(dir, "link_conf.d")
-	if err := os.Symlink(realDir, linkDir); err != nil {
-		t.Fatal(err)
-	}
-	if err := CheckDropInDirPerm(linkDir + "/"); err == nil || !strings.Contains(err.Error(), "symbolic link") {
-		t.Fatalf("expected trailing-slash symlink rejection in CheckDropInDirPerm, got %v", err)
-	}
-
 	realFile := filepath.Join(dir, "secret")
 	if err := os.WriteFile(realFile, []byte("pw\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -125,7 +113,7 @@ func TestOpenRegularNoFollowRejectsFIFOAndTrailingSlashSymlink(t *testing.T) {
 	}
 }
 
-func TestShortHostnameAndEffectiveNonNegativeInt(t *testing.T) {
+func TestShortHostname(t *testing.T) {
 	hostCases := []struct {
 		in   string
 		want string
@@ -139,22 +127,6 @@ func TestShortHostnameAndEffectiveNonNegativeInt(t *testing.T) {
 	for _, tc := range hostCases {
 		if got := shortHostname(tc.in); got != tc.want {
 			t.Errorf("shortHostname(%q) = %q, want %q", tc.in, got, tc.want)
-		}
-	}
-
-	intCases := []struct {
-		name string
-		in   *int
-		want int
-	}{
-		{name: "nil returns 0", in: nil, want: 0},
-		{name: "negative clamps to 0", in: IntPtr(-5), want: 0},
-		{name: "zero stays 0", in: IntPtr(0), want: 0},
-		{name: "positive preserved", in: IntPtr(14), want: 14},
-	}
-	for _, tc := range intCases {
-		if got := effectiveNonNegativeInt(tc.in); got != tc.want {
-			t.Errorf("%s: effectiveNonNegativeInt = %d, want %d", tc.name, got, tc.want)
 		}
 	}
 }

@@ -46,7 +46,8 @@ func TestFileLockerAcquireReleaseAndContention(t *testing.T) {
 	select {
 	case res := <-acquired:
 		if res.rel != nil {
-			_ = res.rel() // Cleanup unexpected lock before failing the test.
+			// Ignore release error because the test fails immediately on the unexpected lock.
+			_ = res.rel()
 		}
 		t.Fatalf("second acquire returned before first release: err=%v", res.err)
 	case <-time.After(30 * time.Millisecond):
@@ -415,7 +416,8 @@ func TestLockHelperProcess(t *testing.T) {
 		rel, err = locker.Acquire(context.Background(), name, 2*time.Second)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "helper acquire failed: %v\n", err)
+		// Ignore stderr write error before exiting with non-zero status.
+		_, _ = fmt.Fprintf(os.Stderr, "helper acquire failed: %v\n", err)
 		os.Exit(2)
 	}
 
@@ -483,14 +485,16 @@ func startLockHelper(t *testing.T, dir, name, mode string) (*exec.Cmd, io.WriteC
 	select {
 	case err := <-ready:
 		if err != nil {
-			// Ignore cleanup errors because the helper startup failure takes precedence.
+			// Ignore stdin close error because the helper startup failure takes precedence.
 			_ = stdin.Close()
+			// Ignore wait error because the helper startup failure takes precedence.
 			_ = cmd.Wait()
 			t.Fatalf("%v (stderr=%q)", err, stderr.String())
 		}
 	case <-time.After(5 * time.Second):
-		// Ignore cleanup errors because the helper timeout failure takes precedence.
+		// Ignore kill error because the helper timeout failure takes precedence.
 		_ = cmd.Process.Kill()
+		// Ignore wait error because the helper timeout failure takes precedence.
 		_ = cmd.Wait()
 		t.Fatalf("helper exceeded timeout before locking (stderr=%q)", stderr.String())
 	}
@@ -506,14 +510,16 @@ func TestFileLockerMultiProcessContention(t *testing.T) {
 	// Verify exclusive lock held by another process blocks both exclusive and shared locks.
 	cmd, stdin := startLockHelper(t, dir, "crossproc", "exclusive")
 	if _, err := locker.Acquire(ctx, "crossproc", 60*time.Millisecond); !errors.Is(err, ErrTimeout) {
-		// Ignore cleanup errors because the contention failure takes precedence.
+		// Ignore stdin close error because the contention failure takes precedence.
 		_ = stdin.Close()
+		// Ignore wait error because the contention failure takes precedence.
 		_ = cmd.Wait()
 		t.Fatalf("expected ErrTimeout for exclusive lock against helper, got %v", err)
 	}
 	if _, err := locker.AcquireShared(ctx, "crossproc", 60*time.Millisecond); !errors.Is(err, ErrTimeout) {
-		// Ignore cleanup errors because the contention failure takes precedence.
+		// Ignore stdin close error because the contention failure takes precedence.
 		_ = stdin.Close()
+		// Ignore wait error because the contention failure takes precedence.
 		_ = cmd.Wait()
 		t.Fatalf("expected ErrTimeout for shared lock against exclusive helper, got %v", err)
 	}
@@ -551,8 +557,9 @@ func TestFileLockerMultiProcessContention(t *testing.T) {
 			// Ignore cleanup error before failing the test.
 			_ = res.rel()
 		}
-		// Ignore cleanup errors before failing the test.
+		// Ignore stdin close error before failing the test.
 		_ = stdinWait.Close()
+		// Ignore wait error before failing the test.
 		_ = cmdWait.Wait()
 		t.Fatalf("parent acquired lock before helper released: err=%v", res.err)
 	case <-time.After(40 * time.Millisecond):
@@ -581,15 +588,18 @@ func TestFileLockerMultiProcessContention(t *testing.T) {
 	cmd2, stdin2 := startLockHelper(t, dir, "crossproc_sh", "shared")
 	shRel, err := locker.AcquireShared(ctx, "crossproc_sh", time.Second)
 	if err != nil {
-		// Ignore cleanup errors because the acquire failure takes precedence.
+		// Ignore stdin close error because the acquire failure takes precedence.
 		_ = stdin2.Close()
+		// Ignore wait error because the acquire failure takes precedence.
 		_ = cmd2.Wait()
 		t.Fatalf("shared acquire alongside shared helper failed: %v", err)
 	}
 	if _, err := locker.Acquire(ctx, "crossproc_sh", 60*time.Millisecond); !errors.Is(err, ErrTimeout) {
-		// Ignore cleanup errors because the contention failure takes precedence.
+		// Ignore release error because the contention failure takes precedence.
 		_ = shRel()
+		// Ignore stdin close error because the contention failure takes precedence.
 		_ = stdin2.Close()
+		// Ignore wait error because the contention failure takes precedence.
 		_ = cmd2.Wait()
 		t.Fatalf("expected ErrTimeout for exclusive lock against shared helper, got %v", err)
 	}

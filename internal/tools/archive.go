@@ -45,16 +45,13 @@ func extractZipBinary(zipPath, tool, binaryName string, dst io.Writer, maxBytes 
 		return fmt.Errorf("open zip archive: %w", err)
 	}
 	defer func() {
-		_ = zr.Close()
+		_ = zr.Close() // Ignore close error on read-only zip archive.
 	}()
 
 	var match *zip.File
 	for _, f := range zr.File {
-		if f.FileInfo().IsDir() {
-			continue
-		}
-		if f.Mode()&0o170000 == 0o120000 {
-			// Skip symbolic links inside archives.
+		if !f.Mode().IsRegular() {
+			// Skip directories, symbolic links, and special files inside archives.
 			continue
 		}
 		if !matchesArchiveBinary(f.Name, tool, binaryName) {
@@ -74,7 +71,7 @@ func extractZipBinary(zipPath, tool, binaryName string, dst io.Writer, maxBytes 
 		return fmt.Errorf("open zip member %q: %w", match.Name, err)
 	}
 	defer func() {
-		_ = rc.Close()
+		_ = rc.Close() // Ignore close error on read-only zip member.
 	}()
 
 	n, err := copyBounded(dst, rc, maxBytes)

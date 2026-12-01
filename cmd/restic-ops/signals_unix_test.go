@@ -80,13 +80,19 @@ func waitForLockHeld(t *testing.T, lockFile string, timeout time.Duration) {
 		if err == nil {
 			err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 			if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-				_ = f.Close()
+				if cErr := f.Close(); cErr != nil {
+					t.Errorf("close lock file %q: %v", lockFile, cErr)
+				}
 				return
 			}
 			if err == nil {
-				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+				if uErr := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); uErr != nil {
+					t.Errorf("unlock %q: %v", lockFile, uErr)
+				}
 			}
-			_ = f.Close()
+			if cErr := f.Close(); cErr != nil {
+				t.Errorf("close lock file %q: %v", lockFile, cErr)
+			}
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
@@ -148,6 +154,7 @@ exec sleep 30
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
+		// Best-effort cleanup before failing the test because the child ignored SIGTERM.
 		_ = syscall.Kill(childPID, syscall.SIGKILL)
 		t.Fatalf("child restic process %d remained alive after SIGTERM", childPID)
 	})
@@ -265,7 +272,7 @@ command = "` + filepath.ToSlash(postHook) + `"
 		}
 		defer func() {
 			if cmd.Process != nil {
-				// Clean up any post-hook child left in the process group after immediate termination.
+				// Ignore kill error because the post-hook process group may have exited already.
 				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			}
 		}()

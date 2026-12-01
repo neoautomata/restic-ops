@@ -13,7 +13,10 @@ import (
 const (
 	networkProbeAttemptTimeout  = 5 * time.Second
 	telemetryGraceAfterRepoWait = 15 * time.Second
+	maxBestEffortTelemetryWait  = 15 * time.Second
 )
+
+type networkWaitedKey struct{}
 
 // NetworkProbeFunc checks whether a remote TCP address (host:port) accepts connections.
 type NetworkProbeFunc func(ctx context.Context, addr string) error
@@ -29,7 +32,7 @@ func defaultNetworkProbe(ctx context.Context, addr string) error {
 	if err != nil {
 		return err
 	}
-	// Close the probe socket immediately after the TCP handshake succeeds.
+	// Ignore close errors because the TCP handshake probe already succeeded and exchanges no data on the socket.
 	_ = conn.Close()
 	return nil
 }
@@ -117,12 +120,15 @@ func (s *Service) waitForAddress(
 			return effectiveNow().Sub(start), attempt, cErr
 		}
 		remaining := deadline.Sub(effectiveNow())
-		if attempt > 0 && remaining <= 0 {
+		if remaining <= 0 {
+			if lastErr == nil {
+				lastErr = context.DeadlineExceeded
+			}
 			return effectiveNow().Sub(start), attempt, lastErr
 		}
 
 		attemptTimeout := networkProbeAttemptTimeout
-		if remaining > 0 && remaining < attemptTimeout {
+		if remaining < attemptTimeout {
 			attemptTimeout = remaining
 		}
 		attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
@@ -159,12 +165,15 @@ func (s *Service) waitForAddress(
 
 func (s *Service) waitForNetwork(ctx context.Context, needRepo bool, progressOut io.Writer) (networkWaitResult, error) {
 	var res networkWaitResult
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	if waited, ok := ctx.Value(networkWaitedKey{}).(bool); ok && waited {
+		return res, nil
+	}
 	timeout := s.cfg.Runtime.NetworkWaitTimeout.Duration
 	if timeout <= 0 {
 		return res, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return res, err
 	}
 
 	var repoAddr string
@@ -228,17 +237,19 @@ func (s *Service) waitForNetwork(ctx context.Context, needRepo bool, progressOut
 	}
 
 	// Local or non-TCP repository with enabled telemetry: wait best-effort for telemetry endpoints.
+	telemetryTimeout := min(maxBestEffortTelemetryWait, timeout)
+	telemetryDeadline := start.Add(telemetryTimeout)
 	for _, tAddr := range telemetryAddrs {
-		if s.now().After(deadline) {
+		if !s.now().Before(telemetryDeadline) {
 			break
 		}
-		tWaited, tAttempts, tErr := s.waitForAddress(ctx, "telemetry", tAddr, deadline, timeout, progressOut)
+		tWaited, tAttempts, tErr := s.waitForAddress(ctx, "telemetry", tAddr, telemetryDeadline, telemetryTimeout, progressOut)
 		if tErr != nil {
 			if ctx.Err() != nil {
 				return res, ctx.Err()
 			}
 			res.WarnMessages = append(res.WarnMessages,
-				fmt.Sprintf("WARNING: telemetry endpoint %s remained unreachable after %s: %v", tAddr, timeout, tErr))
+				fmt.Sprintf("WARNING: telemetry endpoint %s remained unreachable after %s: %v", tAddr, telemetryTimeout, tErr))
 			continue
 		}
 		if tAttempts > 0 {

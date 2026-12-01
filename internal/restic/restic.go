@@ -56,8 +56,8 @@ func hasGlobMeta(s string) bool {
 // The client passes secrets through environment variables.
 func BuildGlobalFlags(repo config.RepositoryConfig) []string {
 	var args []string
-	if repo.CACertFile != "" {
-		args = append(args, "--cacert="+repo.CACertFile)
+	if caCert := strings.TrimSpace(repo.CACertFile); caCert != "" {
+		args = append(args, "--cacert="+caCert)
 	}
 	if repo.InsecureTLS {
 		args = append(args, "--insecure-tls")

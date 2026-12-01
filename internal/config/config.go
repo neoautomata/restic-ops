@@ -57,7 +57,7 @@ type ToolsConfig struct {
 	Timeout        Duration `toml:"timeout"`
 }
 
-// EffectiveAutoUpdate reports whether managed tools check for updates on cooldown.
+// EffectiveAutoUpdate reports whether managed tools query for updates on cooldown.
 func (c ToolsConfig) EffectiveAutoUpdate() bool {
 	if c.AutoUpdate == nil {
 		return true
@@ -446,6 +446,102 @@ func joinPathForOS(goos, dir, name string) string {
 	return path.Join(dir, name)
 }
 
+func shouldManageResticBinary(binPath, defaultRestic, toolsDir, goos string) bool {
+	if samePathForOS(binPath, defaultRestic, goos) {
+		return true
+	}
+	parent := parentDirForOS(toolsDir, goos)
+	if parent == "" {
+		return false
+	}
+	parentRestic := joinPathForOS(goos, parent, toolBinaryFilename("restic", goos))
+	return samePathForOS(binPath, parentRestic, goos)
+}
+
+func normalizePathForOS(p, goos string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	if goos == "windows" {
+		s := strings.ReplaceAll(trimmed, `\`, "/")
+		if isWindowsDrivePath(s) {
+			drive := s[:2]
+			rest := s[2:]
+			if rest == "" {
+				return drive
+			}
+			return drive + path.Clean(rest)
+		}
+		if strings.HasPrefix(s, "//") {
+			rest := path.Clean(s[2:])
+			if rest == "." || rest == "/" {
+				return "//"
+			}
+			return "//" + strings.TrimPrefix(rest, "/")
+		}
+		return path.Clean(s)
+	}
+	return path.Clean(trimmed)
+}
+
+func samePathForOS(a, b, goos string) bool {
+	na := normalizePathForOS(a, goos)
+	nb := normalizePathForOS(b, goos)
+	if na == "" || nb == "" {
+		return false
+	}
+	if goos == "windows" {
+		return strings.EqualFold(na, nb)
+	}
+	return na == nb
+}
+
+func parentDirForOS(dir, goos string) string {
+	norm := normalizePathForOS(dir, goos)
+	if norm == "" {
+		return ""
+	}
+	if goos == "windows" {
+		if isWindowsDrivePath(norm) {
+			drive := norm[:2]
+			rest := norm[2:]
+			if rest == "" || rest == "/" {
+				return ""
+			}
+			parent := path.Dir(rest)
+			if parent == rest {
+				return ""
+			}
+			if parent == "." {
+				return drive
+			}
+			return drive + parent
+		}
+		if strings.HasPrefix(norm, "//") {
+			rest := strings.TrimPrefix(norm, "//")
+			if rest == "" {
+				return ""
+			}
+			parent := path.Dir(rest)
+			if parent == "." || parent == "/" || parent == rest {
+				return ""
+			}
+			return "//" + parent
+		}
+		parent := path.Dir(norm)
+		if parent == "." || parent == norm {
+			return ""
+		}
+		return parent
+	}
+	parent := path.Dir(norm)
+	if parent == "." || parent == norm {
+		return ""
+	}
+	return parent
+}
+
 // BinaryPath returns the managed executable path for tool on the current OS.
 func (c ToolsConfig) BinaryPath(tool string) string {
 	return c.BinaryPathForOS(tool, runtime.GOOS)
@@ -528,7 +624,8 @@ func applyDefaults(cfg *Config, goos string, md *toml.MetaData) {
 	if cfg.Repository.ResticBinary == "" {
 		cfg.Repository.ResticBinary = defaultRestic
 	}
-	if cfg.Tools.Managed && cfg.Repository.ResticBinary == defaultRestic && strings.TrimSpace(cfg.Tools.Dir) != "" {
+	if cfg.Tools.Managed && strings.TrimSpace(cfg.Tools.Dir) != "" &&
+		shouldManageResticBinary(cfg.Repository.ResticBinary, defaultRestic, cfg.Tools.Dir, goos) {
 		cfg.Repository.ResticBinary = cfg.Tools.BinaryPathForOS("restic", goos)
 	}
 
@@ -636,7 +733,7 @@ func applyDefaults(cfg *Config, goos string, md *toml.MetaData) {
 			if m.Binary == "" {
 				m.Binary = defaultBin
 			}
-			if cfg.Tools.Managed && m.Binary == defaultBin && strings.TrimSpace(cfg.Tools.Dir) != "" {
+			if cfg.Tools.Managed && samePathForOS(m.Binary, defaultBin, goos) && strings.TrimSpace(cfg.Tools.Dir) != "" {
 				m.Binary = cfg.Tools.BinaryPathForOS("rclone", goos)
 			}
 			if !isDefined(md, "mirrors", name, "transfers") && m.Transfers == 0 {
@@ -648,7 +745,7 @@ func applyDefaults(cfg *Config, goos string, md *toml.MetaData) {
 			if m.Binary == "" {
 				m.Binary = defaultBin
 			}
-			if cfg.Tools.Managed && m.Binary == defaultBin && strings.TrimSpace(cfg.Tools.Dir) != "" {
+			if cfg.Tools.Managed && samePathForOS(m.Binary, defaultBin, goos) && strings.TrimSpace(cfg.Tools.Dir) != "" {
 				m.Binary = cfg.Tools.BinaryPathForOS("mc", goos)
 			}
 			if !isDefined(md, "mirrors", name, "max_attempts") && m.MaxAttempts == 0 {
@@ -774,8 +871,14 @@ func (c *Config) Validate() error {
 	if isWhitespaceOnly(c.Runtime.LogDir) {
 		errs = append(errs, errors.New("runtime.log_dir must not be whitespace-only"))
 	}
+	if strings.ContainsRune(c.Runtime.LogDir, 0) {
+		errs = append(errs, errors.New("runtime.log_dir contains a null byte"))
+	}
 	if isWhitespaceOnly(c.Runtime.LockDir) {
 		errs = append(errs, errors.New("runtime.lock_dir must not be whitespace-only"))
+	}
+	if strings.ContainsRune(c.Runtime.LockDir, 0) {
+		errs = append(errs, errors.New("runtime.lock_dir contains a null byte"))
 	}
 	if isWhitespaceOnly(c.Runtime.CacheDir) {
 		errs = append(errs, errors.New("runtime.cache_dir must not be whitespace-only"))
@@ -785,6 +888,9 @@ func (c *Config) Validate() error {
 	}
 	if isWhitespaceOnly(c.Runtime.DropInDir) {
 		errs = append(errs, errors.New("runtime.dropin_dir must not be whitespace-only"))
+	}
+	if strings.ContainsRune(c.Runtime.DropInDir, 0) {
+		errs = append(errs, errors.New("runtime.dropin_dir contains a null byte"))
 	}
 	if c.Runtime.LockTimeout.Duration <= 0 {
 		errs = append(errs, errors.New("runtime.lock_timeout must be positive"))
@@ -1224,7 +1330,7 @@ func checkChownPath(field, raw string) error {
 		}
 		return nil
 	}
-	if strings.HasPrefix(raw, `\\`) {
+	if isUNCOrDevicePrefix(raw) {
 		rest := strings.ReplaceAll(raw[2:], `\`, "/")
 		rawParts := strings.Split(rest, "/")
 		for _, p := range rawParts {
@@ -1266,6 +1372,13 @@ func isWindowsDrivePath(p string) bool {
 	}
 	c := p[0]
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isUNCOrDevicePrefix(p string) bool {
+	if len(p) < 2 {
+		return false
+	}
+	return (p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/')
 }
 
 func checkRetentionDays(field string, v *int) error {

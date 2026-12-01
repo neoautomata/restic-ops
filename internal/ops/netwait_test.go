@@ -97,7 +97,9 @@ func TestBackupNetworkWaitLifecycle(t *testing.T) {
 		sr := &scriptedRunner{
 			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
 				if spec.Name == "fake-restic" && len(spec.Args) > 0 && spec.Args[0] == "version" {
-					_, _ = spec.Stdout.Write([]byte("restic 0.18.0\n"))
+					if _, err := spec.Stdout.Write([]byte("restic 0.18.0\n")); err != nil {
+						return 1, err
+					}
 				}
 				return 0, nil
 			},
@@ -176,7 +178,9 @@ func TestBackupNetworkWaitLifecycle(t *testing.T) {
 		sr := &scriptedRunner{
 			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
 				if spec.Name == "fake-restic" && len(spec.Args) > 0 && spec.Args[0] == "version" {
-					_, _ = spec.Stdout.Write([]byte("restic 0.18.0\n"))
+					if _, err := spec.Stdout.Write([]byte("restic 0.18.0\n")); err != nil {
+						return 1, err
+					}
 				}
 				return 0, nil
 			},
@@ -274,7 +278,9 @@ func TestBackupNetworkWaitLifecycle(t *testing.T) {
 		sr := &scriptedRunner{
 			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
 				if spec.Name == "fake-restic" && len(spec.Args) > 0 && spec.Args[0] == "version" {
-					_, _ = spec.Stdout.Write([]byte("restic 0.18.0\n"))
+					if _, err := spec.Stdout.Write([]byte("restic 0.18.0\n")); err != nil {
+						return 1, err
+					}
 				}
 				return 0, nil
 			},
@@ -344,7 +350,9 @@ func TestBackupNetworkWaitLifecycle(t *testing.T) {
 		sr := &scriptedRunner{
 			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
 				if spec.Name == "fake-restic" && len(spec.Args) > 0 && spec.Args[0] == "version" {
-					_, _ = spec.Stdout.Write([]byte("restic 0.18.0\n"))
+					if _, err := spec.Stdout.Write([]byte("restic 0.18.0\n")); err != nil {
+						return 1, err
+					}
 				}
 				return 0, nil
 			},
@@ -377,20 +385,265 @@ func TestDefaultNetworkProbeLoopbackIntegration(t *testing.T) {
 			if err != nil {
 				return
 			}
+			// Ignore close errors because the loopback listener already accepted the probe connection and exchanges no data.
 			_ = conn.Close()
 		}
 	}()
 
 	if err := defaultNetworkProbe(context.Background(), addr); err != nil {
-		_ = ln.Close()
+		if cErr := ln.Close(); cErr != nil {
+			t.Errorf("close listener: %v", cErr)
+		}
 		<-done
 		t.Fatalf("defaultNetworkProbe against open listener %s failed: %v", addr, err)
 	}
 
-	_ = ln.Close()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close listener: %v", err)
+	}
 	<-done
 
 	if err := defaultNetworkProbe(context.Background(), addr); err == nil {
 		t.Fatalf("expected defaultNetworkProbe against closed listener %s to fail", addr)
 	}
+}
+
+func TestNetworkWaitAdditionalBoundaries(t *testing.T) {
+	t.Run("Daily skips duplicate network waits in child operations", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		cfg.Repository.URI = "local:/srv/repo"
+		cfg.Repository.AutoUpdate = false
+		cfg.Runtime.NetworkWaitTimeout = config.Duration{Duration: 5 * time.Minute}
+		cfg.Telemetry.Metrics.Enabled = true
+		cfg.Telemetry.Metrics.Endpoint = "https://vmetrics.example.internal/api/v1/import/prometheus"
+		cfg.Mirrors = map[string]config.MirrorConfig{
+			"offsite": {
+				Enabled:     true,
+				Type:        "rclone",
+				Binary:      "fake-rclone",
+				Source:      "/srv/repo",
+				Destination: "b2:bucket",
+			},
+		}
+
+		var (
+			mu        sync.Mutex
+			now       = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+			probeHits int
+			totalWait time.Duration
+		)
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				if spec.Name == "fake-restic" && len(spec.Args) > 0 && spec.Args[0] == "version" {
+					if _, err := spec.Stdout.Write([]byte("restic 0.18.0\n")); err != nil {
+						return 1, err
+					}
+				}
+				return 0, nil
+			},
+		}
+		svc := NewService(Dependencies{
+			Config: cfg,
+			Runner: sr,
+			Now: func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				return now
+			},
+			Sleep: func(_ context.Context, d time.Duration) error {
+				mu.Lock()
+				now = now.Add(d)
+				totalWait += d
+				mu.Unlock()
+				return nil
+			},
+			NetworkProbe: func(_ context.Context, _ string) error {
+				mu.Lock()
+				probeHits++
+				mu.Unlock()
+				return errors.New("telemetry offline")
+			},
+		})
+
+		code, err := svc.Daily(context.Background())
+		if code != 0 || err != nil {
+			t.Fatalf("Daily failed: code=%d err=%v", code, err)
+		}
+		// Telemetry wait is capped at 15s once for Daily, not repeated for Backup/Forget/Check/Mirror.
+		if totalWait != maxBestEffortTelemetryWait {
+			t.Fatalf("totalWait = %s, want %s (probeHits=%d)", totalWait, maxBestEffortTelemetryWait, probeHits)
+		}
+	})
+
+	t.Run("best-effort telemetry-only wait is capped at 15s even with 5m timeout", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		cfg.Repository.URI = "local:/srv/repo"
+		cfg.Runtime.NetworkWaitTimeout = config.Duration{Duration: 5 * time.Minute}
+		cfg.Telemetry.Metrics.Enabled = true
+		cfg.Telemetry.Metrics.Endpoint = "https://vmetrics.example.internal/api/v1/import/prometheus"
+
+		now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		var totalSlept time.Duration
+		svc := NewService(Dependencies{
+			Config: cfg,
+			Now:    func() time.Time { return now },
+			Sleep: func(_ context.Context, d time.Duration) error {
+				now = now.Add(d)
+				totalSlept += d
+				return nil
+			},
+			NetworkProbe: func(_ context.Context, _ string) error {
+				return errors.New("telemetry down")
+			},
+		})
+
+		var progress bytes.Buffer
+		res, err := svc.waitForNetwork(context.Background(), true, &progress)
+		if err != nil {
+			t.Fatalf("waitForNetwork failed: %v", err)
+		}
+		if totalSlept != 15*time.Second {
+			t.Fatalf("totalSlept = %s, want 15s", totalSlept)
+		}
+		if !strings.Contains(progress.String(), "Wait up to 15s for network.") {
+			t.Fatalf("expected 15s cap in progress output, got %q", progress.String())
+		}
+		if len(res.WarnMessages) != 1 || !strings.Contains(res.WarnMessages[0], "after 15s") {
+			t.Fatalf("expected 15s warning, got %v", res.WarnMessages)
+		}
+	})
+
+	t.Run("sleepCtx real timer succeeds and honors context cancel", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		svc := NewService(Dependencies{Config: cfg})
+
+		if err := svc.sleepCtx(context.Background(), 0); err != nil {
+			t.Fatalf("sleepCtx(0) returned %v", err)
+		}
+		if err := svc.sleepCtx(context.Background(), 10*time.Millisecond); err != nil {
+			t.Fatalf("sleepCtx(10ms) returned %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(10 * time.Millisecond)
+			cancel()
+		}()
+		if err := svc.sleepCtx(ctx, 5*time.Second); !errors.Is(err, context.Canceled) {
+			t.Fatalf("sleepCtx cancel returned %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("collectTelemetryAddresses deduplicates and includes logs endpoint", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		cfg.Telemetry.Metrics.Enabled = true
+		cfg.Telemetry.Metrics.Endpoint = "https://telemetry.example.internal/api/v1/import/prometheus"
+		cfg.Telemetry.Logs.Enabled = true
+		cfg.Telemetry.Logs.Endpoint = "https://logs.example.internal:9428/insert/jsonline"
+		svc := NewService(Dependencies{Config: cfg})
+
+		addrs := svc.collectTelemetryAddresses("")
+		if strings.Join(addrs, ",") != "telemetry.example.internal:443,logs.example.internal:9428" {
+			t.Fatalf("unexpected telemetry addresses: %v", addrs)
+		}
+
+		// Exclude matching repo host and deduplicate identical metrics/logs host:port.
+		cfg.Telemetry.Logs.Endpoint = "https://telemetry.example.internal/insert/jsonline"
+		dedup := svc.collectTelemetryAddresses("")
+		if strings.Join(dedup, ",") != "telemetry.example.internal:443" {
+			t.Fatalf("expected deduplicated telemetry address, got %v", dedup)
+		}
+		excluded := svc.collectTelemetryAddresses("telemetry.example.internal:443")
+		if len(excluded) != 0 {
+			t.Fatalf("expected excluded address to be skipped, got %v", excluded)
+		}
+	})
+
+	t.Run("waitForNetwork returns RemoteAddress error when uri_file is unreadable", func(t *testing.T) {
+		cfg, dir := newTestConfig(t)
+		cfg.Repository.URI = ""
+		cfg.Repository.URIFile = filepath.Join(dir, "missing-uri.txt")
+		cfg.Runtime.NetworkWaitTimeout = config.Duration{Duration: 5 * time.Second}
+		svc := NewService(Dependencies{Config: cfg})
+
+		_, err := svc.waitForNetwork(context.Background(), true, nil)
+		if err == nil {
+			t.Fatal("expected error from unreadable repository uri_file")
+		}
+	})
+
+	t.Run("post-repo telemetry grace failure records warning", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		cfg.Runtime.NetworkWaitTimeout = config.Duration{Duration: 30 * time.Second}
+		cfg.Telemetry.Metrics.Enabled = true
+		cfg.Telemetry.Metrics.Endpoint = "https://vmetrics.example.internal/api/v1/import/prometheus"
+
+		now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		repoHits := 0
+		svc := NewService(Dependencies{
+			Config: cfg,
+			Now:    func() time.Time { return now },
+			Sleep: func(_ context.Context, d time.Duration) error {
+				now = now.Add(d)
+				return nil
+			},
+			NetworkProbe: func(_ context.Context, addr string) error {
+				if addr == "minio.example.internal:443" {
+					repoHits++
+					if repoHits == 1 {
+						return errors.New("dns starting")
+					}
+					return nil
+				}
+				return errors.New("telemetry down")
+			},
+		})
+
+		res, err := svc.waitForNetwork(context.Background(), true, nil)
+		if err != nil {
+			t.Fatalf("waitForNetwork returned unexpected error: %v", err)
+		}
+		if len(res.InfoMessages) != 1 || !strings.Contains(res.InfoMessages[0], "repository endpoint") {
+			t.Fatalf("unexpected info messages: %v", res.InfoMessages)
+		}
+		if len(res.WarnMessages) != 1 || !strings.Contains(res.WarnMessages[0], "WARNING: telemetry endpoint vmetrics.example.internal:443 is not reachable yet") {
+			t.Fatalf("unexpected warn messages: %v", res.WarnMessages)
+		}
+	})
+
+	t.Run("formatWaitDuration rounds sub-second to ms and >=1s to seconds", func(t *testing.T) {
+		if got := formatWaitDuration(250400 * time.Microsecond); got != 250*time.Millisecond {
+			t.Fatalf("formatWaitDuration(250.4ms) = %s, want 250ms", got)
+		}
+		if got := formatWaitDuration(2600 * time.Millisecond); got != 3*time.Second {
+			t.Fatalf("formatWaitDuration(2.6s) = %s, want 3s", got)
+		}
+	})
+
+	t.Run("waitForAddress handles frozen clock and expired deadline at attempt 0", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		frozen := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		probed := 0
+		svc := NewService(Dependencies{
+			Config: cfg,
+			Now:    func() time.Time { return frozen },
+			Sleep:  func(_ context.Context, _ time.Duration) error { return nil },
+			NetworkProbe: func(_ context.Context, _ string) error {
+				probed++
+				return errors.New("still offline")
+			},
+		})
+
+		// Expired deadline at attempt 0 returns immediately without probing.
+		waited, attempts, err := svc.waitForAddress(context.Background(), "telemetry", "vmetrics.example.internal:443", frozen, 0, nil)
+		if !errors.Is(err, context.DeadlineExceeded) || attempts != 0 || probed != 0 || waited != 0 {
+			t.Fatalf("expired deadline got waited=%s attempts=%d probed=%d err=%v", waited, attempts, probed, err)
+		}
+
+		// Frozen clock advances via effectiveNow() using accumulated slept time (1s + 2s = 3s, 2 probes).
+		waited, attempts, err = svc.waitForAddress(context.Background(), "telemetry", "vmetrics.example.internal:443", frozen.Add(3*time.Second), 0, nil)
+		if err == nil || waited != 3*time.Second || attempts != 2 || probed != 2 {
+			t.Fatalf("frozen clock got waited=%s attempts=%d probed=%d err=%v", waited, attempts, probed, err)
+		}
+	})
 }

@@ -654,11 +654,11 @@ main() {
   if [[ ! -f "${CONFIG_FILE}" ]]; then
     echo "Generating starter configuration at ${CONFIG_FILE} (template=${TEMPLATE})..."
     "${PREFIX}/restic-ops" init-config --detect --template "${TEMPLATE}" --config-dir "${CONFIG_DIR}" --output "${CONFIG_FILE}"
-    chown 0:0 "${CONFIG_FILE}"
-    chmod 0644 "${CONFIG_FILE}"
   else
     echo "Keeping existing configuration at ${CONFIG_FILE}."
   fi
+  chown 0:0 "${CONFIG_FILE}"
+  chmod 0644 "${CONFIG_FILE}"
 
   # Create empty 0600 secret files when absent and enforce root ownership and mode 0600.
   local sec

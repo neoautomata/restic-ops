@@ -907,3 +907,63 @@ func TestDefaultProbeFilesystemStates(t *testing.T) {
 		}
 	})
 }
+
+func TestInspectZeroValueProbeDefaults(t *testing.T) {
+	res := Inspect(Probe{})
+	if res.GOOS != runtime.GOOS {
+		t.Errorf("Inspect(Probe{}).GOOS = %q, want %q", res.GOOS, runtime.GOOS)
+	}
+	if res.Template == "" {
+		t.Errorf("Inspect(Probe{}).Template is empty, want non-empty")
+	}
+	if res.DetectedBinaries == nil {
+		t.Errorf("Inspect(Probe{}).DetectedBinaries is nil, want initialized map")
+	}
+}
+
+func TestIsProbeWindowsFallback(t *testing.T) {
+	tests := []struct {
+		name string
+		res  Result
+		want bool
+	}{
+		{name: "explicit windows GOOS", res: Result{GOOS: "windows", Template: "client"}, want: true},
+		{name: "explicit linux GOOS", res: Result{GOOS: "linux", Template: "windows"}, want: false},
+		{name: "empty GOOS with windows template", res: Result{Template: "windows"}, want: true},
+		{name: "empty GOOS with non-windows template", res: Result{Template: "client"}, want: false},
+		{name: "empty GOOS and empty template uses runtime.GOOS", res: Result{}, want: runtime.GOOS == "windows"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isProbeWindows(tc.res); got != tc.want {
+				t.Errorf("isProbeWindows(%+v) = %v, want %v", tc.res, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRewriteConfigDirEarlyReturns(t *testing.T) {
+	unixContent := "uri_file = \"/etc/restic/secrets/repo\"\n"
+	winContent := "uri_file = 'C:\\restic\\secrets\\repo'\r\n"
+
+	tests := []struct {
+		name      string
+		content   string
+		tmplName  string
+		configDir string
+	}{
+		{name: "empty configDir returns unchanged", content: unixContent, tmplName: "client", configDir: ""},
+		{name: "whitespace configDir returns unchanged", content: unixContent, tmplName: "client", configDir: "   "},
+		{name: "unix default dir returns unchanged", content: unixContent, tmplName: "client", configDir: "/etc/restic/"},
+		{name: "windows default dir case-insensitive returns unchanged", content: winContent, tmplName: "windows", configDir: `c:\RESTIC\`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := rewriteConfigDir(tc.content, tc.tmplName, tc.configDir); got != tc.content {
+				t.Errorf("rewriteConfigDir() = %q, want unchanged %q", got, tc.content)
+			}
+		})
+	}
+}

@@ -108,7 +108,7 @@ func (c *Config) LoadDropIns(goos string) error {
 	return c.Validate()
 }
 
-// MergeDropIn decodes, checks, and merges a single drop-in TOML payload into Config.
+// MergeDropIn decodes, validates, and merges a single drop-in TOML payload into Config.
 func (c *Config) MergeDropIn(name, fullPath string, data []byte) error {
 	return c.mergeDropIn(name, fullPath, data, runtime.GOOS)
 }

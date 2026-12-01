@@ -305,7 +305,11 @@ func (s *Service) runWrappedWithLocks(
 
 		code, retErr = fn(ctx, streams.Stdout, streams.Stderr)
 		if retErr != nil {
-			code = nonZero(code)
+			if errors.Is(retErr, lock.ErrTimeout) {
+				code = ExitCodeLockTimeout
+			} else {
+				code = nonZero(code)
+			}
 		}
 	}
 
@@ -347,7 +351,7 @@ func (s *Service) Backup(ctx context.Context, profileName string) (int, error) {
 		if err := s.ensureManagedRestic(ctx, stdout, stderr); err != nil {
 			return 1, err
 		}
-		if s.cfg.Repository.AutoUpdate && !(s.resticManagedByTools() && s.cfg.Tools.EffectiveAutoUpdate()) {
+		if s.cfg.Repository.AutoUpdate && !s.resticManagedByTools() {
 			writeLogLine(stdout, "[restic-ops] auto_update is active. Start restic self-update.\n")
 			upCode, upErr := s.restic.SelfUpdate(ctx, stdout, stderr)
 			if upErr != nil {
@@ -356,7 +360,7 @@ func (s *Service) Backup(ctx context.Context, profileName string) (int, error) {
 				upErr = fmt.Errorf("restic self-update exited with code %d", upCode)
 			}
 			if errors.Is(upErr, restic.ErrSelfUpdateUnsupported) && !s.cfg.Repository.AutoUpdateFailBackup && ctx.Err() == nil {
-				writeLogLine(stderr, "WARNING: restic binary does not include self-update. Skip auto-update and set repository.auto_update = false.\n")
+				writeLogLine(stderr, "WARNING: restic binary omits self-update. Skip auto-update. Set repository.auto_update = false.\n")
 			} else {
 				s.pushMetricBestEffort("restic_self_update_status", float64(upCode), map[string]string{"operation": eff.Operation}, stderr)
 				if upErr != nil {
@@ -740,6 +744,8 @@ func (s *Service) Daily(ctx context.Context) (code int, retErr error) {
 		writeLogLine(s.consoleErr, "ERROR: %v\n", waitErr)
 		return 1, waitErr
 	}
+	// Mark network wait complete so child operations do not repeat waits.
+	ctx = context.WithValue(ctx, networkWaitedKey{}, true)
 
 	s.pushMetricBestEffort("restic_start", float64(s.now().Unix()), labels, s.consoleErr)
 
@@ -975,7 +981,10 @@ func (s *Service) UnlockStale(ctx context.Context) (int, error) {
 func (s *Service) ResticPassthrough(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	if s.resticManagedByTools() {
 		// Auto-install missing managed restic on first run without triggering cooldown updates during interactive commands.
-		if err := s.ensureManagedTools(ctx, []string{"restic"}, false, false, stdout, stderr); err != nil {
+		if err := s.ensureManagedTools(ctx, []string{"restic"}, false, false, stderr, stderr); err != nil {
+			if errors.Is(err, lock.ErrTimeout) {
+				return ExitCodeLockTimeout, err
+			}
 			return 1, err
 		}
 	}

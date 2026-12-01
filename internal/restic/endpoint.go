@@ -28,7 +28,7 @@ func extractRemoteAddressWithProxy(repoURI string, proxyFn func(*http.Request) (
 		}
 		if strings.HasPrefix(rest, "//") {
 			rest = "https:" + rest
-		} else if !strings.HasPrefix(rest, "http://") && !strings.HasPrefix(rest, "https://") {
+		} else if !hasURLScheme(rest) {
 			rest = "https://" + rest
 		}
 		parsed, err := url.Parse(rest)
@@ -50,6 +50,14 @@ func extractRemoteAddressWithProxy(repoURI string, proxyFn func(*http.Request) (
 	}
 
 	return resolveHTTPTargetAddress(u, proxyFn)
+}
+
+func hasURLScheme(s string) bool {
+	idx := strings.Index(s, "://")
+	if idx <= 0 {
+		return false
+	}
+	return !strings.ContainsAny(s[:idx], "/?#")
 }
 
 func resolveHTTPTargetAddress(u *url.URL, proxyFn func(*http.Request) (*url.URL, error)) (string, bool) {

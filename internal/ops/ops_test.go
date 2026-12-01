@@ -23,6 +23,13 @@ import (
 	"github.com/neoautomata/restic-ops/internal/telemetry"
 )
 
+func mustWrite(t *testing.T, w io.Writer, s string) {
+	t.Helper()
+	if _, err := io.WriteString(w, s); err != nil {
+		t.Errorf("write mock output: %v", err)
+	}
+}
+
 type metricSample struct {
 	name   string
 	value  float64
@@ -303,7 +310,7 @@ func TestBackupHappyPathAndProfiles(t *testing.T) {
 	sr := &scriptedRunner{
 		fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
 			if spec.Name == "fake-restic" && len(spec.Args) > 0 && spec.Args[0] == "version" {
-				_, _ = spec.Stdout.Write([]byte("restic 0.17.3\n"))
+				mustWrite(t, spec.Stdout, "restic 0.17.3\n")
 			}
 			return 0, nil
 		},
@@ -362,10 +369,10 @@ func TestBackupAutoUpdateVersionExportAndPostHookOnFailure(t *testing.T) {
 			if spec.Name == "fake-restic" && len(spec.Args) > 0 {
 				switch spec.Args[0] {
 				case "self-update":
-					_, _ = spec.Stdout.Write([]byte("updated restic\n"))
+					mustWrite(t, spec.Stdout, "updated restic\n")
 					return 0, nil
 				case "version":
-					_, _ = spec.Stdout.Write([]byte("restic 0.17.3 compiled with go1.23.3 on linux/amd64\n"))
+					mustWrite(t, spec.Stdout, "restic 0.17.3 compiled with go1.23.3 on linux/amd64\n")
 					return 0, nil
 				case "backup":
 					return 1, errors.New("simulated backup failure")
@@ -450,7 +457,7 @@ func TestBackupAutoUpdateFailBackupAndCancel(t *testing.T) {
 					case "self-update":
 						return 2, errors.New("exit status 2")
 					case "version":
-						_, _ = spec.Stdout.Write([]byte("restic 0.17.3\n"))
+						mustWrite(t, spec.Stdout, "restic 0.17.3\n")
 					}
 				}
 				return 0, nil
@@ -506,10 +513,10 @@ func TestBackupAutoUpdateFailBackupAndCancel(t *testing.T) {
 				if spec.Name == "fake-restic" && len(spec.Args) > 0 {
 					switch spec.Args[0] {
 					case "self-update":
-						_, _ = spec.Stderr.Write([]byte(`unknown command "self-update" for "restic"` + "\n"))
+						mustWrite(t, spec.Stderr, `unknown command "self-update" for "restic"`+"\n")
 						return 1, errors.New("exit status 1")
 					case "version":
-						_, _ = spec.Stdout.Write([]byte("restic 0.18.0\n"))
+						mustWrite(t, spec.Stdout, "restic 0.18.0\n")
 					}
 				}
 				return 0, nil
@@ -523,7 +530,7 @@ func TestBackupAutoUpdateFailBackupAndCancel(t *testing.T) {
 		if samples := metrics.find("restic_self_update_status"); len(samples) != 0 {
 			t.Fatalf("expected no restic_self_update_status metric when unsupported self-update is skipped, got %+v", samples)
 		}
-		if !strings.Contains(errBuf.String(), "WARNING: restic binary does not include self-update") {
+		if !strings.Contains(errBuf.String(), "WARNING: restic binary omits self-update") {
 			t.Fatalf("expected unsupported self-update warning on stderr, got %q", errBuf.String())
 		}
 		if strings.Contains(errBuf.String(), "ERROR: restic self-update failed") {
@@ -539,7 +546,7 @@ func TestBackupAutoUpdateFailBackupAndCancel(t *testing.T) {
 		sr := &scriptedRunner{
 			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
 				if spec.Name == "fake-restic" && len(spec.Args) > 0 && spec.Args[0] == "self-update" {
-					_, _ = spec.Stderr.Write([]byte(`unknown command "self-update" for "restic"` + "\n"))
+					mustWrite(t, spec.Stderr, `unknown command "self-update" for "restic"`+"\n")
 					return 1, errors.New("exit status 1")
 				}
 				return 0, nil
@@ -681,7 +688,7 @@ func TestBackupCancellationAndScopedPostHooks(t *testing.T) {
 		sr := &scriptedRunner{
 			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
 				if spec.Name == "fake-restic" && spec.Args[0] == "version" {
-					_, _ = spec.Stdout.Write([]byte("restic 0.17.3\n"))
+					mustWrite(t, spec.Stdout, "restic 0.17.3\n")
 					return 0, nil
 				}
 				if spec.Name == "fake-sqlite" {
@@ -745,7 +752,7 @@ func TestBackupCancellationAndScopedPostHooks(t *testing.T) {
 		sr := &scriptedRunner{
 			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
 				if spec.Name == "fake-restic" && spec.Args[0] == "version" {
-					_, _ = spec.Stdout.Write([]byte("restic 0.17.3\n"))
+					mustWrite(t, spec.Stdout, "restic 0.17.3\n")
 				}
 				return 0, nil
 			},
@@ -770,7 +777,7 @@ func TestBackupCancellationAndScopedPostHooks(t *testing.T) {
 		sr := &scriptedRunner{
 			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
 				if spec.Name == "fake-restic" && spec.Args[0] == "version" {
-					_, _ = spec.Stdout.Write([]byte("restic 0.17.3\n"))
+					mustWrite(t, spec.Stdout, "restic 0.17.3\n")
 				}
 				return 0, nil
 			},
@@ -801,7 +808,7 @@ func TestBackupCancellationAndScopedPostHooks(t *testing.T) {
 		sr := &scriptedRunner{
 			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
 				if spec.Name == "fake-restic" && spec.Args[0] == "version" {
-					_, _ = spec.Stdout.Write([]byte("restic 0.17.3\n"))
+					mustWrite(t, spec.Stdout, "restic 0.17.3\n")
 				}
 				return 0, nil
 			},
@@ -843,7 +850,7 @@ func TestBackupCancellationAndScopedPostHooks(t *testing.T) {
 				if spec.Name == "fake-restic" && len(spec.Args) > 0 {
 					switch spec.Args[0] {
 					case "version":
-						_, _ = spec.Stdout.Write([]byte("restic 0.17.3\n"))
+						mustWrite(t, spec.Stdout, "restic 0.17.3\n")
 					case "backup":
 						cancel()
 						return 1, context.Canceled
@@ -889,7 +896,7 @@ func TestBackupExitCode3StillRunsPostChown(t *testing.T) {
 	sr := &scriptedRunner{
 		fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
 			if spec.Args[0] == "version" {
-				_, _ = spec.Stdout.Write([]byte("restic 0.17.3\n"))
+				mustWrite(t, spec.Stdout, "restic 0.17.3\n")
 				return 0, nil
 			}
 			if spec.Args[0] == "backup" {
@@ -925,7 +932,7 @@ func TestBackupPreHookFailureJoinsPostHookError(t *testing.T) {
 		fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
 			switch spec.Name {
 			case "fake-restic":
-				_, _ = spec.Stdout.Write([]byte("restic 0.17.3\n"))
+				mustWrite(t, spec.Stdout, "restic 0.17.3\n")
 				return 0, nil
 			case "fake-pre":
 				return 1, errors.New("pre-hook boom")
@@ -967,7 +974,7 @@ func TestBackupCompletesThenErrorsOnMissingOrEmptyTargets(t *testing.T) {
 		fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
 			if spec.Name == "fake-restic" && len(spec.Args) > 0 {
 				if spec.Args[0] == "version" {
-					_, _ = spec.Stdout.Write([]byte("restic 0.17.3\n"))
+					mustWrite(t, spec.Stdout, "restic 0.17.3\n")
 				}
 				if spec.Args[0] == "backup" {
 					backupRan = true
@@ -1014,7 +1021,7 @@ func TestSelfUpdateSuccessFailureAndVersionWarning(t *testing.T) {
 		sr := &scriptedRunner{
 			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
 				if spec.Args[0] == "version" {
-					_, _ = spec.Stdout.Write([]byte("restic 0.18.0\n"))
+					mustWrite(t, spec.Stdout, "restic 0.18.0\n")
 				}
 				return 0, nil
 			},
@@ -1053,7 +1060,7 @@ func TestSelfUpdateSuccessFailureAndVersionWarning(t *testing.T) {
 		var errBuf bytes.Buffer
 		sr := &scriptedRunner{
 			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
-				_, _ = spec.Stderr.Write([]byte(`unknown command "self-update" for "restic"` + "\n"))
+				mustWrite(t, spec.Stderr, `unknown command "self-update" for "restic"`+"\n")
 				return 1, errors.New("exit status 1")
 			},
 		}
@@ -1122,7 +1129,7 @@ func TestForgetChownOutcomesAndCancel(t *testing.T) {
 			Runner: sr,
 			Chown: func(_ context.Context, _ config.ChownConfig, out io.Writer) error {
 				chownCalled = true
-				_, _ = io.WriteString(out, "[chown] ran after failed forget\n")
+				mustWrite(t, out, "[chown] ran after failed forget\n")
 				return nil
 			},
 		})
@@ -1835,7 +1842,7 @@ func TestMirrorNamedDisabledParallelAndSecretPerms(t *testing.T) {
 	var outBuf, errBuf bytes.Buffer
 	sr := &scriptedRunner{
 		fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
-			_, _ = spec.Stdout.Write([]byte("syncing " + strings.Join(spec.Args, " ") + "\n"))
+			mustWrite(t, spec.Stdout, "syncing "+strings.Join(spec.Args, " ")+"\n")
 			return 0, nil
 		},
 	}
@@ -1956,12 +1963,12 @@ func TestDailyOrderingTelemetryAndFailureHandling(t *testing.T) {
 			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
 				switch {
 				case spec.Name == "fake-restic" && spec.Args[0] == "version":
-					_, _ = spec.Stdout.Write([]byte("restic 0.17.3\n"))
+					mustWrite(t, spec.Stdout, "restic 0.17.3\n")
 				case spec.Name == "fake-restic":
-					_, _ = spec.Stdout.Write([]byte("running " + spec.Args[0] + "\n"))
+					mustWrite(t, spec.Stdout, "running "+spec.Args[0]+"\n")
 					record("restic:" + spec.Args[0])
 				case spec.Name == "fake-rclone":
-					_, _ = spec.Stdout.Write([]byte("mirroring\n"))
+					mustWrite(t, spec.Stdout, "mirroring\n")
 					record("mirror")
 				}
 				return 0, nil
@@ -2287,12 +2294,12 @@ func TestExportMetricsBoundariesOverflowAndErrors(t *testing.T) {
 				joined := strings.Join(spec.Args, " ")
 				switch {
 				case strings.Contains(joined, "snapshots"):
-					_, _ = spec.Stdout.Write([]byte(`[
+					mustWrite(t, spec.Stdout, `[
 						{"hostname":"host-a","time":"2026-11-27T01:00:00Z"},
 						{"hostname":"old-host","time":"2026-01-01T01:00:00Z"}
-					]`))
+					]`)
 				case strings.Contains(joined, "list locks"):
-					_, _ = spec.Stdout.Write([]byte("aa11\nbb22\n"))
+					mustWrite(t, spec.Stdout, "aa11\nbb22\n")
 				}
 				return 0, nil
 			},
@@ -2328,7 +2335,7 @@ func TestExportMetricsBoundariesOverflowAndErrors(t *testing.T) {
 		sr := &scriptedRunner{
 			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
 				if strings.Contains(strings.Join(spec.Args, " "), "snapshots") {
-					_, _ = spec.Stdout.Write([]byte("[]"))
+					mustWrite(t, spec.Stdout, "[]")
 				}
 				return 0, nil
 			},
@@ -2352,7 +2359,7 @@ func TestExportMetricsBoundariesOverflowAndErrors(t *testing.T) {
 		sr := &scriptedRunner{
 			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
 				if strings.Contains(strings.Join(spec.Args, " "), "snapshots") {
-					_, _ = spec.Stdout.Write([]byte(`[{"hostname":"host-a","time":"2026-11-27T01:00:00Z"}]`))
+					mustWrite(t, spec.Stdout, `[{"hostname":"host-a","time":"2026-11-27T01:00:00Z"}]`)
 				}
 				return 0, nil
 			},
@@ -2373,12 +2380,12 @@ func TestExportMetricsBoundariesOverflowAndErrors(t *testing.T) {
 				joined := strings.Join(spec.Args, " ")
 				switch {
 				case strings.Contains(joined, "snapshots"):
-					_, _ = spec.Stdout.Write([]byte(`[
+					mustWrite(t, spec.Stdout, `[
 						{"hostname":"host-a","time":"2026-11-27T01:00:00Z"},
 						{"hostname":"host-b","time":"2026-11-27T02:00:00Z"}
-					]`))
+					]`)
 				case strings.Contains(joined, "list locks"):
-					_, _ = spec.Stdout.Write([]byte("aa11\n"))
+					mustWrite(t, spec.Stdout, "aa11\n")
 				}
 				return 0, nil
 			},
@@ -2419,7 +2426,7 @@ func TestExportMetricsBoundariesOverflowAndErrors(t *testing.T) {
 		srLockErr := &scriptedRunner{
 			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
 				if strings.Contains(strings.Join(spec.Args, " "), "snapshots") {
-					_, _ = spec.Stdout.Write([]byte("[]"))
+					mustWrite(t, spec.Stdout, "[]")
 					return 0, nil
 				}
 				return 1, errors.New("list locks failed")
@@ -2438,10 +2445,10 @@ func TestExportMetricsBoundariesOverflowAndErrors(t *testing.T) {
 		sr := &scriptedRunner{
 			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
 				if strings.Contains(strings.Join(spec.Args, " "), "snapshots") {
-					_, _ = spec.Stdout.Write([]byte(`[
+					mustWrite(t, spec.Stdout, `[
 						{"hostname":"host-a","time":"2026-11-27T01:00:00Z"},
 						{"hostname":"host-b","time":"2026-11-27T02:00:00Z"}
-					]`))
+					]`)
 				}
 				return 0, nil
 			},
@@ -2478,9 +2485,9 @@ func TestUnlockStaleBoundariesAndErrors(t *testing.T) {
 				joined := strings.Join(spec.Args, " ")
 				switch {
 				case strings.Contains(joined, "list locks"):
-					_, _ = spec.Stdout.Write([]byte("aaaa1111\n"))
+					mustWrite(t, spec.Stdout, "aaaa1111\n")
 				case strings.Contains(joined, "cat lock -- aaaa1111"):
-					_, _ = spec.Stdout.Write([]byte(`{"time":"2026-11-27T11:30:00Z","exclusive":false,"hostname":"fresh-host"}`))
+					mustWrite(t, spec.Stdout, `{"time":"2026-11-27T11:30:00Z","exclusive":false,"hostname":"fresh-host"}`)
 				}
 				return 0, nil
 			},
@@ -2519,11 +2526,11 @@ func TestUnlockStaleBoundariesAndErrors(t *testing.T) {
 				joined := strings.Join(spec.Args, " ")
 				switch {
 				case strings.Contains(joined, "list locks"):
-					_, _ = spec.Stdout.Write([]byte("bbbb2222\n"))
+					mustWrite(t, spec.Stdout, "bbbb2222\n")
 				case strings.Contains(joined, "cat lock -- bbbb2222"):
-					_, _ = spec.Stdout.Write([]byte(`{"time":"2026-11-27T06:00:00Z","exclusive":true,"hostname":"stale-host"}`))
+					mustWrite(t, spec.Stdout, `{"time":"2026-11-27T06:00:00Z","exclusive":true,"hostname":"stale-host"}`)
 				case strings.Contains(joined, "unlock"):
-					_, _ = spec.Stdout.Write([]byte("successfully removed 1 locks\n"))
+					mustWrite(t, spec.Stdout, "successfully removed 1 locks\n")
 				}
 				return 0, nil
 			},
@@ -2558,13 +2565,13 @@ func TestUnlockStaleBoundariesAndErrors(t *testing.T) {
 				joined := strings.Join(spec.Args, " ")
 				switch {
 				case strings.Contains(joined, "list locks"):
-					_, _ = spec.Stdout.Write([]byte("aaaa1111\nbbbb2222\n"))
+					mustWrite(t, spec.Stdout, "aaaa1111\nbbbb2222\n")
 				case strings.Contains(joined, "cat lock -- aaaa1111"):
 					return 1, errors.New("lock vanished")
 				case strings.Contains(joined, "cat lock -- bbbb2222"):
-					_, _ = spec.Stdout.Write([]byte(`{"time":"2026-11-27T06:00:00Z","exclusive":true,"hostname":"win-laptop"}`))
+					mustWrite(t, spec.Stdout, `{"time":"2026-11-27T06:00:00Z","exclusive":true,"hostname":"win-laptop"}`)
 				case strings.Contains(joined, "unlock"):
-					_, _ = spec.Stdout.Write([]byte("successfully removed 1 locks\n"))
+					mustWrite(t, spec.Stdout, "successfully removed 1 locks\n")
 				}
 				return 0, nil
 			},
@@ -2597,9 +2604,9 @@ func TestUnlockStaleBoundariesAndErrors(t *testing.T) {
 				joined := strings.Join(spec.Args, " ")
 				switch {
 				case strings.Contains(joined, "list locks"):
-					_, _ = spec.Stdout.Write([]byte("bbbb2222\n"))
+					mustWrite(t, spec.Stdout, "bbbb2222\n")
 				case strings.Contains(joined, "cat lock -- bbbb2222"):
-					_, _ = spec.Stdout.Write([]byte(`{"time":"2026-11-27T06:00:00Z","exclusive":true,"hostname":"stale-host"}`))
+					mustWrite(t, spec.Stdout, `{"time":"2026-11-27T06:00:00Z","exclusive":true,"hostname":"stale-host"}`)
 				case strings.Contains(joined, "unlock"):
 					return 2, errors.New("unlock denied")
 				}
@@ -2624,7 +2631,7 @@ func TestUnlockStaleBoundariesAndErrors(t *testing.T) {
 				joined := strings.Join(spec.Args, " ")
 				switch {
 				case strings.Contains(joined, "list locks"):
-					_, _ = spec.Stdout.Write([]byte("aaaa1111\nbbbb2222\n"))
+					mustWrite(t, spec.Stdout, "aaaa1111\nbbbb2222\n")
 				case strings.Contains(joined, "cat lock -- aaaa1111"):
 					cancel()
 					return 1, context.Canceled
@@ -2648,7 +2655,7 @@ func TestUnlockStaleBoundariesAndErrors(t *testing.T) {
 			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
 				joined := strings.Join(spec.Args, " ")
 				if strings.Contains(joined, "list locks") {
-					_, _ = spec.Stdout.Write([]byte("aaaa1111\n"))
+					mustWrite(t, spec.Stdout, "aaaa1111\n")
 					return 0, nil
 				}
 				return 1, errors.New("repo unreadable")

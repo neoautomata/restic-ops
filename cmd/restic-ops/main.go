@@ -122,6 +122,11 @@ func writeErrf(w io.Writer, format string, args ...any) {
 	_, _ = fmt.Fprintf(w, format, args...)
 }
 
+func appendBuilderf(b *strings.Builder, format string, args ...any) {
+	// strings.Builder.Write never returns an error.
+	_, _ = fmt.Fprintf(b, format, args...)
+}
+
 func writeStdout(stdout, stderr io.Writer, text string) bool {
 	if _, err := io.WriteString(stdout, text); err != nil {
 		writeErrf(stderr, "ERROR: write output: %v\n", err)
@@ -478,11 +483,11 @@ func runInitConfig(args []string, stdout, stderr io.Writer) int {
 		if tmpl != "" && tmpl != "auto" {
 			selected = tmpl
 		}
-		fmt.Fprintf(&b, "Detected template: %s (%s)\n", selected, detectedRes.Reason)
-		fmt.Fprintf(&b, "Auto-populated %d existing backup targets\n", len(detectedRes.ExistingTargets))
+		appendBuilderf(&b, "Detected template: %s (%s)\n", selected, detectedRes.Reason)
+		appendBuilderf(&b, "Auto-populated %d existing backup targets\n", len(detectedRes.ExistingTargets))
 	}
-	fmt.Fprintf(&b, "Wrote starter config to %s\n", outPath)
-	fmt.Fprintf(&b, "IMPORTANT: Review and edit %s before scheduling backups.\n", outPath)
+	appendBuilderf(&b, "Wrote starter config to %s\n", outPath)
+	appendBuilderf(&b, "IMPORTANT: Review and edit %s before scheduling backups.\n", outPath)
 	if !writeStdout(stdout, stderr, b.String()) {
 		return 1
 	}
@@ -610,7 +615,8 @@ func runValidateForOS(cfg *config.Config, goos string, stdout, stderr io.Writer)
 	}
 
 	if cfg.Tools.Managed {
-		if info, err := os.Lstat(cfg.Tools.Dir); err == nil {
+		toolsDir := filepath.Clean(cfg.Tools.Dir)
+		if info, err := os.Lstat(toolsDir); err == nil {
 			if info.Mode()&os.ModeSymlink != 0 {
 				errs = append(errs, fmt.Errorf("tools.dir %q must not be a symbolic link", cfg.Tools.Dir))
 			} else if !info.IsDir() {
@@ -634,8 +640,14 @@ func runValidateForOS(cfg *config.Config, goos string, stdout, stderr io.Writer)
 
 	checkManagedOrBin := func(tool, label, bin string) bool {
 		if cfg.Tools.IsManagedBinary(tool, bin) {
-			if _, err := os.Stat(bin); errors.Is(err, os.ErrNotExist) {
-				writeStdout(stdout, stderr, fmt.Sprintf("NOTE: managed %s binary %q is not installed yet. restic-ops installs it on first run or via \"restic-ops tools sync\".\n", tool, bin))
+			info, err := os.Lstat(bin)
+			if err == nil {
+				if info.Mode()&os.ModeSymlink != 0 {
+					errs = append(errs, fmt.Errorf("managed %s binary %q must not be a symbolic link", tool, bin))
+					return false
+				}
+			} else if errors.Is(err, os.ErrNotExist) {
+				writeStdout(stdout, stderr, fmt.Sprintf("NOTE: managed %s binary %q does not exist yet. Run \"restic-ops tools sync\" or start a backup to install it.\n", tool, bin))
 				return false
 			}
 		}
@@ -687,7 +699,7 @@ func runValidateForOS(cfg *config.Config, goos string, stdout, stderr io.Writer)
 		checkManagedOrBin(m.Type, "mirror "+name, m.Binary)
 	}
 
-	if cfg.Repository.AutoUpdate && resticFound && !(cfg.Tools.IsManagedBinary("restic", cfg.Repository.ResticBinary) && cfg.Tools.EffectiveAutoUpdate()) {
+	if cfg.Repository.AutoUpdate && resticFound && !cfg.Tools.IsManagedBinary("restic", cfg.Repository.ResticBinary) {
 		probeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		supported, err := restic.NewClient(cfg.Repository, runner.ExecRunner{}).SupportsSelfUpdate(probeCtx)
 		cancel()
@@ -837,23 +849,23 @@ func runInspect(
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "Host: %s\nProfile: %s\nRun hooks: %t\nDrop-in directory: %s (%d loaded)\n",
+	appendBuilderf(&b, "Host: %s\nProfile: %s\nRun hooks: %t\nDrop-in directory: %s (%d loaded)\n",
 		report.Hostname, report.Profile, report.RunHooks, report.DropInDir, len(report.DropIns))
 	b.WriteString("\nTargets:\n")
 	for _, t := range report.Targets {
-		fmt.Fprintf(&b, "  - %s\n", t)
+		appendBuilderf(&b, "  - %s\n", t)
 	}
 	b.WriteString("\nHooks:\n")
 	if len(report.Hooks) == 0 {
 		b.WriteString("  (none)\n")
 	}
 	for _, h := range report.Hooks {
-		fmt.Fprintf(&b, "  - %s (type=%s, phase=%s, source=%s)\n", h.Name, h.Type, h.Phase, h.Source)
+		appendBuilderf(&b, "  - %s (type=%s, phase=%s, source=%s)\n", h.Name, h.Type, h.Phase, h.Source)
 	}
 	if len(report.DropIns) > 0 {
 		b.WriteString("\nLoaded drop-ins:\n")
 		for _, di := range report.DropIns {
-			fmt.Fprintf(&b, "  - %s\n", di.Name)
+			appendBuilderf(&b, "  - %s\n", di.Name)
 		}
 	}
 	if !writeStdout(stdout, stderr, b.String()) {
@@ -994,7 +1006,7 @@ func runToolsCommand(configPath string, quiet bool, args []string, stdout, stder
 		writeErrf(stderr, "%s\n", usage)
 		return 2
 	}
-	if args[0] == "-h" || args[0] == "--help" {
+	if args[0] == "-h" || args[0] == "-help" || args[0] == "--help" {
 		writeErrf(stderr, "%s\n\nActions:\n  status [--json]       Show managed tool paths, versions, and cooldown timestamps\n  sync [--tool <name>]  Install missing managed tools and run due cooldown updates\n  update [--tool <name>] Force an immediate update check for managed tools\n", usage)
 		return 0
 	}
@@ -1025,7 +1037,7 @@ func runToolsCommand(configPath string, quiet bool, args []string, stdout, stder
 			return 0
 		}
 		var b strings.Builder
-		fmt.Fprintf(&b, "Managed tools: %t\nDirectory: %s\nAuto-update: %t (interval=%s)\n\n",
+		appendBuilderf(&b, "Managed tools: %t\nDirectory: %s\nAuto-update: %t (interval=%s)\n\n",
 			cfg.Tools.Managed, cfg.Tools.Dir, cfg.Tools.EffectiveAutoUpdate(), cfg.Tools.UpdateInterval.Duration)
 		for _, e := range entries {
 			state := "missing"
@@ -1036,11 +1048,11 @@ func runToolsCommand(configPath string, quiet bool, args []string, stdout, stder
 			if ver == "" {
 				ver = "unknown"
 			}
-			fmt.Fprintf(&b, "  - %s: %s (version=%s, path=%s)\n", e.Tool, state, ver, e.Path)
+			appendBuilderf(&b, "  - %s: %s (version=%s, path=%s)\n", e.Tool, state, ver, e.Path)
 			if !e.CheckedAt.IsZero() {
-				fmt.Fprintf(&b, "    checked=%s", e.CheckedAt.UTC().Format(time.RFC3339))
+				appendBuilderf(&b, "    checked=%s", e.CheckedAt.UTC().Format(time.RFC3339))
 				if !e.NextCheckAt.IsZero() {
-					fmt.Fprintf(&b, " next_check=%s", e.NextCheckAt.UTC().Format(time.RFC3339))
+					appendBuilderf(&b, " next_check=%s", e.NextCheckAt.UTC().Format(time.RFC3339))
 				}
 				b.WriteByte('\n')
 			}

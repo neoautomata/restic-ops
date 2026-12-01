@@ -36,6 +36,16 @@ func TestBuildGlobalFlags(t *testing.T) {
 			repo: config.RepositoryConfig{CACertFile: "/ca.pem", InsecureTLS: true},
 			want: []string{"--cacert=/ca.pem", "--insecure-tls"},
 		},
+		{
+			name: "whitespace ca cert omitted",
+			repo: config.RepositoryConfig{CACertFile: "   ", InsecureTLS: true},
+			want: []string{"--insecure-tls"},
+		},
+		{
+			name: "padded ca cert trimmed",
+			repo: config.RepositoryConfig{CACertFile: "  /etc/ssl/ca.pem  "},
+			want: []string{"--cacert=/etc/ssl/ca.pem"},
+		},
 	}
 
 	for _, tc := range tests {

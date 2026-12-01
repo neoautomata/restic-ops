@@ -19,7 +19,10 @@ func isSHA256Hex(s string) bool {
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+		isDigit := c >= '0' && c <= '9'
+		isLowerHex := c >= 'a' && c <= 'f'
+		isUpperHex := c >= 'A' && c <= 'F'
+		if !isDigit && !isLowerHex && !isUpperHex {
 			return false
 		}
 	}
@@ -91,7 +94,7 @@ func fileSHA256(p string) (string, error) {
 		return "", err
 	}
 	defer func() {
-		_ = f.Close()
+		_ = f.Close() // Ignore close error on read-only file.
 	}()
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {

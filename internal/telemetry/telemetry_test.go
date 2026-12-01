@@ -785,7 +785,9 @@ func TestVictoriaLogsClientOrderedChunkingAndOversizedLineCap(t *testing.T) {
 	w := client.Writer("backup", "stdout")
 	var buf bytes.Buffer
 	for i := 0; i < 11; i++ {
-		fmt.Fprintf(&buf, "msg-%02d\n", i)
+		if _, err := fmt.Fprintf(&buf, "msg-%02d\n", i); err != nil {
+			t.Fatalf("format test line: %v", err)
+		}
 	}
 	if _, err := w.Write(buf.Bytes()); err != nil {
 		t.Fatalf("Write failed: %v", err)
@@ -1242,9 +1244,9 @@ func TestVictoriaLogsClientDropReportedResetAndOnErrorSerialization(t *testing.T
 			t.Fatalf("expected at least 6 onError calls, got %d", totalErrs.Load())
 		}
 
-		// Close may return errors for batches draining against the 500 server.
-		// Ignore those errors because this test checks callback serialization.
+		// Ignore stdout close error because this test checks callback serialization against a 500 server.
 		_ = wOut.Close()
+		// Ignore stderr close error because this test checks callback serialization against a 500 server.
 		_ = wErr.Close()
 
 		if overlap.Load() {

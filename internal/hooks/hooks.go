@@ -121,12 +121,18 @@ func (m *Manager) RunPreTracked(ctx context.Context, cfg config.HooksConfig, std
 		state.OPNsenseSucceeded = true
 	}
 	if cfg.VictoriaMetrics.Enabled {
+		if err := validateVMetricsConfig(cfg.VictoriaMetrics); err != nil {
+			return state, fmt.Errorf("victoriametrics pre-hook: %w", err)
+		}
 		state.VictoriaMetricsStarted = true
 		if err := m.runVMetricsPre(ctx, cfg.VictoriaMetrics, stdout, stderr); err != nil {
 			return state, fmt.Errorf("victoriametrics pre-hook: %w", err)
 		}
 	}
 	if cfg.VictoriaLogs.Enabled {
+		if err := validateVLogsConfig(cfg.VictoriaLogs); err != nil {
+			return state, fmt.Errorf("victorialogs pre-hook: %w", err)
+		}
 		state.VictoriaLogsStarted = true
 		if err := m.runVLogsPre(ctx, cfg.VictoriaLogs, stdout, stderr); err != nil {
 			return state, fmt.Errorf("victorialogs pre-hook: %w", err)
@@ -345,7 +351,7 @@ func (m *Manager) doHTTPRead(ctx context.Context, hookName, method, targetURL, c
 		return nil, fmt.Errorf("call %q: %w", targetURL, err)
 	}
 	defer func() {
-		// Closing the response body after reading is best-effort cleanup.
+		// Ignore close error because the function already read or failed on the response body.
 		_ = resp.Body.Close()
 	}()
 
@@ -380,7 +386,7 @@ func (m *Manager) doSimpleHTTP(ctx context.Context, hookName, method, targetURL,
 		return fmt.Errorf("call %q: %w", targetURL, err)
 	}
 	defer func() {
-		// Closing the response body after reading is best-effort cleanup.
+		// Ignore close error because the function already read or failed on the response body.
 		_ = resp.Body.Close()
 	}()
 

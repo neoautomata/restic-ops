@@ -1131,6 +1131,43 @@ uid = 1000
 			},
 		},
 		{
+			name: "chown enabled with forward-slash UNC traversal, device prefixes, and share roots rejected",
+			toml: baseRepo + `
+[maintenance.chown]
+enabled = true
+path = "//server/share/../../escape/a/b"
+uid = 1000
+
+[backup.post_chown]
+enabled = true
+path = "//?/C:/"
+uid = 1000
+
+[backup.profiles.p1]
+targets = ["/srv/a"]
+
+[backup.profiles.p1.post_chown]
+enabled = true
+path = "//./PhysicalDrive0"
+uid = 1000
+
+[backup.profiles.p2]
+targets = ["/srv/b"]
+
+[backup.profiles.p2.post_chown]
+enabled = true
+path = "//server/share"
+uid = 1000
+`,
+			goos: "windows",
+			wantErrs: []string{
+				"maintenance.chown.path must not contain parent directory traversal",
+				"backup.post_chown.path must not use a Windows device or extended path prefix",
+				"backup.profiles.p1.post_chown.path must not use a Windows device or extended path prefix",
+				"backup.profiles.p2.post_chown.path must not be a share root",
+			},
+		},
+		{
 			name: "chown enabled without non-negative uid or gid rejected",
 			toml: baseRepo + `
 [maintenance.chown]
@@ -2078,6 +2115,30 @@ cache_dir = "/var/cache/a\u0000b"
 `,
 			wantErrText: "runtime.cache_dir contains a null byte",
 		},
+		{
+			name: "null byte in log_dir rejected",
+			extra: `
+[runtime]
+log_dir = "/var/log/a\u0000b"
+`,
+			wantErrText: "runtime.log_dir contains a null byte",
+		},
+		{
+			name: "null byte in lock_dir rejected",
+			extra: `
+[runtime]
+lock_dir = "/run/lock/a\u0000b"
+`,
+			wantErrText: "runtime.lock_dir contains a null byte",
+		},
+		{
+			name: "null byte in dropin_dir rejected",
+			extra: `
+[runtime]
+dropin_dir = "/etc/restic/conf.d\u0000x"
+`,
+			wantErrText: "runtime.dropin_dir contains a null byte",
+		},
 	}
 
 	for _, tc := range tests {
@@ -2234,6 +2295,139 @@ managed = true
 		}
 	})
 
+	t.Run("managed mode switches restic_binary in parent of tools.dir and case-insensitive Windows default", func(t *testing.T) {
+		cases := []struct {
+			name string
+			goos string
+			raw  string
+			want string
+		}{
+			{
+				name: "windows custom install dir parent restic.exe switched",
+				goos: "windows",
+				raw: `
+[repository]
+restic_binary = 'D:\restic\restic.exe'
+uri = "local:/srv/repo"
+password_file = 'D:\restic\secrets\repo_pass'
+
+[tools]
+managed = true
+dir = 'D:\restic\bin'
+
+[backup]
+targets = ['C:\Users']
+`,
+				want: `D:\restic\bin\restic.exe`,
+			},
+			{
+				name: "windows case-insensitive default restic.exe switched",
+				goos: "windows",
+				raw: `
+[repository]
+restic_binary = 'c:\Restic\RESTIC.EXE'
+uri = "local:/srv/repo"
+password_file = 'C:\restic\secrets\repo_pass'
+
+[tools]
+managed = true
+
+[backup]
+targets = ['C:\Users']
+`,
+				want: `C:\restic\bin\restic.exe`,
+			},
+			{
+				name: "windows explicit custom restic path elsewhere preserved",
+				goos: "windows",
+				raw: `
+[repository]
+restic_binary = 'E:\custom\restic.exe'
+uri = "local:/srv/repo"
+password_file = 'D:\restic\secrets\repo_pass'
+
+[tools]
+managed = true
+dir = 'D:\restic\bin'
+
+[backup]
+targets = ['C:\Users']
+`,
+				want: `E:\custom\restic.exe`,
+			},
+			{
+				name: "linux parent of tools.dir switched",
+				goos: "linux",
+				raw: `
+[repository]
+restic_binary = "/opt/restic/restic"
+uri = "local:/srv/repo"
+password_file = "/etc/restic/secrets/repo_pass"
+
+[tools]
+managed = true
+dir = "/opt/restic/bin"
+
+[backup]
+targets = ["/etc"]
+`,
+				want: "/opt/restic/bin/restic",
+			},
+			{
+				name: "linux explicit custom restic path elsewhere preserved",
+				goos: "linux",
+				raw: `
+[repository]
+restic_binary = "/usr/local/bin/restic"
+uri = "local:/srv/repo"
+password_file = "/etc/restic/secrets/repo_pass"
+
+[tools]
+managed = true
+dir = "/opt/restic/bin"
+
+[backup]
+targets = ["/etc"]
+`,
+				want: "/usr/local/bin/restic",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg, err := config.Parse([]byte(tc.raw), tc.goos)
+				if err != nil {
+					t.Fatalf("Parse(%s) failed: %v", tc.goos, err)
+				}
+				if cfg.Repository.ResticBinary != tc.want {
+					t.Errorf("ResticBinary = %q, want %q", cfg.Repository.ResticBinary, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("IsManagedBinary false and empty guards", func(t *testing.T) {
+		unmanaged := config.ToolsConfig{Managed: false, Dir: "/opt/bin"}
+		if unmanaged.IsManagedBinary("restic", "/opt/bin/restic") {
+			t.Errorf("IsManagedBinary() = true when Managed is false, want false")
+		}
+		emptyDir := config.ToolsConfig{Managed: true, Dir: "   "}
+		if emptyDir.IsManagedBinary("restic", "/opt/bin/restic") {
+			t.Errorf("IsManagedBinary() = true when Dir is blank, want false")
+		}
+		managed := config.ToolsConfig{Managed: true, Dir: "/opt/bin"}
+		if managed.IsManagedBinary("restic", "") || managed.IsManagedBinary("restic", "   ") {
+			t.Errorf("IsManagedBinary() = true for empty binPath, want false")
+		}
+		if managed.IsManagedBinary("restic", "/usr/bin/restic") {
+			t.Errorf("IsManagedBinary() = true for non-managed path, want false")
+		}
+		wantPath := managed.BinaryPath("restic")
+		if !managed.IsManagedBinary("restic", wantPath) {
+			t.Errorf("IsManagedBinary(%q) = false, want true", wantPath)
+		}
+	})
+
 	validationCases := []struct {
 		name    string
 		extra   string
@@ -2243,6 +2437,11 @@ managed = true
 			name:    "whitespace dir rejected",
 			extra:   "[tools]\ndir = \"   \"\n",
 			wantErr: "tools.dir must not be whitespace-only",
+		},
+		{
+			name:    "null byte in tools.dir rejected",
+			extra:   "[tools]\ndir = \"/opt/bin\\u0000x\"\n",
+			wantErr: "tools.dir contains a null byte",
 		},
 		{
 			name:    "relative dir rejected when managed",

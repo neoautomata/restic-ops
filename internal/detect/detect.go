@@ -231,28 +231,27 @@ func RenderConfigWithOptions(res Result, opts RenderOptions) ([]byte, error) {
 		}
 	}
 
-	// bytes.Buffer writes always return a nil error.
 	var header bytes.Buffer
-	_, _ = fmt.Fprintf(&header, "# restic-ops init-config generated this file (template: %s - %s).\n", tmplName, reason)
-	_, _ = fmt.Fprintf(&header, "# IMPORTANT: Review this file before you run backups. Edit values for your host.\n")
-	_, _ = fmt.Fprintf(&header, "# Check targets, excludes, repository URI, secret file paths, and optional hooks.\n")
+	appendBufferf(&header, "# restic-ops init-config generated this file (template: %s - %s).\n", tmplName, reason)
+	appendBufferf(&header, "# IMPORTANT: Review this file before you run backups. Edit values for your host.\n")
+	appendBufferf(&header, "# Check targets, excludes, repository URI, secret file paths, and optional hooks.\n")
 	if sameOS {
 		if len(res.UnreadableCandidates) > 0 {
-			_, _ = fmt.Fprintf(&header, "#\n# Keep these directories in targets because init-config could not inspect them (permission denied):\n")
+			appendBufferf(&header, "#\n# Keep these directories in targets because init-config could not inspect them (permission denied):\n")
 			for _, c := range res.UnreadableCandidates {
-				_, _ = fmt.Fprintf(&header, "#   - %s (%s)\n", c.Path, c.Description)
+				appendBufferf(&header, "#   - %s (%s)\n", c.Path, c.Description)
 			}
 		}
 		missing := filterMissingCandidates(res.MissingCandidates, effectiveTargets, tmplWindows, opts.ConfigDir)
 		if len(missing) > 0 {
-			_, _ = fmt.Fprintf(&header, "#\n# These common backup directories do not exist or are empty:\n")
+			appendBufferf(&header, "#\n# These common backup directories do not exist or are empty:\n")
 			for _, c := range missing {
-				_, _ = fmt.Fprintf(&header, "#   - %s (%s)\n", c.Path, c.Description)
+				appendBufferf(&header, "#   - %s (%s)\n", c.Path, c.Description)
 			}
 		}
 	}
-	_, _ = fmt.Fprintf(&header, "\n")
-	_, _ = header.WriteString(rendered)
+	appendBufferString(&header, "\n")
+	appendBufferString(&header, rendered)
 	return header.Bytes(), nil
 }
 
@@ -396,7 +395,6 @@ func isCommentedTOMLAssignment(body string) bool {
 }
 
 func rewriteConfigDirCode(code, oldDir, newDir, sep string, foldCase bool) string {
-	// strings.Builder writes always return a nil error.
 	var b strings.Builder
 	oldPrefix := oldDir + sep
 	i := 0
@@ -414,20 +412,20 @@ func rewriteConfigDirCode(code, oldDir, newDir, sep string, foldCase bool) strin
 				}
 				updated := replaceDirPrefix(inner, oldDir, newDir, sep, foldCase)
 				if updated != inner {
-					_, _ = b.WriteString(formatTOMLString(updated))
+					appendBuilderString(&b, formatTOMLString(updated))
 				} else {
-					_, _ = b.WriteString(rawToken)
+					appendBuilderString(&b, rawToken)
 				}
 				i = end + 1
 				continue
 			}
 		}
 		if (i == 0 || isPathBoundary(code[i-1])) && hasPrefixMatch(code[i:], oldPrefix, foldCase) {
-			_, _ = b.WriteString(ensureTrailingSep(newDir, sep))
+			appendBuilderString(&b, ensureTrailingSep(newDir, sep))
 			i += len(oldPrefix)
 			continue
 		}
-		_ = b.WriteByte(code[i])
+		appendBuilderByte(&b, code[i])
 		i++
 	}
 	return b.String()
@@ -437,20 +435,35 @@ func rewriteUnquotedDirPrefix(text, oldDir, newDir, sep string, foldCase bool) s
 	if text == "" {
 		return ""
 	}
-	// strings.Builder writes always return a nil error.
 	var b strings.Builder
 	oldPrefix := oldDir + sep
 	i := 0
 	for i < len(text) {
 		if (i == 0 || isPathBoundary(text[i-1])) && hasPrefixMatch(text[i:], oldPrefix, foldCase) {
-			_, _ = b.WriteString(ensureTrailingSep(newDir, sep))
+			appendBuilderString(&b, ensureTrailingSep(newDir, sep))
 			i += len(oldPrefix)
 			continue
 		}
-		_ = b.WriteByte(text[i])
+		appendBuilderByte(&b, text[i])
 		i++
 	}
 	return b.String()
+}
+
+func appendBufferf(b *bytes.Buffer, format string, args ...any) {
+	_, _ = fmt.Fprintf(b, format, args...) // bytes.Buffer.Write always returns a nil error.
+}
+
+func appendBufferString(b *bytes.Buffer, s string) {
+	_, _ = b.WriteString(s) // bytes.Buffer.WriteString always returns a nil error.
+}
+
+func appendBuilderString(b *strings.Builder, s string) {
+	_, _ = b.WriteString(s) // strings.Builder.WriteString always returns a nil error.
+}
+
+func appendBuilderByte(b *strings.Builder, c byte) {
+	_ = b.WriteByte(c) // strings.Builder.WriteByte always returns a nil error.
 }
 
 func isPathBoundary(c byte) bool {

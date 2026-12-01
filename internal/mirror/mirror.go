@@ -37,11 +37,11 @@ func DefaultSleep(ctx context.Context, d time.Duration) error {
 // BuildRcloneSyncArgs constructs arguments for rclone sync.
 func BuildRcloneSyncArgs(m config.MirrorConfig) []string {
 	args := []string{"sync", "-v"}
-	if m.ConfigFile != "" {
-		args = append(args, "--config="+m.ConfigFile)
+	if cfgFile := strings.TrimSpace(m.ConfigFile); cfgFile != "" {
+		args = append(args, "--config="+cfgFile)
 	}
-	if m.CACertFile != "" {
-		args = append(args, "--ca-cert="+m.CACertFile)
+	if caCert := strings.TrimSpace(m.CACertFile); caCert != "" {
+		args = append(args, "--ca-cert="+caCert)
 	}
 	if m.InsecureTLS {
 		args = append(args, "--no-check-certificate")
@@ -62,11 +62,11 @@ func BuildRcloneSyncArgs(m config.MirrorConfig) []string {
 // BuildRcloneCleanupArgs constructs arguments for rclone cleanup.
 func BuildRcloneCleanupArgs(m config.MirrorConfig) []string {
 	args := []string{"cleanup", "-v"}
-	if m.ConfigFile != "" {
-		args = append(args, "--config="+m.ConfigFile)
+	if cfgFile := strings.TrimSpace(m.ConfigFile); cfgFile != "" {
+		args = append(args, "--config="+cfgFile)
 	}
-	if m.CACertFile != "" {
-		args = append(args, "--ca-cert="+m.CACertFile)
+	if caCert := strings.TrimSpace(m.CACertFile); caCert != "" {
+		args = append(args, "--ca-cert="+caCert)
 	}
 	if m.InsecureTLS {
 		args = append(args, "--no-check-certificate")

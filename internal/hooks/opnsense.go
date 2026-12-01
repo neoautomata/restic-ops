@@ -57,7 +57,7 @@ func (m *Manager) runOPNsensePre(ctx context.Context, cfg config.OPNsenseHookCon
 		return fmt.Errorf("download OPNsense config: %w", err)
 	}
 	defer func() {
-		// Closing the response body after reading is best-effort cleanup.
+		// Ignore close error because the function already read or failed on the response body.
 		_ = resp.Body.Close()
 	}()
 
@@ -140,8 +140,10 @@ func buildOPNsenseURL(host string) (string, error) {
 	return rawURL + "/api/core/backup/download/this", nil
 }
 
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+
 func validateXMLDocument(data []byte) error {
-	trimmed := bytes.TrimSpace(data)
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(data, utf8BOM))
 	if len(trimmed) == 0 {
 		return errors.New("OPNsense response body is empty")
 	}

@@ -8,8 +8,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 )
+
+var validVersionPattern = regexp.MustCompile(`^[0-9]+(\.[0-9A-Za-z-]+)*$`)
 
 const (
 	defaultResticAPIBase      = "https://api.github.com"
@@ -118,10 +121,17 @@ func mapMCPlatform(goos, goarch string) (string, string, error) {
 	return goos, goarch, nil
 }
 
+func isValidVersion(ver string) bool {
+	if ver == "" || strings.Contains(ver, "..") {
+		return false
+	}
+	return validVersionPattern.MatchString(ver)
+}
+
 func parseResticVersionTag(tag string) (string, error) {
 	trimmed := strings.TrimSpace(tag)
 	ver := strings.TrimPrefix(trimmed, "v")
-	if ver == "" || strings.ContainsAny(ver, "/\\ \t\r\n") {
+	if !isValidVersion(ver) {
 		return "", fmt.Errorf("invalid restic release tag %q", tag)
 	}
 	return ver, nil
@@ -132,7 +142,7 @@ func parseRcloneVersionText(raw []byte) (string, error) {
 	for _, f := range fields {
 		if strings.HasPrefix(f, "v") && len(f) > 1 {
 			ver := strings.TrimPrefix(f, "v")
-			if !strings.ContainsAny(ver, "/\\") {
+			if isValidVersion(ver) {
 				return ver, nil
 			}
 		}
@@ -197,7 +207,7 @@ func (m *Manager) resolveResticRelease(ctx context.Context, ep Endpoints) (relea
 	hosts = appendUniqueHost(hosts, extractHost(ep.ResticDownload))
 
 	metaURL := strings.TrimRight(ep.ResticAPI, "/") + "/repos/restic/restic/releases/latest"
-	body, err := m.fetchBytes(ctx, metaURL, hosts, maxMetadataBytes)
+	body, err := m.fetchBytes(ctx, metaURL, hosts, maxMetadataBytes, "application/vnd.github+json")
 	if err != nil {
 		return releaseSpec{}, fmt.Errorf("query latest restic release: %w", err)
 	}
@@ -238,7 +248,7 @@ func (m *Manager) resolveRcloneRelease(ctx context.Context, ep Endpoints) (relea
 
 	hosts := appendUniqueHost(nil, extractHost(ep.Rclone))
 	verURL := strings.TrimRight(ep.Rclone, "/") + "/version.txt"
-	body, err := m.fetchBytes(ctx, verURL, hosts, maxMetadataBytes)
+	body, err := m.fetchBytes(ctx, verURL, hosts, maxMetadataBytes, "")
 	if err != nil {
 		return releaseSpec{}, fmt.Errorf("query latest rclone version: %w", err)
 	}
@@ -271,7 +281,7 @@ func (m *Manager) resolveMCRelease(ctx context.Context, ep Endpoints) (releaseSp
 	binName := binaryFilename("mc", m.goos())
 	base := fmt.Sprintf("%s/client/mc/release/%s-%s", strings.TrimRight(ep.MC, "/"), osName, archName)
 	sumURL := base + "/" + binName + ".sha256sum"
-	body, err := m.fetchBytes(ctx, sumURL, hosts, maxMetadataBytes)
+	body, err := m.fetchBytes(ctx, sumURL, hosts, maxMetadataBytes, "")
 	if err != nil {
 		return releaseSpec{}, fmt.Errorf("query latest mc checksum: %w", err)
 	}
@@ -331,6 +341,12 @@ func validateDownloadURL(u *url.URL, hostSet map[string]bool) error {
 	if !strings.EqualFold(u.Scheme, "https") {
 		return fmt.Errorf("download URL %q must use https", u.Redacted())
 	}
+	if u.User != nil {
+		return fmt.Errorf("download URL %q must not contain credentials", u.Redacted())
+	}
+	if u.Fragment != "" || u.RawFragment != "" {
+		return fmt.Errorf("download URL %q must not contain a fragment", u.Redacted())
+	}
 	host := strings.ToLower(u.Hostname())
 	if host == "" || !hostSet[host] {
 		return fmt.Errorf("download host %q is not in allowlist", host)
@@ -338,7 +354,7 @@ func validateDownloadURL(u *url.URL, hostSet map[string]bool) error {
 	return nil
 }
 
-func (m *Manager) fetchBytes(ctx context.Context, rawURL string, allowedHosts []string, maxBytes int64) ([]byte, error) {
+func (m *Manager) fetchBytes(ctx context.Context, rawURL string, allowedHosts []string, maxBytes int64, accept string) ([]byte, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, fmt.Errorf("parse URL: %w", err)
@@ -359,8 +375,8 @@ func (m *Manager) fetchBytes(ctx context.Context, rawURL string, allowedHosts []
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "restic-ops")
-	if strings.Contains(strings.ToLower(u.Hostname()), "github.com") {
-		req.Header.Set("Accept", "application/vnd.github+json")
+	if accept != "" {
+		req.Header.Set("Accept", accept)
 	}
 
 	resp, err := m.clientForHosts(allowedHosts).Do(req)
@@ -368,10 +384,10 @@ func (m *Manager) fetchBytes(ctx context.Context, rawURL string, allowedHosts []
 		return nil, err
 	}
 	defer func() {
-		_ = resp.Body.Close()
+		_ = resp.Body.Close() // The function already read the response body or failed, so close errors cannot affect the payload.
 	}()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256)) // Ignore read error when formatting HTTP error snippet.
 		return nil, fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, u.Hostname(), strings.TrimSpace(string(snippet)))
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))

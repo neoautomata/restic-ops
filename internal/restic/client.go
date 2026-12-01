@@ -159,11 +159,15 @@ func (c *Client) Run(ctx context.Context, subArgs []string, stdin io.Reader, std
 		return 1, err
 	}
 	args := append(BuildGlobalFlags(c.repo), subArgs...)
+	unsetEnv := unsetEnvCopy()
+	if _, hasCacheOverride := env["RESTIC_CACHE_DIR"]; !hasCacheOverride && hasBlankAmbientCacheDir() {
+		unsetEnv = append(unsetEnv, "RESTIC_CACHE_DIR")
+	}
 	return c.runner.Run(ctx, runner.CommandSpec{
 		Name:     c.repo.ResticBinary,
 		Args:     args,
 		Env:      env,
-		UnsetEnv: unsetEnvCopy(),
+		UnsetEnv: unsetEnv,
 		Stdin:    stdin,
 		Stdout:   stdout,
 		Stderr:   stderr,
@@ -247,7 +251,7 @@ func (c *Client) Version(ctx context.Context, stderr io.Writer) (string, error) 
 	return ver, nil
 }
 
-// ErrSelfUpdateUnsupported reports that the restic binary was compiled without the self-update command.
+// ErrSelfUpdateUnsupported reports that the restic binary omits the self-update command.
 var ErrSelfUpdateUnsupported = errors.New("restic binary does not include self-update")
 
 const maxSelfUpdateInspectBytes = 4096
@@ -261,11 +265,12 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	if b.max > 0 {
 		rem := b.max - b.buf.Len()
 		if rem > 0 {
-			if len(p) > rem {
-				_, _ = b.buf.Write(p[:rem])
-			} else {
-				_, _ = b.buf.Write(p)
+			chunk := p
+			if len(chunk) > rem {
+				chunk = chunk[:rem]
 			}
+			// bytes.Buffer.Write never returns an error.
+			_, _ = b.buf.Write(chunk)
 		}
 	}
 	return len(p), nil
@@ -310,19 +315,24 @@ func (c *Client) SelfUpdate(ctx context.Context, stdout, stderr io.Writer) (int,
 	if c.runner == nil {
 		return 1, errors.New("restic runner is nil")
 	}
+	stdoutBuf := &limitedBuffer{max: maxSelfUpdateInspectBytes}
+	outWriter := io.Writer(stdoutBuf)
+	if stdout != nil {
+		outWriter = io.MultiWriter(stdoutBuf, stdout)
+	}
 	stderrBuf := &limitedBuffer{max: maxSelfUpdateInspectBytes}
-	errOut := io.Writer(stderrBuf)
+	errWriter := io.Writer(stderrBuf)
 	if stderr != nil {
-		errOut = io.MultiWriter(stderr, stderrBuf)
+		errWriter = io.MultiWriter(stderrBuf, stderr)
 	}
 	code, err := c.runner.Run(ctx, runner.CommandSpec{
 		Name:     c.repo.ResticBinary,
 		Args:     []string{"self-update"},
 		UnsetEnv: unsetEnvCopy(),
-		Stdout:   stdout,
-		Stderr:   errOut,
+		Stdout:   outWriter,
+		Stderr:   errWriter,
 	})
-	if (err != nil || code != 0) && isSelfUpdateUnsupportedOutput(stderrBuf.String()) {
+	if (err != nil || code != 0) && isSelfUpdateUnsupportedOutput(stderrBuf.String()+"\n"+stdoutBuf.String()) {
 		if err != nil {
 			return code, fmt.Errorf("%w: %w", ErrSelfUpdateUnsupported, err)
 		}

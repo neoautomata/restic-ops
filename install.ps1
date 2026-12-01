@@ -149,11 +149,79 @@ function Assert-NoReparseDescendants {
     }
 }
 
+function Assert-GoVersion {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$GoModPath
+    )
+
+    if (-not (Test-Path -LiteralPath $GoModPath -PathType Leaf)) {
+        throw "Cannot read Go version directive from $GoModPath."
+    }
+
+    $wantMaj = $null
+    $wantMin = $null
+    $wantPat = 0
+    foreach ($line in [System.IO.File]::ReadLines($GoModPath)) {
+        if ($line -match '^go\s+([0-9]+)\.([0-9]+)(?:\.([0-9]+))?(?:\s|$)') {
+            $wantMaj = [int]$Matches[1]
+            $wantMin = [int]$Matches[2]
+            if ($Matches[3]) {
+                $wantPat = [int]$Matches[3]
+            }
+            break
+        }
+    }
+
+    if ($null -eq $wantMaj) {
+        throw "Cannot read Go version directive from $GoModPath."
+    }
+
+    $wantStr = "$wantMaj.$wantMin.$wantPat"
+    $haveRaw = & go env GOVERSION 2>$null
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($haveRaw)) {
+        throw "Cannot read installed Go version from go env GOVERSION."
+    }
+    $haveRaw = ([string]$haveRaw).Trim()
+
+    if ($haveRaw -notmatch '^go([0-9]+)\.([0-9]+)(?:\.([0-9]+))?([^\s]*)') {
+        throw "Cannot parse installed Go version: $haveRaw."
+    }
+
+    $haveMaj = [int]$Matches[1]
+    $haveMin = [int]$Matches[2]
+    $havePat = if ($Matches[3]) { [int]$Matches[3] } else { 0 }
+    $haveSuffix = if ($Matches[4]) { $Matches[4] } else { "" }
+    $havePrerelease = ($haveSuffix -match '^(alpha|beta|rc)')
+
+    $ok = $false
+    if ($haveMaj -gt $wantMaj) {
+        $ok = $true
+    } elseif ($haveMaj -eq $wantMaj) {
+        if ($haveMin -gt $wantMin) {
+            $ok = $true
+        } elseif ($haveMin -eq $wantMin) {
+            if ($havePat -gt $wantPat) {
+                $ok = $true
+            } elseif ($havePat -eq $wantPat -and -not $havePrerelease) {
+                $ok = $true
+            }
+        }
+    }
+
+    if (-not $ok) {
+        throw "Installed Go $haveRaw does not meet Go $wantStr in $GoModPath."
+    }
+}
+
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     throw "InstallDir must not be empty."
 }
 if ($InstallDir -match '[\x00-\x1F"]') {
     throw "InstallDir must not contain quotes or control characters."
+}
+if ($InstallDir -match '[\[\]\*\?]') {
+    throw "InstallDir must not contain PowerShell wildcard characters."
 }
 
 $InstallDir = $InstallDir.Trim()
@@ -196,6 +264,7 @@ try {
         if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
             throw "PATH does not contain go. Install Go or pass -SkipBuild."
         }
+        Assert-GoVersion -GoModPath (Join-Path $ScriptDir "go.mod")
 
         $TargetArch = ""
         $goHostArch = & go env GOHOSTARCH 2>$null

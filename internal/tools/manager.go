@@ -18,6 +18,29 @@ import (
 
 const defaultDownloadTimeout = 2 * time.Minute
 
+// ErrUnsafePath reports that a managed tools directory, binary, or state file failed safety checks.
+var ErrUnsafePath = errors.New("managed tools path failed safety validation")
+
+func isSupportedTool(tool string) bool {
+	switch tool {
+	case "restic", "rclone", "mc":
+		return true
+	default:
+		return false
+	}
+}
+
+func withinCooldown(checkedAt, now time.Time, interval time.Duration) bool {
+	if interval <= 0 || checkedAt.IsZero() {
+		return false
+	}
+	// Treat backward clock skew as an expired cooldown so updates do not stall.
+	if checkedAt.After(now) {
+		return false
+	}
+	return now.Before(checkedAt.Add(interval))
+}
+
 // Action describes what Ensure did for one managed tool.
 type Action string
 
@@ -124,16 +147,34 @@ func (m *Manager) effectiveEndpoints() Endpoints {
 
 // BinaryPath returns the destination executable path for tool inside m.Dir.
 func (m *Manager) BinaryPath(tool string) string {
+	if !isSupportedTool(tool) {
+		return ""
+	}
 	return filepath.Join(m.Dir, binaryFilename(tool, m.goos()))
 }
 
 // Status returns the local installation and cooldown state for tool without network calls.
 func (m *Manager) Status(tool string, interval time.Duration) StatusEntry {
+	if !isSupportedTool(tool) {
+		return StatusEntry{Tool: tool}
+	}
+	dir := filepath.Clean(m.Dir)
+	dirInfo, dirErr := os.Lstat(dir)
+	dirSafe := dirErr == nil && dirInfo.Mode()&os.ModeSymlink == 0 && dirInfo.IsDir()
+
 	binPath := m.BinaryPath(tool)
 	info, err := os.Lstat(binPath)
-	installed := err == nil && info.Mode().IsRegular()
+	installed := dirSafe && err == nil && info.Mode().IsRegular()
 
-	st := loadState(m.Dir)
+	st := stateFile{Tools: make(map[string]ToolState)}
+	if dirSafe {
+		var stErr error
+		st, stErr = loadState(dir)
+		if stErr != nil {
+			// Use empty state when Status cannot read the state file. Status is read-only.
+			st = stateFile{Tools: make(map[string]ToolState)}
+		}
+	}
 	ts := st.Tools[tool]
 
 	entry := StatusEntry{
@@ -153,6 +194,14 @@ func (m *Manager) Status(tool string, interval time.Duration) StatusEntry {
 
 // NeedsWork reports whether tool is missing or due for an update check.
 func (m *Manager) NeedsWork(tool string, autoUpdate bool, interval time.Duration, forceUpdate bool) bool {
+	if !isSupportedTool(tool) {
+		return false
+	}
+	dir := filepath.Clean(m.Dir)
+	dirInfo, err := os.Lstat(dir)
+	if err != nil || dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return true
+	}
 	binPath := m.BinaryPath(tool)
 	info, err := os.Lstat(binPath)
 	if err != nil || !info.Mode().IsRegular() {
@@ -167,16 +216,22 @@ func (m *Manager) NeedsWork(tool string, autoUpdate bool, interval time.Duration
 	if interval <= 0 {
 		return true
 	}
-	st := loadState(m.Dir)
-	ts, ok := st.Tools[tool]
-	if !ok || ts.CheckedAt.IsZero() {
+	st, err := loadState(m.Dir)
+	if err != nil {
 		return true
 	}
-	return !m.now().Before(ts.CheckedAt.Add(interval))
+	ts, ok := st.Tools[tool]
+	if !ok {
+		return true
+	}
+	return !withinCooldown(ts.CheckedAt, m.now().UTC(), interval)
 }
 
-// Ensure installs tool when missing and updates it when autoUpdate is active and interval has elapsed.
+// Ensure installs tool when missing. It updates tool when autoUpdate is true and interval expires.
 func (m *Manager) Ensure(ctx context.Context, tool string, autoUpdate bool, interval time.Duration, forceUpdate bool) (EnsureResult, error) {
+	if !isSupportedTool(tool) {
+		return EnsureResult{}, fmt.Errorf("unsupported managed tool %q (expected restic, rclone, or mc)", tool)
+	}
 	if strings.TrimSpace(m.Dir) == "" {
 		return EnsureResult{}, errors.New("managed tools directory is empty")
 	}
@@ -190,7 +245,10 @@ func (m *Manager) Ensure(ctx context.Context, tool string, autoUpdate bool, inte
 		return EnsureResult{}, err
 	}
 
-	st := loadState(m.Dir)
+	st, err := loadState(m.Dir)
+	if err != nil {
+		return EnsureResult{}, err
+	}
 	prev := st.Tools[tool]
 	now := m.now().UTC()
 
@@ -203,7 +261,7 @@ func (m *Manager) Ensure(ctx context.Context, tool string, autoUpdate bool, inte
 				Version: prev.Version,
 			}, nil
 		}
-		if interval > 0 && !prev.CheckedAt.IsZero() && now.Before(prev.CheckedAt.Add(interval)) {
+		if withinCooldown(prev.CheckedAt, now, interval) {
 			return EnsureResult{
 				Tool:    tool,
 				Path:    binPath,
@@ -218,28 +276,22 @@ func (m *Manager) Ensure(ctx context.Context, tool string, autoUpdate bool, inte
 		return EnsureResult{}, err
 	}
 
-	// Skip downloading when the installed binary already matches the latest release.
+	// Check the binary hash on disk before skipping a download.
 	if installed {
 		upToDate := false
-		if spec.Format == formatRaw && spec.ExpectedSHA256 != "" {
-			localHash := prev.SHA256
-			if localHash == "" {
-				if h, hErr := fileSHA256(binPath); hErr == nil {
-					localHash = h
-				}
+		localHash, hashErr := fileSHA256(binPath)
+		if hashErr == nil {
+			if spec.Format == formatRaw && spec.ExpectedSHA256 != "" {
+				upToDate = strings.EqualFold(localHash, spec.ExpectedSHA256)
+			} else if prev.Version != "" && prev.Version == spec.Version && prev.SHA256 != "" {
+				upToDate = strings.EqualFold(localHash, prev.SHA256)
 			}
-			upToDate = strings.EqualFold(localHash, spec.ExpectedSHA256)
-		} else if prev.Version != "" && prev.Version == spec.Version {
-			upToDate = true
 		}
 		if upToDate {
 			prev.Version = spec.Version
-			if spec.ExpectedSHA256 != "" {
-				prev.SHA256 = spec.ExpectedSHA256
-			}
+			prev.SHA256 = localHash
 			prev.CheckedAt = now
-			st.Tools[tool] = prev
-			if err := saveState(m.Dir, st); err != nil {
+			if err := updateToolState(m.Dir, tool, prev); err != nil {
 				return EnsureResult{}, fmt.Errorf("save tools state: %w", err)
 			}
 			return EnsureResult{
@@ -253,7 +305,7 @@ func (m *Manager) Ensure(ctx context.Context, tool string, autoUpdate bool, inte
 
 	expectedSHA := spec.ExpectedSHA256
 	if expectedSHA == "" {
-		sumData, err := m.fetchBytes(ctx, spec.ChecksumURL, spec.AllowedHosts, maxMetadataBytes)
+		sumData, err := m.fetchBytes(ctx, spec.ChecksumURL, spec.AllowedHosts, maxMetadataBytes, "")
 		if err != nil {
 			return EnsureResult{}, fmt.Errorf("download %s checksums: %w", tool, err)
 		}
@@ -272,13 +324,13 @@ func (m *Manager) Ensure(ctx context.Context, tool string, autoUpdate bool, inte
 	if installed {
 		action = ActionUpdated
 	}
-	st.Tools[tool] = ToolState{
+	nextState := ToolState{
 		Version:   spec.Version,
 		SHA256:    installedSHA,
 		CheckedAt: now,
 		UpdatedAt: now,
 	}
-	if err := saveState(m.Dir, st); err != nil {
+	if err := updateToolState(m.Dir, tool, nextState); err != nil {
 		return EnsureResult{}, fmt.Errorf("save tools state: %w", err)
 	}
 	return EnsureResult{
@@ -317,10 +369,10 @@ func (m *Manager) downloadVerifyAndInstall(ctx context.Context, spec releaseSpec
 		return "", fmt.Errorf("download %s: %w", spec.Tool, err)
 	}
 	defer func() {
-		_ = resp.Body.Close()
+		_ = resp.Body.Close() // The function already read the response body or failed, so close errors cannot affect the payload.
 	}()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256)) // Ignore read error when formatting HTTP error snippet.
 		return "", fmt.Errorf("download %s failed with HTTP %d: %s", spec.Tool, resp.StatusCode, strings.TrimSpace(string(snippet)))
 	}
 
@@ -332,14 +384,20 @@ func (m *Manager) downloadVerifyAndInstall(ctx context.Context, spec releaseSpec
 	keepDL := false
 	defer func() {
 		if !keepDL {
-			_ = os.Remove(dlPath)
+			_ = os.Remove(dlPath) // Ignore best-effort cleanup error on temporary download file.
 		}
 	}()
 
 	hasher := sha256.New()
 	if _, err := copyBounded(io.MultiWriter(dlFile, hasher), resp.Body, maxDownloadBytes); err != nil {
-		_ = dlFile.Close()
+		_ = dlFile.Close() // Ignore close error after download failure.
 		return "", fmt.Errorf("download %s payload: %w", spec.Tool, err)
+	}
+	if spec.Format == formatRaw {
+		if err := dlFile.Sync(); err != nil {
+			_ = dlFile.Close() // Ignore close error after sync failure.
+			return "", fmt.Errorf("sync %s download file: %w", spec.Tool, err)
+		}
 	}
 	if err := dlFile.Close(); err != nil {
 		return "", fmt.Errorf("close %s download file: %w", spec.Tool, err)
@@ -347,7 +405,7 @@ func (m *Manager) downloadVerifyAndInstall(ctx context.Context, spec releaseSpec
 
 	gotSHA := hex.EncodeToString(hasher.Sum(nil))
 	if !strings.EqualFold(gotSHA, expectedSHA) {
-		return "", fmt.Errorf("verify %s SHA-256 mismatch: got %s, want %s", spec.Tool, gotSHA, expectedSHA)
+		return "", fmt.Errorf("%s SHA-256 does not match: got %s, want %s", spec.Tool, gotSHA, expectedSHA)
 	}
 
 	if spec.Format == formatRaw {
@@ -366,7 +424,7 @@ func (m *Manager) downloadVerifyAndInstall(ctx context.Context, spec releaseSpec
 	keepBin := false
 	defer func() {
 		if !keepBin {
-			_ = os.Remove(binTmpPath)
+			_ = os.Remove(binTmpPath) // Ignore best-effort cleanup error on temporary binary file.
 		}
 	}()
 
@@ -377,27 +435,27 @@ func (m *Manager) downloadVerifyAndInstall(ctx context.Context, spec releaseSpec
 	case formatBZ2:
 		src, err := os.Open(dlPath)
 		if err != nil {
-			_ = binTmp.Close()
+			_ = binTmp.Close() // Ignore close error after archive open failure.
 			return "", fmt.Errorf("open %s archive: %w", spec.Tool, err)
 		}
 		exErr := extractBzip2(src, outWriter, maxExtractedBytes)
-		_ = src.Close()
+		_ = src.Close() // Ignore close error on read-only archive file.
 		if exErr != nil {
-			_ = binTmp.Close()
+			_ = binTmp.Close() // Ignore close error after extraction failure.
 			return "", exErr
 		}
 	case formatZip:
 		if err := extractZipBinary(dlPath, spec.Tool, spec.BinaryName, outWriter, maxExtractedBytes); err != nil {
-			_ = binTmp.Close()
+			_ = binTmp.Close() // Ignore close error after extraction failure.
 			return "", err
 		}
 	default:
-		_ = binTmp.Close()
+		_ = binTmp.Close() // Ignore close error for unsupported archive format.
 		return "", fmt.Errorf("unsupported archive format %q for %s", spec.Format, spec.Tool)
 	}
 
 	if err := binTmp.Sync(); err != nil {
-		_ = binTmp.Close()
+		_ = binTmp.Close() // Ignore close error after sync failure.
 		return "", fmt.Errorf("sync %s binary: %w", spec.Tool, err)
 	}
 	if err := binTmp.Close(); err != nil {
@@ -417,17 +475,22 @@ func finalizeTempBinary(tmpPath, destPath string) error {
 	if _, err := checkSafeBinaryDest(destPath); err != nil {
 		return err
 	}
-	return os.Rename(tmpPath, destPath)
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return err
+	}
+	syncDir(filepath.Dir(destPath))
+	return nil
 }
 
 func ensureSafeDir(dir string) error {
+	dir = filepath.Clean(dir)
 	info, err := os.Lstat(dir)
 	if err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("managed tools directory %q must not be a symbolic link", dir)
+			return fmt.Errorf("%w: managed tools directory %q must not be a symbolic link", ErrUnsafePath, dir)
 		}
 		if !info.IsDir() {
-			return fmt.Errorf("managed tools path %q is not a directory", dir)
+			return fmt.Errorf("%w: managed tools path %q is not a directory", ErrUnsafePath, dir)
 		}
 		return nil
 	}
@@ -449,10 +512,10 @@ func checkSafeBinaryDest(destPath string) (bool, error) {
 		return false, fmt.Errorf("inspect %q: %w", destPath, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return false, fmt.Errorf("managed binary path %q must not be a symbolic link", destPath)
+		return false, fmt.Errorf("%w: managed binary path %q must not be a symbolic link", ErrUnsafePath, destPath)
 	}
 	if !info.Mode().IsRegular() {
-		return false, fmt.Errorf("managed binary path %q must be a regular file", destPath)
+		return false, fmt.Errorf("%w: managed binary path %q must be a regular file", ErrUnsafePath, destPath)
 	}
 	return true, nil
 }

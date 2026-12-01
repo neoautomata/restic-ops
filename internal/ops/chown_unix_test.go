@@ -313,7 +313,7 @@ func TestChownRecursiveMidWalkCancelAndUnreadableSubdir(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() {
-			// Restore directory permissions so t.TempDir cleanup can remove the tree.
+			// Ignore chmod error because t.TempDir reports any remaining cleanup failure.
 			_ = os.Chmod(blocked, 0o755)
 		})
 

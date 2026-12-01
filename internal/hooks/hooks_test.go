@@ -28,6 +28,13 @@ type recordedCall struct {
 	deadline    time.Time
 }
 
+func mustWriteBytes(t *testing.T, w io.Writer, data []byte) {
+	t.Helper()
+	if _, err := w.Write(data); err != nil {
+		t.Errorf("write test bytes: %v", err)
+	}
+}
+
 type fakeRunner struct {
 	calls []recordedCall
 	fn    func(ctx context.Context, spec runner.CommandSpec) (int, error)
@@ -721,7 +728,7 @@ esac
 						}
 						return 0, nil
 					}
-					_, _ = spec.Stdout.Write(bytes.Repeat([]byte("a"), maxQMOutputBytes+1))
+					mustWriteBytes(t, spec.Stdout, bytes.Repeat([]byte("a"), maxQMOutputBytes+1))
 					return 0, nil
 				},
 				wantErr: "qm list output exceeds",
@@ -737,7 +744,7 @@ esac
 						}
 						return 0, nil
 					case spec.Args[0] == "list":
-						_, _ = spec.Stdout.Write([]byte(sample))
+						mustWriteBytes(t, spec.Stdout, []byte(sample))
 						return 0, nil
 					default:
 						return 1, errors.New("permission denied")
@@ -756,10 +763,10 @@ esac
 						}
 						return 0, nil
 					case spec.Args[0] == "list":
-						_, _ = spec.Stdout.Write([]byte(sample))
+						mustWriteBytes(t, spec.Stdout, []byte(sample))
 						return 0, nil
 					default:
-						_, _ = spec.Stdout.Write(bytes.Repeat([]byte("x"), maxQMOutputBytes+1))
+						mustWriteBytes(t, spec.Stdout, bytes.Repeat([]byte("x"), maxQMOutputBytes+1))
 						return 0, nil
 					}
 				},
@@ -884,6 +891,13 @@ func TestOPNsenseHookTLSAuthValidationAndErrors(t *testing.T) {
 
 	now := time.Date(2026, 11, 27, 2, 47, 0, 0, time.UTC)
 
+	t.Run("valid TLS XML download with leading UTF-8 BOM", func(t *testing.T) {
+		bomXML := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`<?xml version="1.0"?><opnsense><version>25.1</version></opnsense>`)...)
+		if err := validateXMLDocument(bomXML); err != nil {
+			t.Fatalf("validateXMLDocument rejected valid XML with UTF-8 BOM: %v", err)
+		}
+	})
+
 	t.Run("valid TLS XML download and post prune", func(t *testing.T) {
 		var gotAuth string
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -891,7 +905,7 @@ func TestOPNsenseHookTLSAuthValidationAndErrors(t *testing.T) {
 				t.Errorf("unexpected path %q", r.URL.Path)
 			}
 			gotAuth = r.Header.Get("Authorization")
-			_, _ = w.Write([]byte(`<?xml version="1.0"?><opnsense><version>25.1</version></opnsense>`))
+			mustWriteBytes(t, w, []byte(`<?xml version="1.0"?><opnsense><version>25.1</version></opnsense>`))
 		}))
 		defer srv.Close()
 
@@ -1075,12 +1089,19 @@ func TestOPNsenseHookTLSAuthValidationAndErrors(t *testing.T) {
 				wantErr:     "returned status 401",
 				checkCapErr: true,
 			},
+			{
+				name:    "UTF-8 BOM only is empty",
+				body:    "\xEF\xBB\xBF   ",
+				status:  http.StatusOK,
+				wantErr: "response body is empty",
+			},
 		}
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					w.WriteHeader(tc.status)
+					// The client may stop reading early on truncated error responses.
 					_, _ = w.Write([]byte(tc.body))
 				}))
 				defer srv.Close()
@@ -1245,13 +1266,13 @@ func TestVictoriaMetricsAndLogsHooksDirectHTTP(t *testing.T) {
 			calls = append(calls, r.Method+" "+r.URL.RequestURI())
 			switch r.URL.Path {
 			case "/snapshot/create":
-				_, _ = w.Write([]byte(`{"status":"ok","snapshot":"20261201-snap1"}`))
+				mustWriteBytes(t, w, []byte(`{"status":"ok","snapshot":"20261201-snap1"}`))
 			case "/snapshot/delete_all":
-				_, _ = w.Write([]byte(`{"status":"ok"}`))
+				mustWriteBytes(t, w, []byte(`{"status":"ok"}`))
 			case "/internal/partition/snapshot/create":
-				_, _ = w.Write([]byte(`["/data/snap-1"]`))
+				mustWriteBytes(t, w, []byte(`["/data/snap-1"]`))
 			case "/internal/partition/snapshot/list":
-				_, _ = w.Write([]byte(`["/data/snap-1", "", "   ", "/data/snap 2"]`))
+				mustWriteBytes(t, w, []byte(`["/data/snap-1", "", "   ", "/data/snap 2"]`))
 			case "/internal/partition/snapshot/delete":
 				w.WriteHeader(http.StatusOK)
 			default:
@@ -1305,10 +1326,6 @@ func TestVictoriaMetricsAndLogsHooksDirectHTTP(t *testing.T) {
 						w.WriteHeader(http.StatusOK)
 						return
 					}
-					if r.URL.Path == "/internal/partition/snapshot/list" && r.Header.Get("X-Allow-List") == "" {
-						http.Redirect(w, r, "/redirected", statusCode)
-						return
-					}
 					http.Redirect(w, r, "/redirected", statusCode)
 				}))
 				defer srv.Close()
@@ -1338,7 +1355,7 @@ func TestVictoriaMetricsAndLogsHooksDirectHTTP(t *testing.T) {
 				delSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					switch r.URL.Path {
 					case "/internal/partition/snapshot/list":
-						_, _ = w.Write([]byte(`["/data/snap-1"]`))
+						mustWriteBytes(t, w, []byte(`["/data/snap-1"]`))
 					case "/internal/partition/snapshot/delete":
 						http.Redirect(w, r, "/redirected", statusCode)
 					default:
@@ -1382,6 +1399,7 @@ func TestVictoriaMetricsAndLogsHooksDirectHTTP(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					w.WriteHeader(http.StatusOK)
+					// The client may stop reading early on oversized responses.
 					_, _ = w.Write([]byte(tc.body))
 				}))
 				defer srv.Close()
@@ -1437,6 +1455,7 @@ func TestVictoriaMetricsAndLogsHooksDirectHTTP(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					w.WriteHeader(http.StatusOK)
+					// The client may stop reading early on oversized responses.
 					_, _ = w.Write([]byte(tc.body))
 				}))
 				defer srv.Close()
@@ -1473,13 +1492,13 @@ func TestVictoriaMetricsAndLogsHooksDirectHTTP(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/internal/partition/snapshot/list":
-				_, _ = w.Write([]byte(`["/data/snap-1","/data/snap-2","/data/snap-3"]`))
+				mustWriteBytes(t, w, []byte(`["/data/snap-1","/data/snap-2","/data/snap-3"]`))
 			case "/internal/partition/snapshot/delete":
 				p := r.URL.Query().Get("path")
 				deletedPaths = append(deletedPaths, p)
 				if p == "/data/snap-2" {
 					w.WriteHeader(http.StatusInternalServerError)
-					_, _ = w.Write([]byte("delete failed"))
+					mustWriteBytes(t, w, []byte("delete failed"))
 					return
 				}
 				w.WriteHeader(http.StatusNoContent)
@@ -1507,7 +1526,7 @@ func TestVictoriaMetricsAndLogsHooksDirectHTTP(t *testing.T) {
 	t.Run("direct HTTP reports non-2xx errors", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = w.Write([]byte("boom"))
+			mustWriteBytes(t, w, []byte("boom"))
 		}))
 		defer srv.Close()
 
@@ -1673,7 +1692,7 @@ esac
 	t.Run("rejects oversized podman response", func(t *testing.T) {
 		frOversized := &fakeRunner{
 			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
-				_, _ = spec.Stdout.Write(bytes.Repeat([]byte("a"), maxVLogsListBytes+1))
+				mustWriteBytes(t, spec.Stdout, bytes.Repeat([]byte("a"), maxVLogsListBytes+1))
 				return 0, nil
 			},
 		}
@@ -1903,9 +1922,9 @@ func TestRunPreTrackedAndRunPostTrackedScoping(t *testing.T) {
 			switch r.URL.Path {
 			case "/snapshot/create":
 				w.WriteHeader(http.StatusInternalServerError)
-				_, _ = w.Write([]byte("timeout after create"))
+				mustWriteBytes(t, w, []byte("timeout after create"))
 			case "/snapshot/delete_all":
-				_, _ = w.Write([]byte(`{"status":"ok"}`))
+				mustWriteBytes(t, w, []byte(`{"status":"ok"}`))
 			}
 		}))
 		defer srv.Close()
@@ -1941,6 +1960,46 @@ func TestRunPreTrackedAndRunPostTrackedScoping(t *testing.T) {
 		}
 		if postRan {
 			t.Fatalf("expected custom Post hook not to run")
+		}
+	})
+
+	t.Run("VictoriaMetrics and VictoriaLogs static config errors do not trigger duplicate post errors", func(t *testing.T) {
+		mgr := NewManager(&fakeRunner{}, func() time.Time { return now }, true, nil)
+
+		vmBadCfg := config.HooksConfig{
+			VictoriaMetrics: config.VMetricsHookConfig{
+				Enabled:  true,
+				Endpoint: "ftp://invalid.example",
+			},
+		}
+		state, err := mgr.RunPreTracked(context.Background(), vmBadCfg, nil, nil)
+		if err == nil || !strings.Contains(err.Error(), "victoriametrics pre-hook") {
+			t.Fatalf("expected VM static validation error, got %v", err)
+		}
+		if state.VictoriaMetricsStarted || state.AnyStarted() {
+			t.Fatalf("expected VictoriaMetricsStarted=false on static error, got %+v", state)
+		}
+		if err := mgr.RunPostTracked(context.Background(), vmBadCfg, state, nil, nil); err != nil {
+			t.Fatalf("expected nil from RunPostTracked after static VM error, got %v", err)
+		}
+
+		vlBadCfg := config.HooksConfig{
+			VictoriaLogs: config.VLogsHookConfig{
+				Enabled:     true,
+				Endpoint:    "http://127.0.0.1:9428",
+				PodmanPod:   "-bad-pod",
+				HelperImage: "alpine",
+			},
+		}
+		state, err = mgr.RunPreTracked(context.Background(), vlBadCfg, nil, nil)
+		if err == nil || !strings.Contains(err.Error(), "victorialogs pre-hook") {
+			t.Fatalf("expected VL static validation error, got %v", err)
+		}
+		if state.VictoriaLogsStarted || state.AnyStarted() {
+			t.Fatalf("expected VictoriaLogsStarted=false on static error, got %+v", state)
+		}
+		if err := mgr.RunPostTracked(context.Background(), vlBadCfg, state, nil, nil); err != nil {
+			t.Fatalf("expected nil from RunPostTracked after static VL error, got %v", err)
 		}
 	})
 
