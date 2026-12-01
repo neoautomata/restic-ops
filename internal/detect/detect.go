@@ -232,26 +232,26 @@ func RenderConfigWithOptions(res Result, opts RenderOptions) ([]byte, error) {
 	}
 
 	var header bytes.Buffer
-	appendBufferf(&header, "# restic-ops init-config generated this file (template: %s - %s).\n", tmplName, reason)
-	appendBufferf(&header, "# IMPORTANT: Review this file before you run backups. Edit values for your host.\n")
-	appendBufferf(&header, "# Check targets, excludes, repository URI, secret file paths, and optional hooks.\n")
+	fmt.Fprintf(&header, "# restic-ops init-config generated this file (template: %s - %s).\n", tmplName, reason)
+	fmt.Fprintf(&header, "# IMPORTANT: Review this file before you run backups. Edit values for your host.\n")
+	fmt.Fprintf(&header, "# Check targets, excludes, repository URI, secret file paths, and optional hooks.\n")
 	if sameOS {
 		if len(res.UnreadableCandidates) > 0 {
-			appendBufferf(&header, "#\n# Keep these directories in targets because init-config could not inspect them (permission denied):\n")
+			fmt.Fprintf(&header, "#\n# Keep these directories in targets because init-config could not inspect them (permission denied):\n")
 			for _, c := range res.UnreadableCandidates {
-				appendBufferf(&header, "#   - %s (%s)\n", c.Path, c.Description)
+				fmt.Fprintf(&header, "#   - %s (%s)\n", c.Path, c.Description)
 			}
 		}
 		missing := filterMissingCandidates(res.MissingCandidates, effectiveTargets, tmplWindows, opts.ConfigDir)
 		if len(missing) > 0 {
-			appendBufferf(&header, "#\n# These common backup directories do not exist or are empty:\n")
+			fmt.Fprintf(&header, "#\n# These common backup directories do not exist or are empty:\n")
 			for _, c := range missing {
-				appendBufferf(&header, "#   - %s (%s)\n", c.Path, c.Description)
+				fmt.Fprintf(&header, "#   - %s (%s)\n", c.Path, c.Description)
 			}
 		}
 	}
-	appendBufferString(&header, "\n")
-	appendBufferString(&header, rendered)
+	header.WriteString("\n")
+	header.WriteString(rendered)
 	return header.Bytes(), nil
 }
 
@@ -412,20 +412,20 @@ func rewriteConfigDirCode(code, oldDir, newDir, sep string, foldCase bool) strin
 				}
 				updated := replaceDirPrefix(inner, oldDir, newDir, sep, foldCase)
 				if updated != inner {
-					appendBuilderString(&b, formatTOMLString(updated))
+					b.WriteString(formatTOMLString(updated))
 				} else {
-					appendBuilderString(&b, rawToken)
+					b.WriteString(rawToken)
 				}
 				i = end + 1
 				continue
 			}
 		}
 		if (i == 0 || isPathBoundary(code[i-1])) && hasPrefixMatch(code[i:], oldPrefix, foldCase) {
-			appendBuilderString(&b, ensureTrailingSep(newDir, sep))
+			b.WriteString(ensureTrailingSep(newDir, sep))
 			i += len(oldPrefix)
 			continue
 		}
-		appendBuilderByte(&b, code[i])
+		b.WriteByte(code[i])
 		i++
 	}
 	return b.String()
@@ -440,30 +440,14 @@ func rewriteUnquotedDirPrefix(text, oldDir, newDir, sep string, foldCase bool) s
 	i := 0
 	for i < len(text) {
 		if (i == 0 || isPathBoundary(text[i-1])) && hasPrefixMatch(text[i:], oldPrefix, foldCase) {
-			appendBuilderString(&b, ensureTrailingSep(newDir, sep))
+			b.WriteString(ensureTrailingSep(newDir, sep))
 			i += len(oldPrefix)
 			continue
 		}
-		appendBuilderByte(&b, text[i])
+		b.WriteByte(text[i])
 		i++
 	}
 	return b.String()
-}
-
-func appendBufferf(b *bytes.Buffer, format string, args ...any) {
-	_, _ = fmt.Fprintf(b, format, args...) // bytes.Buffer.Write always returns a nil error.
-}
-
-func appendBufferString(b *bytes.Buffer, s string) {
-	_, _ = b.WriteString(s) // bytes.Buffer.WriteString always returns a nil error.
-}
-
-func appendBuilderString(b *strings.Builder, s string) {
-	_, _ = b.WriteString(s) // strings.Builder.WriteString always returns a nil error.
-}
-
-func appendBuilderByte(b *strings.Builder, c byte) {
-	_ = b.WriteByte(c) // strings.Builder.WriteByte always returns a nil error.
 }
 
 func isPathBoundary(c byte) bool {

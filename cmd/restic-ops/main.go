@@ -122,11 +122,6 @@ func writeErrf(w io.Writer, format string, args ...any) {
 	_, _ = fmt.Fprintf(w, format, args...)
 }
 
-func appendBuilderf(b *strings.Builder, format string, args ...any) {
-	// strings.Builder.Write never returns an error.
-	_, _ = fmt.Fprintf(b, format, args...)
-}
-
 func writeStdout(stdout, stderr io.Writer, text string) bool {
 	if _, err := io.WriteString(stdout, text); err != nil {
 		writeErrf(stderr, "ERROR: write output: %v\n", err)
@@ -483,11 +478,11 @@ func runInitConfig(args []string, stdout, stderr io.Writer) int {
 		if tmpl != "" && tmpl != "auto" {
 			selected = tmpl
 		}
-		appendBuilderf(&b, "Detected template: %s (%s)\n", selected, detectedRes.Reason)
-		appendBuilderf(&b, "Auto-populated %d existing backup targets\n", len(detectedRes.ExistingTargets))
+		fmt.Fprintf(&b, "Detected template: %s (%s)\n", selected, detectedRes.Reason)
+		fmt.Fprintf(&b, "Auto-populated %d existing backup targets\n", len(detectedRes.ExistingTargets))
 	}
-	appendBuilderf(&b, "Wrote starter config to %s\n", outPath)
-	appendBuilderf(&b, "IMPORTANT: Review and edit %s before scheduling backups.\n", outPath)
+	fmt.Fprintf(&b, "Wrote starter config to %s\n", outPath)
+	fmt.Fprintf(&b, "IMPORTANT: Review and edit %s before scheduling backups.\n", outPath)
 	if !writeStdout(stdout, stderr, b.String()) {
 		return 1
 	}
@@ -849,23 +844,23 @@ func runInspect(
 	}
 
 	var b strings.Builder
-	appendBuilderf(&b, "Host: %s\nProfile: %s\nRun hooks: %t\nDrop-in directory: %s (%d loaded)\n",
+	fmt.Fprintf(&b, "Host: %s\nProfile: %s\nRun hooks: %t\nDrop-in directory: %s (%d loaded)\n",
 		report.Hostname, report.Profile, report.RunHooks, report.DropInDir, len(report.DropIns))
 	b.WriteString("\nTargets:\n")
 	for _, t := range report.Targets {
-		appendBuilderf(&b, "  - %s\n", t)
+		fmt.Fprintf(&b, "  - %s\n", t)
 	}
 	b.WriteString("\nHooks:\n")
 	if len(report.Hooks) == 0 {
 		b.WriteString("  (none)\n")
 	}
 	for _, h := range report.Hooks {
-		appendBuilderf(&b, "  - %s (type=%s, phase=%s, source=%s)\n", h.Name, h.Type, h.Phase, h.Source)
+		fmt.Fprintf(&b, "  - %s (type=%s, phase=%s, source=%s)\n", h.Name, h.Type, h.Phase, h.Source)
 	}
 	if len(report.DropIns) > 0 {
 		b.WriteString("\nLoaded drop-ins:\n")
 		for _, di := range report.DropIns {
-			appendBuilderf(&b, "  - %s\n", di.Name)
+			fmt.Fprintf(&b, "  - %s\n", di.Name)
 		}
 	}
 	if !writeStdout(stdout, stderr, b.String()) {
@@ -1037,7 +1032,7 @@ func runToolsCommand(configPath string, quiet bool, args []string, stdout, stder
 			return 0
 		}
 		var b strings.Builder
-		appendBuilderf(&b, "Managed tools: %t\nDirectory: %s\nAuto-update: %t (interval=%s)\n\n",
+		fmt.Fprintf(&b, "Managed tools: %t\nDirectory: %s\nAuto-update: %t (interval=%s)\n\n",
 			cfg.Tools.Managed, cfg.Tools.Dir, cfg.Tools.EffectiveAutoUpdate(), cfg.Tools.UpdateInterval.Duration)
 		for _, e := range entries {
 			state := "missing"
@@ -1048,11 +1043,11 @@ func runToolsCommand(configPath string, quiet bool, args []string, stdout, stder
 			if ver == "" {
 				ver = "unknown"
 			}
-			appendBuilderf(&b, "  - %s: %s (version=%s, path=%s)\n", e.Tool, state, ver, e.Path)
+			fmt.Fprintf(&b, "  - %s: %s (version=%s, path=%s)\n", e.Tool, state, ver, e.Path)
 			if !e.CheckedAt.IsZero() {
-				appendBuilderf(&b, "    checked=%s", e.CheckedAt.UTC().Format(time.RFC3339))
+				fmt.Fprintf(&b, "    checked=%s", e.CheckedAt.UTC().Format(time.RFC3339))
 				if !e.NextCheckAt.IsZero() {
-					appendBuilderf(&b, " next_check=%s", e.NextCheckAt.UTC().Format(time.RFC3339))
+					fmt.Fprintf(&b, " next_check=%s", e.NextCheckAt.UTC().Format(time.RFC3339))
 				}
 				b.WriteByte('\n')
 			}
