@@ -9,19 +9,59 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/neoautomata/restic-ops/internal/config"
 )
+
+type failWriter struct {
+	err error
+}
+
+func (f failWriter) Write(_ []byte) (int, error) {
+	return 0, f.err
+}
+
+type fakeSyncFile struct {
+	writeErr error
+	syncErr  error
+	closeErr error
+	closed   bool
+	synced   bool
+	written  []byte
+}
+
+func (f *fakeSyncFile) Write(p []byte) (int, error) {
+	if f.writeErr != nil {
+		return 0, f.writeErr
+	}
+	f.written = append(f.written, p...)
+	return len(p), nil
+}
+
+func (f *fakeSyncFile) Sync() error {
+	f.synced = true
+	return f.syncErr
+}
+
+func (f *fakeSyncFile) Close() error {
+	f.closed = true
+	return f.closeErr
+}
 
 func writeExecutableScript(t *testing.T, dir, name, body string) string {
 	t.Helper()
@@ -57,6 +97,186 @@ func generateSelfSignedPEM(t *testing.T) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 }
 
+func writeBasicCLIConfig(t *testing.T, dir, resticBin string) (cfgPath, passFile, logDir, lockDir string) {
+	t.Helper()
+	passFile = filepath.Join(dir, "pass")
+	if err := os.WriteFile(passFile, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logDir = filepath.Join(dir, "logs")
+	lockDir = filepath.Join(dir, "locks")
+	cfgPath = filepath.Join(dir, "config.toml")
+	cfgBody := `
+[repository]
+restic_binary = "` + filepath.ToSlash(resticBin) + `"
+uri = "local:/tmp/repo"
+password_file = "` + filepath.ToSlash(passFile) + `"
+
+[runtime]
+hostname = "test-host"
+log_dir = "` + filepath.ToSlash(logDir) + `"
+lock_dir = "` + filepath.ToSlash(lockDir) + `"
+dropin_dir = "` + filepath.ToSlash(filepath.Join(dir, "conf.d")) + `"
+
+[backup]
+targets = ["` + filepath.ToSlash(dir) + `"]
+
+[maintenance.check]
+subset_count = 7
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return cfgPath, passFile, logDir, lockDir
+}
+
+func TestPureParsersAndSingleUseFlags(t *testing.T) {
+	t.Run("splitArgsAtDoubleDash", func(t *testing.T) {
+		tests := []struct {
+			name      string
+			in        []string
+			wantFlags []string
+			wantExtra []string
+		}{
+			{name: "no separator", in: []string{"--subset", "1/7"}, wantFlags: []string{"--subset", "1/7"}, wantExtra: nil},
+			{name: "leading separator", in: []string{"--", "--with-cache"}, wantFlags: []string{}, wantExtra: []string{"--with-cache"}},
+			{name: "flags and extra", in: []string{"--count", "5", "--", "--read-data", "--verbose"}, wantFlags: []string{"--count", "5"}, wantExtra: []string{"--read-data", "--verbose"}},
+			{name: "double separator keeps second in extra", in: []string{"--", "--", "a"}, wantFlags: []string{}, wantExtra: []string{"--", "a"}},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				gotFlags, gotExtra := splitArgsAtDoubleDash(tc.in)
+				if !reflect.DeepEqual(gotFlags, tc.wantFlags) || !reflect.DeepEqual(gotExtra, tc.wantExtra) {
+					t.Fatalf("splitArgsAtDoubleDash(%v) = (%v, %v), want (%v, %v)", tc.in, gotFlags, gotExtra, tc.wantFlags, tc.wantExtra)
+				}
+			})
+		}
+	})
+
+	t.Run("parseSubset", func(t *testing.T) {
+		tests := []struct {
+			raw     string
+			wantN   int
+			wantM   int
+			wantErr bool
+		}{
+			{raw: "1/7", wantN: 1, wantM: 7},
+			{raw: "7/7", wantN: 7, wantM: 7},
+			{raw: "0/7", wantErr: true},
+			{raw: "8/7", wantErr: true},
+			{raw: "1/0", wantErr: true},
+			{raw: "-1/7", wantErr: true},
+			{raw: "1/2/3", wantErr: true},
+			{raw: "bad", wantErr: true},
+		}
+		for _, tc := range tests {
+			n, m, err := parseSubset(tc.raw)
+			if tc.wantErr {
+				if err == nil {
+					t.Errorf("parseSubset(%q) succeeded (%d/%d), want error", tc.raw, n, m)
+				}
+				continue
+			}
+			if err != nil || n != tc.wantN || m != tc.wantM {
+				t.Errorf("parseSubset(%q) = (%d, %d, %v), want (%d, %d, nil)", tc.raw, n, m, err, tc.wantN, tc.wantM)
+			}
+		}
+	})
+
+	t.Run("parseShardList", func(t *testing.T) {
+		tests := []struct {
+			raw     string
+			want    []int
+			wantErr bool
+		}{
+			{raw: "1", want: []int{1}},
+			{raw: "3, 1, 5", want: []int{3, 1, 5}},
+			{raw: "1,2,1", wantErr: true},
+			{raw: "0,2", wantErr: true},
+			{raw: "-1", wantErr: true},
+			{raw: "1,", wantErr: true},
+			{raw: "abc", wantErr: true},
+		}
+		for _, tc := range tests {
+			got, err := parseShardList(tc.raw)
+			if tc.wantErr {
+				if err == nil {
+					t.Errorf("parseShardList(%q) = %v, want error", tc.raw, got)
+				}
+				continue
+			}
+			if err != nil || !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("parseShardList(%q) = (%v, %v), want (%v, nil)", tc.raw, got, err, tc.want)
+			}
+		}
+	})
+
+	t.Run("onceFlags", func(t *testing.T) {
+		sf := &onceStringFlag{name: "profile", rejectEmpty: true}
+		if err := sf.Set("   "); err == nil {
+			t.Fatal("expected whitespace-only value to fail")
+		}
+		if err := sf.Set("nas"); err != nil {
+			t.Fatalf("first Set failed: %v", err)
+		}
+		if sf.String() != "nas" || !sf.set {
+			t.Fatalf("unexpected string flag state: value=%q set=%v", sf.String(), sf.set)
+		}
+		if err := sf.Set("other"); err == nil {
+			t.Fatal("expected duplicate string Set to fail")
+		}
+
+		inf := &onceIntFlag{name: "count"}
+		if err := inf.Set("nope"); err == nil {
+			t.Fatal("expected non-integer Set to fail")
+		}
+		if err := inf.Set("5"); err != nil {
+			t.Fatalf("first int Set failed: %v", err)
+		}
+		if inf.String() != "5" || !inf.set {
+			t.Fatalf("unexpected int flag state: value=%q set=%v", inf.String(), inf.set)
+		}
+		if err := inf.Set("7"); err == nil {
+			t.Fatal("expected duplicate int Set to fail")
+		}
+
+		bf := &onceBoolFlag{name: "quiet"}
+		if !bf.IsBoolFlag() {
+			t.Fatal("expected onceBoolFlag.IsBoolFlag() == true")
+		}
+		if err := bf.Set("notbool"); err == nil {
+			t.Fatal("expected invalid bool Set to fail")
+		}
+		if err := bf.Set("true"); err != nil {
+			t.Fatalf("first bool Set failed: %v", err)
+		}
+		if bf.String() != "true" || !bf.set {
+			t.Fatalf("unexpected bool flag state: value=%q set=%v", bf.String(), bf.set)
+		}
+		if err := bf.Set("false"); err == nil {
+			t.Fatal("expected duplicate bool Set to fail")
+		}
+	})
+
+	t.Run("stringListFlag", func(t *testing.T) {
+		lf := &stringListFlag{name: "has-target"}
+		for _, bad := range []string{"", "   ", "\t\n"} {
+			if err := lf.Set(bad); err == nil {
+				t.Fatalf("expected %q to fail", bad)
+			}
+		}
+		if err := lf.Set("/etc"); err != nil {
+			t.Fatalf("first Set failed: %v", err)
+		}
+		if err := lf.Set("/var/lib/svc"); err != nil {
+			t.Fatalf("second Set failed: %v", err)
+		}
+		if lf.String() != "/etc,/var/lib/svc" {
+			t.Fatalf("unexpected stringListFlag String(): %q", lf.String())
+		}
+	})
+}
+
 func TestCLIVersionHelpAndStrictSubcommandParsing(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	if code := run([]string{"--version"}, nil, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "restic-ops") {
@@ -68,6 +288,17 @@ func TestCLIVersionHelpAndStrictSubcommandParsing(t *testing.T) {
 	if code := run([]string{"help"}, nil, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "Usage: restic-ops") {
 		t.Fatalf("help failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
+	for _, want := range []string{
+		"[--count M]",
+		"| --count M",
+		"[-- extra restic args...]",
+		"[--detect] [--config-dir <dir>] [--output <path>]",
+		"Validate configuration",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("help output missing %q:\n%s", want, out.String())
+		}
+	}
 
 	// Create a config whose restic binary writes a sentinel file if executed.
 	dir := t.TempDir()
@@ -76,27 +307,7 @@ func TestCLIVersionHelpAndStrictSubcommandParsing(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		fakeBin = writeExecutableScript(t, dir, "fake-restic", "echo ran > \""+marker+"\"\nexit 0\n")
 	}
-	passFile := filepath.Join(dir, "pass")
-	if err := os.WriteFile(passFile, []byte("secret\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cfgPath := filepath.Join(dir, "config.toml")
-	cfgBody := `
-[repository]
-restic_binary = "` + filepath.ToSlash(fakeBin) + `"
-uri = "local:/tmp/repo"
-password_file = "` + filepath.ToSlash(passFile) + `"
-
-[runtime]
-log_dir = "` + filepath.ToSlash(filepath.Join(dir, "logs")) + `"
-lock_dir = "` + filepath.ToSlash(filepath.Join(dir, "locks")) + `"
-
-[backup]
-targets = ["` + filepath.ToSlash(dir) + `"]
-`
-	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	cfgPath, _, _, _ := writeBasicCLIConfig(t, dir, fakeBin)
 
 	helpCases := [][]string{
 		{"--help"},
@@ -119,20 +330,70 @@ targets = ["` + filepath.ToSlash(dir) + `"]
 		if code := run(argv, nil, &out, &errBuf); code != 0 {
 			t.Errorf("argv %v returned code=%d, want 0 (err=%q)", argv, code, errBuf.String())
 		}
+		if !strings.Contains(errBuf.String(), "Usage:") {
+			t.Errorf("argv %v did not print Usage: to stderr (out=%q err=%q)", argv, out.String(), errBuf.String())
+		}
+	}
+
+	// Verify check --help includes --count M and -- extra restic args.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"check", "--help"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("check --help returned code=%d, want 0 (err=%q)", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "| --count M") || !strings.Contains(errBuf.String(), "[-- extra restic args...]") {
+		t.Errorf("check --help missing synced usage text: %q", errBuf.String())
 	}
 
 	rejectCases := [][]string{
 		{},
 		{"unknown-cmd"},
+		{"--config", "", "validate"},
+		{"--config", "   ", "validate"},
+		{"--config", cfgPath, "--config", cfgPath, "validate"},
+		{"--quiet", "--quiet", "validate"},
+		{"--version", "--version"},
+		{"--version", "bogus-subcmd"},
+		{"--config", cfgPath, "--version"},
+		{"--quiet", "--version"},
 		{"help", "extra"},
 		{"init-config", "extra"},
+		{"init-config", "--template", ""},
+		{"init-config", "--template", "   "},
+		{"init-config", "--template", "client", "--template", "server"},
+		{"init-config", "--detect", "--detect"},
+		{"init-config", "--config-dir", ""},
+		{"init-config", "--config-dir", "   "},
+		{"init-config", "--config-dir", "/a", "--config-dir", "/b"},
+		{"init-config", "--output", ""},
+		{"init-config", "--output", "   "},
+		{"init-config", "--output", "-"},
+		{"init-config", "--output", " - "},
+		{"init-config", "--output", "/a", "--output", "/b"},
 		{"validate", "extra"},
 		{"inspect", "extra"},
+		{"--config", cfgPath, "inspect", "--profile", ""},
+		{"--config", cfgPath, "inspect", "--profile", "   "},
+		{"--config", cfgPath, "inspect", "--profile", "a", "--profile", "b"},
+		{"--config", cfgPath, "inspect", "--json", "--json"},
+		{"--config", cfgPath, "inspect", "--has-target", ""},
+		{"--config", cfgPath, "inspect", "--has-target", "   "},
+		{"--config", cfgPath, "inspect", "--has-target", "/etc", "--has-target", ""},
+		{"--config", cfgPath, "inspect", "--has-hook", ""},
+		{"--config", cfgPath, "inspect", "--has-hook", "   "},
+		{"--config", cfgPath, "inspect", "--has-dropin", ""},
+		{"--config", cfgPath, "inspect", "--has-dropin", "   "},
 		{"--config", cfgPath, "forget", "--dry-run"},
 		{"--config", cfgPath, "forget", "extra"},
 		{"--config", cfgPath, "daily", "extra"},
 		{"--config", cfgPath, "backup", "nas"},
+		{"--config", cfgPath, "backup", "--profile", ""},
+		{"--config", cfgPath, "backup", "--profile", "   "},
+		{"--config", cfgPath, "backup", "--profile", "a", "--profile", "b"},
 		{"--config", cfgPath, "mirror", "cloud"},
+		{"--config", cfgPath, "mirror", "--target", ""},
+		{"--config", cfgPath, "mirror", "--target", "   "},
+		{"--config", cfgPath, "mirror", "--target", "a", "--target", "b"},
 		{"--config", cfgPath, "unlock-stale", "extra"},
 		{"--config", cfgPath, "export-metrics", "extra"},
 		{"--config", cfgPath, "self-update", "extra"},
@@ -150,10 +411,48 @@ targets = ["` + filepath.ToSlash(dir) + `"]
 	}
 }
 
-func TestCLIInitConfigOptionsAndDanglingSymlinkRejection(t *testing.T) {
+func TestCLIStdoutWriteErrorsReturnExitOne(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath, _, _, _ := writeBasicCLIConfig(t, dir, "/bin/sh")
+	if runtime.GOOS == "windows" {
+		// Use a real existing binary on Windows so validate succeeds up to stdout write.
+		if exe, err := os.Executable(); err == nil {
+			cfgPath, _, _, _ = writeBasicCLIConfig(t, dir, exe)
+		}
+	}
+
+	fw := failWriter{err: errors.New("broken pipe")}
+	cases := []struct {
+		name string
+		argv []string
+	}{
+		{name: "version", argv: []string{"--version"}},
+		{name: "help", argv: []string{"help"}},
+		{name: "validate", argv: []string{"--config", cfgPath, "validate"}},
+		{name: "inspect human", argv: []string{"--config", cfgPath, "inspect"}},
+		{name: "inspect has-target ok", argv: []string{"--config", cfgPath, "inspect", "--has-target", filepath.ToSlash(dir)}},
+		{name: "inspect json", argv: []string{"--config", cfgPath, "inspect", "--json"}},
+		{name: "inspect has-target json", argv: []string{"--config", cfgPath, "inspect", "--has-target", filepath.ToSlash(dir), "--json"}},
+		{name: "init-config stdout", argv: []string{"init-config", "--template", "client"}},
+		{name: "init-config output summary", argv: []string{"init-config", "--template", "client", "--output", filepath.Join(dir, "gen.toml")}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var errBuf bytes.Buffer
+			if code := run(tc.argv, nil, fw, &errBuf); code != 1 {
+				t.Fatalf("argv %v returned code=%d, want 1 (err=%q)", tc.argv, code, errBuf.String())
+			}
+			if !strings.Contains(errBuf.String(), "broken pipe") {
+				t.Fatalf("expected broken pipe on stderr, got %q", errBuf.String())
+			}
+		})
+	}
+}
+
+func TestCLIInitConfigOptionsDetectionAndFileSafety(t *testing.T) {
 	var out, errBuf bytes.Buffer
 
-	// Stdout with --config-dir rewrites /etc/restic.
+	// Stdout with --config-dir rewrites /etc/restic and produces valid TOML.
 	code := run([]string{"init-config", "--template", "client", "--config-dir", "/opt/custom-restic"}, nil, &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("init-config stdout failed: code=%d err=%q", code, errBuf.String())
@@ -161,8 +460,51 @@ func TestCLIInitConfigOptionsAndDanglingSymlinkRejection(t *testing.T) {
 	if !strings.Contains(out.String(), "/opt/custom-restic/") {
 		t.Fatalf("expected rewritten config dir /opt/custom-restic/ in output, got:\n%s", out.String())
 	}
+	if _, err := config.Parse(out.Bytes(), "linux"); err != nil {
+		t.Fatalf("generated client config failed config.Parse: %v", err)
+	}
 
+	// --template auto and --detect both generate parseable TOML.
+	for _, argv := range [][]string{
+		{"init-config", "--template", "auto"},
+		{"init-config", "--detect"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if code := run(argv, nil, &out, &errBuf); code != 0 {
+			t.Fatalf("argv %v failed: code=%d err=%q", argv, code, errBuf.String())
+		}
+		if _, err := config.Parse(out.Bytes(), runtime.GOOS); err != nil {
+			t.Fatalf("argv %v generated unparseable TOML: %v", argv, err)
+		}
+	}
+
+	// Invalid template name returns exit code 2.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"init-config", "--template", "bogus"}, nil, &out, &errBuf); code != 2 {
+		t.Fatalf("invalid --template returned code=%d, want 2 (err=%q)", code, errBuf.String())
+	}
+
+	// --detect with --output writes file and prints detection summary.
 	dir := t.TempDir()
+	detectPath := filepath.Join(dir, "detected.toml")
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"init-config", "--detect", "--output", detectPath}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("init-config --detect --output failed: code=%d err=%q", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Detected template:") || !strings.Contains(out.String(), "Wrote starter config to") {
+		t.Fatalf("expected detection summary on stdout, got %q", out.String())
+	}
+	rawDetected, err := os.ReadFile(detectPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.Parse(rawDetected, runtime.GOOS); err != nil {
+		t.Fatalf("detected config file failed config.Parse: %v", err)
+	}
+
 	cfgPath := filepath.Join(dir, "client.toml")
 	out.Reset()
 	errBuf.Reset()
@@ -174,8 +516,8 @@ func TestCLIInitConfigOptionsAndDanglingSymlinkRejection(t *testing.T) {
 	// Re-running init-config must refuse overwriting an existing file.
 	out.Reset()
 	errBuf.Reset()
-	if code := run([]string{"init-config", "--template", "client", "--output", cfgPath}, nil, &out, &errBuf); code == 0 {
-		t.Fatalf("expected init-config to refuse overwriting existing file")
+	if code := run([]string{"init-config", "--template", "client", "--output", cfgPath}, nil, &out, &errBuf); code != 1 {
+		t.Fatalf("expected init-config to refuse overwriting existing file with code 1, got %d", code)
 	}
 
 	// Dangling symbolic link at --output must be rejected atomically without creating its target.
@@ -196,7 +538,75 @@ func TestCLIInitConfigOptionsAndDanglingSymlinkRejection(t *testing.T) {
 	}
 }
 
-func TestCLIValidateChecksSecretsDropInCAHooksAndStaleWarning(t *testing.T) {
+func TestWriteAndSyncFileCleanupAndErrorJoining(t *testing.T) {
+	writeErr := errors.New("disk full")
+	syncErr := errors.New("fsync io error")
+	closeErr := errors.New("close io error")
+	rmErr := errors.New("unlink failed")
+
+	t.Run("success syncs and closes", func(t *testing.T) {
+		f := &fakeSyncFile{}
+		removed := false
+		err := writeAndSyncFile(f, "/tmp/out", []byte("abc"), func(string) error {
+			removed = true
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !f.synced || !f.closed || removed || string(f.written) != "abc" {
+			t.Fatalf("unexpected state: synced=%v closed=%v removed=%v written=%q", f.synced, f.closed, removed, string(f.written))
+		}
+	})
+
+	t.Run("write failure closes removes and joins remove error", func(t *testing.T) {
+		f := &fakeSyncFile{writeErr: writeErr}
+		removed := false
+		err := writeAndSyncFile(f, "/tmp/out", []byte("abc"), func(string) error {
+			removed = true
+			return rmErr
+		})
+		if !errors.Is(err, writeErr) || !errors.Is(err, rmErr) || !f.closed || !removed {
+			t.Fatalf("unexpected write failure handling: err=%v closed=%v removed=%v", err, f.closed, removed)
+		}
+	})
+
+	t.Run("sync failure closes removes and joins remove error", func(t *testing.T) {
+		f := &fakeSyncFile{syncErr: syncErr}
+		removed := false
+		err := writeAndSyncFile(f, "/tmp/out", []byte("abc"), func(string) error {
+			removed = true
+			return rmErr
+		})
+		if !errors.Is(err, syncErr) || !errors.Is(err, rmErr) || !f.closed || !removed {
+			t.Fatalf("unexpected sync failure handling: err=%v closed=%v removed=%v", err, f.closed, removed)
+		}
+	})
+
+	t.Run("close failure removes and joins remove error", func(t *testing.T) {
+		f := &fakeSyncFile{closeErr: closeErr}
+		removed := false
+		err := writeAndSyncFile(f, "/tmp/out", []byte("abc"), func(string) error {
+			removed = true
+			return rmErr
+		})
+		if !errors.Is(err, closeErr) || !errors.Is(err, rmErr) || !removed {
+			t.Fatalf("unexpected close failure handling: err=%v removed=%v", err, removed)
+		}
+	})
+
+	t.Run("missing file during remove is ignored", func(t *testing.T) {
+		f := &fakeSyncFile{syncErr: syncErr}
+		err := writeAndSyncFile(f, "/tmp/out", []byte("abc"), func(string) error {
+			return os.ErrNotExist
+		})
+		if !errors.Is(err, syncErr) || errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}
+
+func TestCLIValidateChecksSecretsDropInCAHooksExcludesAndStaleWarning(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix permissions and /bin/sh validate test")
 	}
@@ -213,6 +623,10 @@ func TestCLIValidateChecksSecretsDropInCAHooksAndStaleWarning(t *testing.T) {
 	if err := os.WriteFile(badCA, []byte("not a certificate"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	excludeFile := filepath.Join(dir, "excludes.txt")
+	if err := os.WriteFile(excludeFile, []byte("*.tmp\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	dropDir := filepath.Join(dir, "conf.d")
 	if err := os.MkdirAll(dropDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -226,7 +640,7 @@ func TestCLIValidateChecksSecretsDropInCAHooksAndStaleWarning(t *testing.T) {
 		return p
 	}
 
-	// Valid config with valid CA cert and short stale lock age warning.
+	// Valid config with valid CA cert, valid exclude file, and short stale lock age warning.
 	validCfg := writeCfg("valid.toml", `
 [repository]
 restic_binary = "/bin/sh"
@@ -239,6 +653,11 @@ dropin_dir = "`+filepath.ToSlash(dropDir)+`"
 
 [backup]
 targets = ["/etc"]
+exclude_files = ["`+filepath.ToSlash(excludeFile)+`"]
+
+[backup.profiles.nas]
+targets = ["/mnt/nas"]
+exclude_files = ["`+filepath.ToSlash(excludeFile)+`"]
 
 [maintenance.stale_locks]
 exclusive_max_age = "15m"
@@ -274,39 +693,407 @@ password_file = "`+filepath.ToSlash(emptyPass)+`"
 		t.Fatalf("expected empty secret rejection, code=%d err=%q", code, errBuf.String())
 	}
 
-	// Invalid CA PEM must fail validate.
-	badCACfg := writeCfg("bad-ca.toml", `
+	// Whitespace-only uri_file must fail validate.
+	wsURI := filepath.Join(dir, "ws_uri")
+	if err := os.WriteFile(wsURI, []byte("   \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wsURICfg := writeCfg("ws-uri.toml", `
+[repository]
+restic_binary = "/bin/sh"
+uri_file = "`+filepath.ToSlash(wsURI)+`"
+password_file = "`+filepath.ToSlash(passFile)+`"
+`)
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--config", wsURICfg, "validate"}, nil, &out, &errBuf); code != 1 || !strings.Contains(errBuf.String(), "is empty") {
+		t.Fatalf("expected whitespace uri_file rejection, code=%d err=%q", code, errBuf.String())
+	}
+
+	// Group/world-writable 0777 dropin_dir must fail both CLI validate and direct runValidate.
+	badDropDir := filepath.Join(dir, "bad-conf.d")
+	if err := os.MkdirAll(badDropDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(badDropDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	badDropCfg := writeCfg("bad-dropin.toml", `
+[repository]
+restic_binary = "/bin/sh"
+uri = "local:/tmp/repo"
+password_file = "`+filepath.ToSlash(passFile)+`"
+
+[runtime]
+dropin_dir = "`+filepath.ToSlash(badDropDir)+`"
+`)
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--config", badDropCfg, "validate"}, nil, &out, &errBuf); code != 1 {
+		t.Fatalf("expected 0777 dropin_dir rejection via CLI, code=%d err=%q", code, errBuf.String())
+	}
+	parsedBadDrop, err := config.Parse([]byte(`
+[repository]
+restic_binary = "/bin/sh"
+uri = "local:/tmp/repo"
+password_file = "`+filepath.ToSlash(passFile)+`"
+[runtime]
+dropin_dir = "`+filepath.ToSlash(badDropDir)+`"
+`), "linux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runValidate(parsedBadDrop, &out, &errBuf); code != 1 {
+		t.Fatalf("expected 0777 dropin_dir rejection via direct runValidate, code=%d err=%q", code, errBuf.String())
+	}
+
+	// Symlinked dropin_dir must fail both CLI validate and direct runValidate.
+	symlinkDropDir := filepath.Join(dir, "link-conf.d")
+	if err := os.Symlink(dropDir, symlinkDropDir); err != nil {
+		t.Fatal(err)
+	}
+	symlinkDropCfg := writeCfg("symlink-dropin.toml", `
+[repository]
+restic_binary = "/bin/sh"
+uri = "local:/tmp/repo"
+password_file = "`+filepath.ToSlash(passFile)+`"
+
+[runtime]
+dropin_dir = "`+filepath.ToSlash(symlinkDropDir)+`"
+`)
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--config", symlinkDropCfg, "validate"}, nil, &out, &errBuf); code != 1 {
+		t.Fatalf("expected symlink dropin_dir rejection via CLI, code=%d err=%q", code, errBuf.String())
+	}
+	parsedSymDrop, err := config.Parse([]byte(`
+[repository]
+restic_binary = "/bin/sh"
+uri = "local:/tmp/repo"
+password_file = "`+filepath.ToSlash(passFile)+`"
+[runtime]
+dropin_dir = "`+filepath.ToSlash(symlinkDropDir)+`"
+`), "linux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := runValidate(parsedSymDrop, &out, &errBuf); code != 1 {
+		t.Fatalf("expected symlink dropin_dir rejection via direct runValidate, code=%d err=%q", code, errBuf.String())
+	}
+
+	// Invalid CA PEMs across repository, telemetry, hooks, and enabled mirrors must all be reported.
+	opnKey := filepath.Join(dir, "opn_key")
+	opnSec := filepath.Join(dir, "opn_sec")
+	if err := os.WriteFile(opnKey, []byte("k\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(opnSec, []byte("s\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	allBadCACfg := writeCfg("all-bad-ca.toml", `
 [repository]
 restic_binary = "/bin/sh"
 uri = "local:/tmp/repo"
 password_file = "`+filepath.ToSlash(passFile)+`"
 ca_cert_file = "`+filepath.ToSlash(badCA)+`"
+
+[telemetry.metrics]
+enabled = true
+endpoint = "https://metrics.example.com/api/v1/import/prometheus"
+ca_cert_file = "`+filepath.ToSlash(badCA)+`"
+
+[telemetry.logs]
+enabled = true
+endpoint = "https://logs.example.com/insert/jsonline"
+ca_cert_file = "`+filepath.ToSlash(badCA)+`"
+
+[hooks.opnsense]
+enabled = true
+host = "fw.example.com"
+key_file = "`+filepath.ToSlash(opnKey)+`"
+secret_file = "`+filepath.ToSlash(opnSec)+`"
+ca_cert_file = "`+filepath.ToSlash(badCA)+`"
+
+[hooks.victoriametrics]
+enabled = true
+endpoint = "https://vm.example.com"
+ca_cert_file = "`+filepath.ToSlash(badCA)+`"
+
+[hooks.victorialogs]
+enabled = true
+endpoint = "https://vl.example.com"
+ca_cert_file = "`+filepath.ToSlash(badCA)+`"
+
+[mirrors.offsite]
+enabled = true
+type = "rclone"
+binary = "/bin/sh"
+source = "/tmp/src"
+destination = "remote:dst"
+ca_cert_file = "`+filepath.ToSlash(badCA)+`"
 `)
 	out.Reset()
 	errBuf.Reset()
-	if code := run([]string{"--config", badCACfg, "validate"}, nil, &out, &errBuf); code != 1 || !strings.Contains(errBuf.String(), "repository.ca_cert_file") {
-		t.Fatalf("expected bad CA PEM rejection, code=%d err=%q", code, errBuf.String())
+	if code := run([]string{"--config", allBadCACfg, "validate"}, nil, &out, &errBuf); code != 1 {
+		t.Fatalf("expected bad CA PEM rejections, code=%d err=%q", code, errBuf.String())
+	}
+	for _, field := range []string{
+		"repository.ca_cert_file",
+		"telemetry.metrics.ca_cert_file",
+		"telemetry.logs.ca_cert_file",
+		"hooks.opnsense.ca_cert_file",
+		"hooks.victoriametrics.ca_cert_file",
+		"hooks.victorialogs.ca_cert_file",
+		"mirrors.offsite.ca_cert_file",
+	} {
+		if !strings.Contains(errBuf.String(), field) {
+			t.Errorf("expected %q error in stderr, got:\n%s", field, errBuf.String())
+		}
 	}
 
-	// Missing custom hook binary must fail validate.
-	badHookCfg := writeCfg("bad-hook.toml", `
+	// Missing binaries across hooks and enabled mirrors must all be reported.
+	missingBinsCfg := writeCfg("missing-bins.toml", `
 [repository]
 restic_binary = "/bin/sh"
 uri = "local:/tmp/repo"
 password_file = "`+filepath.ToSlash(passFile)+`"
 
+[[hooks.sqlite]]
+name = "appdb"
+source_db = "/tmp/app.db"
+backup_dir = "/tmp/db-out"
+file_prefix = "app-"
+sqlite_binary = "/nonexistent/sqlite-bin-xyz"
+
+[hooks.proxmox]
+enabled = true
+dump_vm_configs = true
+sqlite_binary = "/nonexistent/pve-sqlite-xyz"
+qm_binary = "/nonexistent/pve-qm-xyz"
+
+[hooks.victoriametrics]
+enabled = true
+podman_container = "vm-ctr"
+podman_binary = "/nonexistent/vm-podman-xyz"
+
+[hooks.victorialogs]
+enabled = true
+podman_pod = "vl-pod"
+podman_binary = "/nonexistent/vl-podman-xyz"
+
 [[hooks.pre]]
-name = "missing-bin"
-command = "/nonexistent/custom-hook-binary-xyz"
+name = "missing-pre"
+command = "/nonexistent/custom-pre-xyz"
+
+[[hooks.post]]
+name = "missing-post"
+command = "/nonexistent/custom-post-xyz"
+
+[mirrors.cloud]
+enabled = true
+type = "rclone"
+binary = "/nonexistent/rclone-bin-xyz"
+source = "/tmp/src"
+destination = "remote:dst"
 `)
 	out.Reset()
 	errBuf.Reset()
-	if code := run([]string{"--config", badHookCfg, "validate"}, nil, &out, &errBuf); code != 1 || !strings.Contains(errBuf.String(), "pre hook missing-bin") {
-		t.Fatalf("expected missing custom hook binary rejection, code=%d err=%q", code, errBuf.String())
+	if code := run([]string{"--config", missingBinsCfg, "validate"}, nil, &out, &errBuf); code != 1 {
+		t.Fatalf("expected missing binaries rejection, code=%d err=%q", code, errBuf.String())
+	}
+	for _, want := range []string{
+		"sqlite binary",
+		"proxmox sqlite binary",
+		"proxmox qm binary",
+		"victoriametrics podman binary",
+		"victorialogs podman binary",
+		"pre hook missing-pre binary",
+		"post hook missing-post binary",
+		"mirror cloud binary",
+	} {
+		if !strings.Contains(errBuf.String(), want) {
+			t.Errorf("expected %q error in stderr, got:\n%s", want, errBuf.String())
+		}
+	}
+
+	// Missing, directory, empty, and unreadable exclude_files must fail validate.
+	unreadableExclude := filepath.Join(dir, "unreadable.exclude")
+	if err := os.WriteFile(unreadableExclude, []byte("*.log\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(unreadableExclude, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadableExclude, 0o600) })
+
+	badExcludesCfg := writeCfg("bad-excludes.toml", `
+[repository]
+restic_binary = "/bin/sh"
+uri = "local:/tmp/repo"
+password_file = "`+filepath.ToSlash(passFile)+`"
+
+[backup]
+targets = ["/etc"]
+exclude_files = ["", "`+filepath.ToSlash(filepath.Join(dir, "missing.exclude"))+`", "`+filepath.ToSlash(dropDir)+`"]
+
+[backup.profiles.nas]
+targets = ["/mnt/nas"]
+exclude_files = ["`+filepath.ToSlash(unreadableExclude)+`"]
+`)
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--config", badExcludesCfg, "validate"}, nil, &out, &errBuf); code != 1 {
+		t.Fatalf("expected exclude_files rejection, code=%d err=%q", code, errBuf.String())
+	}
+	for _, want := range []string{
+		"backup.exclude_files contains an empty path",
+		"missing.exclude",
+		"must be a regular file",
+	} {
+		if !strings.Contains(errBuf.String(), want) {
+			t.Errorf("expected %q in stderr, got:\n%s", want, errBuf.String())
+		}
+	}
+	if os.Geteuid() != 0 && !strings.Contains(errBuf.String(), "backup.profiles.nas.exclude_files") {
+		t.Errorf("expected unreadable profile exclude file error for non-root, got:\n%s", errBuf.String())
 	}
 }
 
-func TestCLIInspectHumanJSONAndProfile(t *testing.T) {
+func TestCLIValidateRejectsFIFOExcludeFilePromptly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("FIFO exclude file test is Unix-only")
+	}
+
+	dir := t.TempDir()
+	passFile := filepath.Join(dir, "repo_pass")
+	if err := os.WriteFile(passFile, []byte("pw\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fifoPath := filepath.Join(dir, "exclude.fifo")
+	if out, err := exec.Command("mkfifo", fifoPath).CombinedOutput(); err != nil {
+		t.Fatalf("mkfifo %q failed: %v (%s)", fifoPath, err, strings.TrimSpace(string(out)))
+	}
+
+	cfgPath := filepath.Join(dir, "fifo-exclude.toml")
+	cfgBody := `
+[repository]
+restic_binary = "/bin/sh"
+uri = "local:/tmp/repo"
+password_file = "` + filepath.ToSlash(passFile) + `"
+
+[backup]
+targets = ["/etc"]
+exclude_files = ["` + filepath.ToSlash(fifoPath) + `"]
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	type result struct {
+		code   int
+		stdout string
+		stderr string
+	}
+	done := make(chan result, 1)
+	go func() {
+		var out, errBuf bytes.Buffer
+		code := run([]string{"--config", cfgPath, "validate"}, nil, &out, &errBuf)
+		done <- result{code: code, stdout: out.String(), stderr: errBuf.String()}
+	}()
+
+	select {
+	case res := <-done:
+		if res.code != 1 {
+			t.Fatalf("expected FIFO exclude file rejection with code 1, got %d (out=%q err=%q)", res.code, res.stdout, res.stderr)
+		}
+		if !strings.Contains(res.stderr, "backup.exclude_files") || !strings.Contains(res.stderr, "must be a regular file") {
+			t.Fatalf("expected regular-file error for FIFO exclude file, got %q", res.stderr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("validate blocked on FIFO exclude file")
+	}
+}
+
+func TestRunValidateRejectsChownOnWindows(t *testing.T) {
+	dir := t.TempDir()
+	passFile := filepath.Join(dir, "pass")
+	if err := os.WriteFile(passFile, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid := 1000
+	cfg := &config.Config{
+		Repository: config.RepositoryConfig{
+			ResticBinary:             exe,
+			URI:                      "local:/tmp/repo",
+			PasswordFile:             passFile,
+			AllowInsecureSecretPerms: true,
+		},
+		Runtime: config.RuntimeConfig{
+			Hostname: "win-host",
+			LogDir:   filepath.Join(dir, "logs"),
+			LockDir:  filepath.Join(dir, "locks"),
+		},
+		Backup: config.BackupConfig{
+			Targets: []string{dir},
+			PostChown: config.ChownConfig{
+				Enabled: true,
+				Path:    "/srv/repo",
+				UID:     &uid,
+			},
+			Profiles: map[string]config.BackupProfile{
+				"nas": {
+					Targets: []string{dir},
+					PostChown: config.ChownConfig{
+						Enabled: true,
+						Path:    "/srv/repo",
+						UID:     &uid,
+					},
+				},
+			},
+		},
+		Maintenance: config.MaintenanceConfig{
+			Chown: config.ChownConfig{
+				Enabled: true,
+				Path:    "/srv/repo",
+				UID:     &uid,
+			},
+			StaleLocks: config.StaleLocksConfig{
+				ExclusiveMaxAge: config.Duration{Duration: time.Hour},
+				SharedMaxAge:    config.Duration{Duration: time.Hour},
+			},
+		},
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := runValidateForOS(cfg, "windows", &out, &errBuf); code != 1 {
+		t.Fatalf("expected Windows chown validation failure, code=%d err=%q", code, errBuf.String())
+	}
+	for _, want := range []string{
+		"maintenance.chown cannot run on Windows",
+		"backup.post_chown cannot run on Windows",
+		"backup.profiles.nas.post_chown cannot run on Windows",
+	} {
+		if !strings.Contains(errBuf.String(), want) {
+			t.Errorf("expected %q in stderr, got:\n%s", want, errBuf.String())
+		}
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runValidateForOS(cfg, "linux", &out, &errBuf); code != 0 {
+		t.Fatalf("expected Linux chown validation success, code=%d err=%q", code, errBuf.String())
+	}
+}
+
+func TestCLIInspectHumanJSONProfileAndErrors(t *testing.T) {
 	dir := t.TempDir()
 	dropDir := filepath.Join(dir, "conf.d")
 	if err := os.MkdirAll(dropDir, 0o755); err != nil {
@@ -375,7 +1162,7 @@ run_hooks = false
 		t.Fatalf("unexpected profile report: %+v", report)
 	}
 
-	// Assertion flags pass and fail.
+	// Assertion flags pass in both human and JSON modes.
 	out.Reset()
 	errBuf.Reset()
 	if code := run([]string{"--config", inspectCfg, "inspect", "--has-target", "/var/lib/svc", "--has-hook", "svc-snap", "--has-dropin", "10-svc.toml"}, nil, &out, &errBuf); code != 0 {
@@ -383,17 +1170,35 @@ run_hooks = false
 	}
 	out.Reset()
 	errBuf.Reset()
-	if code := run([]string{"--config", inspectCfg, "inspect", "--profile", "nas", "--has-hook", "svc-snap"}, nil, &out, &errBuf); code == 0 {
-		t.Fatalf("expected inspect --profile nas --has-hook svc-snap to exit non-zero")
+	if code := run([]string{"--config", inspectCfg, "inspect", "--json", "--has-target", "/var/lib/svc"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("inspect --json --has-target failed: code=%d err=%q", code, errBuf.String())
 	}
-	out.Reset()
-	errBuf.Reset()
-	if code := run([]string{"--config", inspectCfg, "inspect", "--has-target", "/missing/path"}, nil, &out, &errBuf); code == 0 {
-		t.Fatalf("expected inspect --has-target /missing/path to exit non-zero")
+	var jsonReport config.InspectReport
+	if err := json.Unmarshal(out.Bytes(), &jsonReport); err != nil || !jsonReport.HasTarget("/var/lib/svc") {
+		t.Fatalf("unexpected JSON output for --json --has-target: err=%v raw=%q", err, out.String())
+	}
+
+	// Assertion failures, unknown profile, and unreadable config return exit code 1.
+	failCases := []struct {
+		argv    []string
+		wantErr string
+	}{
+		{argv: []string{"--config", inspectCfg, "inspect", "--profile", "nas", "--has-hook", "svc-snap"}, wantErr: "MISSING:"},
+		{argv: []string{"--config", inspectCfg, "inspect", "--has-target", "/missing/path"}, wantErr: "MISSING:"},
+		{argv: []string{"--config", inspectCfg, "inspect", "--has-dropin", "99-missing.toml"}, wantErr: "MISSING:"},
+		{argv: []string{"--config", inspectCfg, "inspect", "--profile", "does-not-exist"}, wantErr: "unknown backup profile"},
+		{argv: []string{"--config", filepath.Join(dir, "missing.toml"), "inspect"}, wantErr: "ERROR:"},
+	}
+	for _, tc := range failCases {
+		out.Reset()
+		errBuf.Reset()
+		if code := run(tc.argv, nil, &out, &errBuf); code != 1 || !strings.Contains(errBuf.String(), tc.wantErr) {
+			t.Errorf("argv %v returned code=%d err=%q, want code=1 containing %q", tc.argv, code, errBuf.String(), tc.wantErr)
+		}
 	}
 }
 
-func TestCLICheckFlagsQuietAndPassthrough(t *testing.T) {
+func TestCLICheckFlagValidationAndDispatch(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script CLI test is Unix-only")
 	}
@@ -401,48 +1206,33 @@ func TestCLICheckFlagsQuietAndPassthrough(t *testing.T) {
 	argsLog := filepath.Join(dir, "args.log")
 	fakeRestic := writeExecutableScript(t, dir, "fake-restic", `
 echo "$*" >> "`+argsLog+`"
-if [ "$1" = "version" ]; then
-  echo "restic 0.17.3"
-else
-  echo "fake-output $*"
-fi
+echo "fake-output $*"
 exit 0
 `)
-	passFile := filepath.Join(dir, "pass")
-	if err := os.WriteFile(passFile, []byte("secret\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	logDir := filepath.Join(dir, "logs")
-	cfgPath := filepath.Join(dir, "config.toml")
-	cfgBody := `
-[repository]
-restic_binary = "` + filepath.ToSlash(fakeRestic) + `"
-uri = "local:/tmp/repo"
-password_file = "` + filepath.ToSlash(passFile) + `"
-
-[runtime]
-log_dir = "` + filepath.ToSlash(logDir) + `"
-lock_dir = "` + filepath.ToSlash(filepath.Join(dir, "locks")) + `"
-
-[backup]
-targets = ["` + filepath.ToSlash(dir) + `"]
-
-[maintenance.check]
-subset_count = 7
-`
-	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	cfgPath, _, _, _ := writeBasicCLIConfig(t, dir, fakeRestic)
 
 	invalidCheckArgs := [][]string{
+		{"--config", cfgPath, "check", "--count", "0"},
 		{"--config", cfgPath, "check", "--count", "-1"},
+		{"--config", cfgPath, "check", "--count", "5", "--count", "7"},
+		{"--config", cfgPath, "check", "--subset", ""},
+		{"--config", cfgPath, "check", "--subset", "   "},
+		{"--config", cfgPath, "check", "--subset", "", "--count", "5"},
+		{"--config", cfgPath, "check", "--subset", "1/7", "--subset", "2/7"},
 		{"--config", cfgPath, "check", "--subset", "1/7", "--count", "7"},
 		{"--config", cfgPath, "check", "--subset", "1/7", "--count", "0"},
 		{"--config", cfgPath, "check", "--subset", "1/7", "--shards", "1,2"},
 		{"--config", cfgPath, "check", "--subset", "8/7"},
 		{"--config", cfgPath, "check", "--subset", "bad"},
+		{"--config", cfgPath, "check", "--shards", ""},
+		{"--config", cfgPath, "check", "--shards", "   "},
+		{"--config", cfgPath, "check", "--shards", "1,2", "--shards", "3,4"},
+		{"--config", cfgPath, "check", "--shards", "1,2,1"},
 		{"--config", cfgPath, "check", "--shards", "1,9"},
 		{"--config", cfgPath, "check", "--shards", "1,abc"},
+		{"--config", cfgPath, "check", "1/7"},
+		{"--config", cfgPath, "check", "extra", "--subset", "2/5"},
+		{"--config", cfgPath, "check", "--subset", "2/5", "extra", "--", "--with-cache"},
 	}
 	var out, errBuf bytes.Buffer
 	for _, argv := range invalidCheckArgs {
@@ -456,23 +1246,60 @@ subset_count = 7
 		t.Fatalf("fake-restic ran during invalid check flag tests")
 	}
 
+	// Valid --subset with extra restic args after "--".
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--config", cfgPath, "check", "--subset", "2/5", "--", "--with-cache"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("check --subset failed: code=%d err=%q", code, errBuf.String())
+	}
+
 	// Valid --shards with --count runs both shards.
 	out.Reset()
 	errBuf.Reset()
 	if code := run([]string{"--config", cfgPath, "check", "--shards", "1,3", "--count", "5"}, nil, &out, &errBuf); code != 0 {
 		t.Fatalf("check --shards failed: code=%d err=%q", code, errBuf.String())
 	}
+
+	// Valid standalone --count with extra restic args after "--".
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--config", cfgPath, "check", "--count", "4", "--", "--read-data"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("check --count failed: code=%d err=%q", code, errBuf.String())
+	}
+
 	recorded, err := os.ReadFile(argsLog)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(recorded), "--read-data-subset 1/5") || !strings.Contains(string(recorded), "--read-data-subset 3/5") {
-		t.Fatalf("unexpected check args: %q", string(recorded))
+	text := string(recorded)
+	for _, want := range []string{
+		"--read-data-subset 2/5 --with-cache",
+		"--read-data-subset 1/5",
+		"--read-data-subset 3/5",
+		"/4 --read-data",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("expected %q in recorded restic args, got:\n%s", want, text)
+		}
 	}
+}
 
-	// --quiet suppresses console output while writing to operation log file.
-	out.Reset()
-	errBuf.Reset()
+func TestCLIQuietSelfUpdate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script CLI test is Unix-only")
+	}
+	dir := t.TempDir()
+	fakeRestic := writeExecutableScript(t, dir, "fake-restic", `
+if [ "$1" = "version" ]; then
+  echo "restic 0.17.3"
+else
+  echo "fake-output $*"
+fi
+exit 0
+`)
+	cfgPath, _, logDir, _ := writeBasicCLIConfig(t, dir, fakeRestic)
+
+	var out, errBuf bytes.Buffer
 	if code := run([]string{"--config", cfgPath, "--quiet", "self-update"}, nil, &out, &errBuf); code != 0 {
 		t.Fatalf("quiet self-update failed: code=%d err=%q", code, errBuf.String())
 	}
@@ -483,15 +1310,303 @@ subset_count = 7
 	if err != nil || !strings.Contains(string(suLog), "fake-output self-update") {
 		t.Fatalf("expected self-update log file to receive output, err=%v content=%q", err, string(suLog))
 	}
+}
 
-	// restic passthrough strips leading "--" and streams stdout.
-	out.Reset()
-	errBuf.Reset()
+func TestCLIResticPassthrough(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script CLI test is Unix-only")
+	}
+	dir := t.TempDir()
+	fakeRestic := writeExecutableScript(t, dir, "fake-restic", `
+echo "fake-output $*"
+exit 0
+`)
+	cfgPath, _, _, _ := writeBasicCLIConfig(t, dir, fakeRestic)
+
+	var out, errBuf bytes.Buffer
 	if code := run([]string{"--config", cfgPath, "restic", "--", "snapshots", "--compact"}, nil, &out, &errBuf); code != 0 {
 		t.Fatalf("restic passthrough failed: code=%d err=%q", code, errBuf.String())
 	}
 	if !strings.Contains(out.String(), "fake-output snapshots --compact") {
 		t.Fatalf("unexpected passthrough stdout: %q", out.String())
+	}
+}
+
+func TestCLISubcommandDispatchEndToEnd(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script CLI test is Unix-only")
+	}
+	dir := t.TempDir()
+	resticLog := filepath.Join(dir, "restic.log")
+	mirrorLog := filepath.Join(dir, "mirror.log")
+
+	var (
+		metricsMu   sync.Mutex
+		metricsBody strings.Builder
+	)
+	metricsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		metricsMu.Lock()
+		metricsBody.Write(body)
+		metricsMu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer metricsSrv.Close()
+
+	snapTime := time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339)
+	staleLockTime := time.Now().UTC().Add(-12 * time.Hour).Format(time.RFC3339)
+	fakeRestic := writeExecutableScript(t, dir, "fake-restic", `
+echo "$*" >> "`+resticLog+`"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --*) shift ;;
+    *) break ;;
+  esac
+done
+case "$1" in
+  version)
+    echo "restic 0.17.3"
+    ;;
+  snapshots)
+    echo '[{"hostname":"node-a","time":"`+snapTime+`"}]'
+    ;;
+  list)
+    if [ "$2" = "locks" ]; then
+      echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    fi
+    ;;
+  cat)
+    if [ "$2" = "lock" ]; then
+      echo '{"time":"`+staleLockTime+`","exclusive":true,"hostname":"node-a","username":"root","pid":123}'
+    fi
+    ;;
+  *)
+    echo "ran $*"
+    ;;
+esac
+exit 0
+`)
+	fakeRclone := writeExecutableScript(t, dir, "fake-rclone", `
+echo "$*" >> "`+mirrorLog+`"
+exit 0
+`)
+	passFile := filepath.Join(dir, "pass")
+	if err := os.WriteFile(passFile, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nasDir := filepath.Join(dir, "nas-data")
+	if err := os.MkdirAll(nasDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nasDir, "sample.txt"), []byte("data\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "config.toml")
+	cfgBody := `
+[repository]
+restic_binary = "` + filepath.ToSlash(fakeRestic) + `"
+uri = "local:/tmp/repo"
+password_file = "` + filepath.ToSlash(passFile) + `"
+
+[runtime]
+hostname = "node-a"
+log_dir = "` + filepath.ToSlash(filepath.Join(dir, "logs")) + `"
+lock_dir = "` + filepath.ToSlash(filepath.Join(dir, "locks")) + `"
+dropin_dir = "` + filepath.ToSlash(filepath.Join(dir, "conf.d")) + `"
+
+[telemetry.metrics]
+enabled = true
+endpoint = "` + metricsSrv.URL + `"
+timeout = "2s"
+
+[backup]
+targets = ["` + filepath.ToSlash(dir) + `"]
+
+[backup.profiles.nas]
+targets = ["` + filepath.ToSlash(nasDir) + `"]
+run_hooks = false
+
+[maintenance.check]
+subset_count = 7
+
+[mirrors.primary]
+enabled = true
+type = "rclone"
+binary = "` + filepath.ToSlash(fakeRclone) + `"
+source = "/tmp/src-a"
+destination = "remote:dst-a"
+
+[mirrors.secondary]
+enabled = true
+type = "rclone"
+binary = "` + filepath.ToSlash(fakeRclone) + `"
+source = "/tmp/src-b"
+destination = "remote:dst-b"
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	// 1. backup (default)
+	if code := run([]string{"--config", cfgPath, "backup"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("backup failed: code=%d err=%q", code, errBuf.String())
+	}
+	// 2. backup --profile nas
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--config", cfgPath, "backup", "--profile", "nas"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("backup --profile nas failed: code=%d err=%q", code, errBuf.String())
+	}
+	// 3. mirror (all enabled)
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--config", cfgPath, "mirror"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("mirror (all) failed: code=%d err=%q", code, errBuf.String())
+	}
+	// 4. mirror --target primary
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--config", cfgPath, "mirror", "--target", "primary"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("mirror --target primary failed: code=%d err=%q", code, errBuf.String())
+	}
+	// 5. daily (backup + forget + check + mirrors)
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--config", cfgPath, "daily"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("daily failed: code=%d err=%q", code, errBuf.String())
+	}
+	// 6. export-metrics
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--config", cfgPath, "export-metrics"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("export-metrics failed: code=%d err=%q", code, errBuf.String())
+	}
+	// 7. unlock-stale
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--config", cfgPath, "unlock-stale"}, nil, &out, &errBuf); code != 0 {
+		t.Fatalf("unlock-stale failed: code=%d err=%q", code, errBuf.String())
+	}
+
+	resticRaw, err := os.ReadFile(resticLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resticText := string(resticRaw)
+	for _, want := range []string{
+		"backup",
+		filepath.ToSlash(nasDir),
+		"forget",
+		"check",
+		"--json snapshots",
+		"list locks",
+		"cat lock -- aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"unlock",
+	} {
+		if !strings.Contains(resticText, want) {
+			t.Errorf("expected %q in restic invocations, got:\n%s", want, resticText)
+		}
+	}
+
+	mirrorRaw, err := os.ReadFile(mirrorLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirrorText := string(mirrorRaw)
+	if !strings.Contains(mirrorText, "remote:dst-a") || !strings.Contains(mirrorText, "remote:dst-b") {
+		t.Errorf("expected both mirrors to run, got:\n%s", mirrorText)
+	}
+
+	metricsMu.Lock()
+	pushedMetrics := metricsBody.String()
+	metricsMu.Unlock()
+	for _, metric := range []string{"restic_last_snap", "restic_lock_count", "restic_status"} {
+		if !strings.Contains(pushedMetrics, metric) {
+			t.Errorf("expected metric %q pushed to VictoriaMetrics server, got:\n%s", metric, pushedMetrics)
+		}
+	}
+}
+
+func TestBuildServiceRejectsBadTelemetryCACerts(t *testing.T) {
+	dir := t.TempDir()
+	passFile := filepath.Join(dir, "pass")
+	if err := os.WriteFile(passFile, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badCA := filepath.Join(dir, "bad-ca.pem")
+	if err := os.WriteFile(badCA, []byte("invalid pem"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name      string
+		telemetry string
+		wantErr   string
+	}{
+		{
+			name: "bad metrics CA",
+			telemetry: `
+[telemetry.metrics]
+enabled = true
+endpoint = "https://metrics.example.com/api/v1/import/prometheus"
+ca_cert_file = "` + filepath.ToSlash(badCA) + `"
+`,
+			wantErr: "metrics HTTP client",
+		},
+		{
+			name: "bad logs CA",
+			telemetry: `
+[telemetry.logs]
+enabled = true
+endpoint = "https://logs.example.com/insert/jsonline"
+ca_cert_file = "` + filepath.ToSlash(badCA) + `"
+`,
+			wantErr: "logs HTTP client",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "_")+".toml")
+			body := `
+[repository]
+restic_binary = "/bin/sh"
+uri = "local:/tmp/repo"
+password_file = "` + filepath.ToSlash(passFile) + `"
+` + tc.telemetry
+			if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var out, errBuf bytes.Buffer
+			if code := run([]string{"--config", cfgPath, "forget"}, nil, &out, &errBuf); code != 1 || !strings.Contains(errBuf.String(), tc.wantErr) {
+				t.Fatalf("got code=%d err=%q, want code=1 containing %q", code, errBuf.String(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestFinishCoercionAndSignalExitCodes(t *testing.T) {
+	var errBuf bytes.Buffer
+	if code := finish(0, errors.New("boom"), nil, &errBuf); code != 1 {
+		t.Fatalf("finish(0, err, nil) = %d, want 1", code)
+	}
+	if !strings.Contains(errBuf.String(), "ERROR: boom") {
+		t.Fatalf("expected error message on stderr, got %q", errBuf.String())
+	}
+
+	errBuf.Reset()
+	if code := finish(6, errors.New("lock timeout"), nil, &errBuf); code != 6 {
+		t.Fatalf("finish(6, err, nil) = %d, want 6", code)
+	}
+
+	errBuf.Reset()
+	if code := finish(0, nil, nil, &errBuf); code != 0 || errBuf.Len() != 0 {
+		t.Fatalf("finish(0, nil, nil) = %d err=%q, want 0 and empty stderr", code, errBuf.String())
 	}
 }
 
@@ -503,7 +1618,11 @@ func TestCLIQuietSuppressesVictoriaLogsErrors(t *testing.T) {
 	dir := t.TempDir()
 	doneMarker := filepath.Join(dir, "done.marker")
 
-	var reqCount atomic.Int64
+	var (
+		reqCount   atomic.Int64
+		handlerMu  sync.Mutex
+		handlerErr error
+	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		n := reqCount.Add(1)
 		if n == 1 {
@@ -511,7 +1630,15 @@ func TestCLIQuietSuppressesVictoriaLogsErrors(t *testing.T) {
 			return
 		}
 		// Batch 1 has already invoked onError before batch 2 starts.
-		_ = os.WriteFile(doneMarker, []byte("ok\n"), 0o600)
+		if err := os.WriteFile(doneMarker, []byte("ok\n"), 0o600); err != nil {
+			handlerMu.Lock()
+			if handlerErr == nil {
+				handlerErr = err
+			}
+			handlerMu.Unlock()
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
@@ -524,6 +1651,10 @@ while [ ! -f "`+doneMarker+`" ] && [ "$i" -lt 200 ]; do
   sleep 0.01
   i=$((i + 1))
 done
+if [ ! -f "`+doneMarker+`" ]; then
+  echo "timed out waiting for logs marker" >&2
+  exit 1
+fi
 exit 0
 `)
 	passFile := filepath.Join(dir, "pass")
@@ -557,6 +1688,12 @@ timeout = "2s"
 	if code := run([]string{"--config", cfgPath, "forget"}, nil, &out, &errBuf); code != 0 {
 		t.Fatalf("forget without --quiet failed: code=%d err=%q", code, errBuf.String())
 	}
+	handlerMu.Lock()
+	hErr := handlerErr
+	handlerMu.Unlock()
+	if hErr != nil {
+		t.Fatalf("HTTP handler write error: %v", hErr)
+	}
 	if reqCount.Load() < 2 {
 		t.Fatalf("expected at least 2 log shipping requests, got %d", reqCount.Load())
 	}
@@ -566,16 +1703,87 @@ timeout = "2s"
 
 	// With --quiet, background VictoriaLogs shipping errors stay silent on stderr.
 	reqCount.Store(0)
-	_ = os.Remove(doneMarker)
+	if err := os.Remove(doneMarker); err != nil {
+		t.Fatal(err)
+	}
 	out.Reset()
 	errBuf.Reset()
 	if code := run([]string{"--config", cfgPath, "--quiet", "forget"}, nil, &out, &errBuf); code != 0 {
 		t.Fatalf("forget with --quiet failed: code=%d err=%q", code, errBuf.String())
+	}
+	handlerMu.Lock()
+	hErr = handlerErr
+	handlerMu.Unlock()
+	if hErr != nil {
+		t.Fatalf("HTTP handler write error in --quiet run: %v", hErr)
 	}
 	if reqCount.Load() < 2 {
 		t.Fatalf("expected at least 2 log shipping requests in --quiet run, got %d", reqCount.Load())
 	}
 	if out.Len() != 0 || errBuf.Len() != 0 {
 		t.Fatalf("expected empty stdout and stderr with --quiet, got out=%q err=%q", out.String(), errBuf.String())
+	}
+}
+
+func TestCompiledBinaryCLI(t *testing.T) {
+	binDir := t.TempDir()
+	binName := "restic-ops"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(binDir, binName)
+	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, string(out))
+	}
+
+	runBin := func(args ...string) (int, string, string) {
+		t.Helper()
+		cmd := exec.Command(binPath, args...)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		if err == nil {
+			return 0, stdout.String(), stderr.String()
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return exitErr.ExitCode(), stdout.String(), stderr.String()
+		}
+		t.Fatalf("run %v failed: %v", args, err)
+		return -1, "", ""
+	}
+
+	if code, out, errOut := runBin("--version"); code != 0 || !strings.Contains(out, "restic-ops") {
+		t.Fatalf("--version failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	if code, out, errOut := runBin("help"); code != 0 || !strings.Contains(out, "Usage: restic-ops") {
+		t.Fatalf("help failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	for _, invalid := range [][]string{{"--bogus"}, {"--version", "extra"}, {"check", "1/7"}} {
+		if code, _, errOut := runBin(invalid...); code != 2 {
+			t.Errorf("invalid args %v returned code=%d, want 2 (err=%q)", invalid, code, errOut)
+		}
+	}
+
+	if code, out, errOut := runBin("init-config", "--template", "client"); code != 0 {
+		t.Fatalf("init-config failed: code=%d err=%q", code, errOut)
+	} else if _, err := config.Parse([]byte(out), "linux"); err != nil {
+		t.Fatalf("compiled init-config produced invalid TOML: %v", err)
+	}
+
+	workDir := t.TempDir()
+	cfgPath, _, _, _ := writeBasicCLIConfig(t, workDir, binPath)
+	if code, out, errOut := runBin("--config", cfgPath, "validate"); code != 0 || !strings.Contains(out, "Configuration is valid") {
+		t.Fatalf("validate failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	if code, out, errOut := runBin("--config", cfgPath, "inspect", "--json"); code != 0 {
+		t.Fatalf("inspect --json failed: code=%d err=%q", code, errOut)
+	} else {
+		var rep config.InspectReport
+		if err := json.Unmarshal([]byte(out), &rep); err != nil || rep.Hostname != "test-host" {
+			t.Fatalf("unexpected inspect JSON: err=%v rep=%+v raw=%q", err, rep, out)
+		}
 	}
 }

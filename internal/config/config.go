@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -75,7 +76,7 @@ type TelemetryConfig struct {
 	Logs    LogsConfig    `toml:"logs"`
 }
 
-// MetricsConfig defines a VictoriaMetrics Prometheus import endpoint.
+// MetricsConfig defines a Prometheus import endpoint for VictoriaMetrics.
 type MetricsConfig struct {
 	Enabled     bool     `toml:"enabled"`
 	Endpoint    string   `toml:"endpoint"`
@@ -84,7 +85,7 @@ type MetricsConfig struct {
 	Timeout     Duration `toml:"timeout"`
 }
 
-// LogsConfig defines a VictoriaLogs JSON-line ingestion endpoint.
+// LogsConfig defines a JSON-line ingestion endpoint for VictoriaLogs.
 type LogsConfig struct {
 	Enabled       bool     `toml:"enabled"`
 	Endpoint      string   `toml:"endpoint"`
@@ -111,7 +112,7 @@ type BackupConfig struct {
 	Profiles               map[string]BackupProfile `toml:"profiles"`
 }
 
-// BackupProfile defines a secondary backup target set such as NAS shares.
+// BackupProfile defines a secondary set of backup targets, such as NAS shares.
 type BackupProfile struct {
 	Targets                []string    `toml:"targets"`
 	OneFileSystem          *bool       `toml:"one_file_system"`
@@ -170,7 +171,7 @@ func (c SQLiteHookConfig) EffectiveRetentionDays() int {
 	return effectiveNonNegativeInt(c.RetentionDays)
 }
 
-// ProxmoxHookConfig defines Proxmox VE cluster database and VM config dumps.
+// ProxmoxHookConfig defines dumps for the Proxmox VE database and VM configurations.
 type ProxmoxHookConfig struct {
 	Enabled       bool   `toml:"enabled"`
 	ConfigDB      string `toml:"config_db"`
@@ -186,7 +187,7 @@ func (c ProxmoxHookConfig) EffectiveRetentionDays() int {
 	return effectiveNonNegativeInt(c.RetentionDays)
 }
 
-// OPNsenseHookConfig defines OPNsense router XML configuration downloads.
+// OPNsenseHookConfig defines XML configuration downloads from an OPNsense router.
 type OPNsenseHookConfig struct {
 	Enabled       bool     `toml:"enabled"`
 	Host          string   `toml:"host"`
@@ -205,7 +206,7 @@ func (c OPNsenseHookConfig) EffectiveRetentionDays() int {
 	return effectiveNonNegativeInt(c.RetentionDays)
 }
 
-// VMetricsHookConfig defines VictoriaMetrics snapshot create and delete hooks.
+// VMetricsHookConfig defines snapshot hooks for VictoriaMetrics.
 type VMetricsHookConfig struct {
 	Enabled         bool     `toml:"enabled"`
 	Endpoint        string   `toml:"endpoint"`
@@ -216,7 +217,7 @@ type VMetricsHookConfig struct {
 	Timeout         Duration `toml:"timeout"`
 }
 
-// VLogsHookConfig defines VictoriaLogs snapshot create, list, and delete hooks.
+// VLogsHookConfig defines snapshot hooks for VictoriaLogs.
 type VLogsHookConfig struct {
 	Enabled      bool     `toml:"enabled"`
 	Endpoint     string   `toml:"endpoint"`
@@ -256,7 +257,7 @@ type ForgetConfig struct {
 	Prune       *bool    `toml:"prune"`
 }
 
-// CheckConfig defines sharded integrity check settings.
+// CheckConfig defines shard settings for repository integrity runs.
 type CheckConfig struct {
 	SubsetCount int `toml:"subset_count"`
 }
@@ -334,7 +335,7 @@ func effectiveNonNegativeInt(v *int) int {
 	return *v
 }
 
-// DefaultConfigPath returns the default config.toml path for the current OS.
+// DefaultConfigPath returns the default path to config.toml for the current OS.
 func DefaultConfigPath() string {
 	return defaultConfigPathForOS(runtime.GOOS)
 }
@@ -346,9 +347,9 @@ func defaultConfigPathForOS(goos string) string {
 	return "/etc/restic/config.toml"
 }
 
-// Load reads config.toml, merges drop-in files from runtime.dropin_dir, applies defaults, and validates.
+// Load reads config.toml, merges drop-in files from runtime.dropin_dir, applies defaults, and validates all fields.
 func Load(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read config %q: %w", path, err)
 	}
@@ -377,14 +378,18 @@ func Parse(data []byte, goos string) (*Config, error) {
 		return nil, fmt.Errorf("unknown config keys: %s", strings.Join(keys, ", "))
 	}
 
-	applyDefaults(&cfg, goos)
+	applyDefaults(&cfg, goos, &md)
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	return &cfg, nil
 }
 
-func applyDefaults(cfg *Config, goos string) {
+func isDefined(md *toml.MetaData, key ...string) bool {
+	return md != nil && md.IsDefined(key...)
+}
+
+func applyDefaults(cfg *Config, goos string, md *toml.MetaData) {
 	if cfg.Repository.ResticBinary == "" {
 		if goos == "windows" {
 			cfg.Repository.ResticBinary = `C:\restic\restic.exe`
@@ -414,27 +419,27 @@ func applyDefaults(cfg *Config, goos string) {
 			cfg.Runtime.LockDir = "/run/lock/restic-ops"
 		}
 	}
-	if cfg.Runtime.DropInDir == "" {
+	if !isDefined(md, "runtime", "dropin_dir") && cfg.Runtime.DropInDir == "" {
 		if goos == "windows" {
 			cfg.Runtime.DropInDir = `C:\restic\conf.d`
 		} else {
 			cfg.Runtime.DropInDir = "/etc/restic/conf.d"
 		}
 	}
-	if cfg.Runtime.LockTimeout.Duration == 0 {
+	if !isDefined(md, "runtime", "lock_timeout") && cfg.Runtime.LockTimeout.Duration == 0 {
 		cfg.Runtime.LockTimeout.Duration = 30 * time.Minute
 	}
 
-	if cfg.Telemetry.Metrics.Timeout.Duration == 0 {
+	if !isDefined(md, "telemetry", "metrics", "timeout") && cfg.Telemetry.Metrics.Timeout.Duration == 0 {
 		cfg.Telemetry.Metrics.Timeout.Duration = 10 * time.Second
 	}
-	if cfg.Telemetry.Logs.Timeout.Duration == 0 {
+	if !isDefined(md, "telemetry", "logs", "timeout") && cfg.Telemetry.Logs.Timeout.Duration == 0 {
 		cfg.Telemetry.Logs.Timeout.Duration = 10 * time.Second
 	}
-	if cfg.Telemetry.Logs.BatchSize == 0 {
+	if !isDefined(md, "telemetry", "logs", "batch_size") && cfg.Telemetry.Logs.BatchSize == 0 {
 		cfg.Telemetry.Logs.BatchSize = 50
 	}
-	if cfg.Telemetry.Logs.FlushInterval.Duration == 0 {
+	if !isDefined(md, "telemetry", "logs", "flush_interval") && cfg.Telemetry.Logs.FlushInterval.Duration == 0 {
 		cfg.Telemetry.Logs.FlushInterval.Duration = 2 * time.Second
 	}
 
@@ -450,82 +455,17 @@ func applyDefaults(cfg *Config, goos string) {
 		cfg.Backup.Profiles[name] = prof
 	}
 
-	for i := range cfg.Hooks.SQLite {
-		if cfg.Hooks.SQLite[i].SQLiteBinary == "" {
-			cfg.Hooks.SQLite[i].SQLiteBinary = "sqlite3"
-		}
-		if cfg.Hooks.SQLite[i].FileSuffix == "" {
-			cfg.Hooks.SQLite[i].FileSuffix = ".sqlite3"
-		}
-		if cfg.Hooks.SQLite[i].RetentionDays == nil {
-			cfg.Hooks.SQLite[i].RetentionDays = IntPtr(10)
-		}
-	}
-
-	if cfg.Hooks.Proxmox.Enabled {
-		if cfg.Hooks.Proxmox.ConfigDB == "" {
-			cfg.Hooks.Proxmox.ConfigDB = "/var/lib/pve-cluster/config.db"
-		}
-		if cfg.Hooks.Proxmox.BackupDir == "" {
-			cfg.Hooks.Proxmox.BackupDir = "/var/local/pve_backups"
-		}
-		if cfg.Hooks.Proxmox.RetentionDays == nil {
-			cfg.Hooks.Proxmox.RetentionDays = IntPtr(30)
-		}
-		if cfg.Hooks.Proxmox.SQLiteBinary == "" {
-			cfg.Hooks.Proxmox.SQLiteBinary = "sqlite3"
-		}
-		if cfg.Hooks.Proxmox.QMBinary == "" {
-			cfg.Hooks.Proxmox.QMBinary = "/usr/sbin/qm"
-		}
-	}
-
-	if cfg.Hooks.OPNsense.Enabled {
-		if cfg.Hooks.OPNsense.BackupDir == "" {
-			cfg.Hooks.OPNsense.BackupDir = "/var/local/opnsense"
-		}
-		if cfg.Hooks.OPNsense.FilePrefix == "" {
-			cfg.Hooks.OPNsense.FilePrefix = "opnsense-router-config-"
-		}
-		if cfg.Hooks.OPNsense.RetentionDays == nil {
-			cfg.Hooks.OPNsense.RetentionDays = IntPtr(30)
-		}
-		if cfg.Hooks.OPNsense.Timeout.Duration == 0 {
-			cfg.Hooks.OPNsense.Timeout.Duration = 30 * time.Second
-		}
-	}
-
-	if cfg.Hooks.VictoriaMetrics.Enabled {
-		if cfg.Hooks.VictoriaMetrics.Endpoint == "" {
-			cfg.Hooks.VictoriaMetrics.Endpoint = "http://127.0.0.1:8428"
-		}
-		if cfg.Hooks.VictoriaMetrics.PodmanBinary == "" {
-			cfg.Hooks.VictoriaMetrics.PodmanBinary = "podman"
-		}
-		if cfg.Hooks.VictoriaMetrics.Timeout.Duration == 0 {
-			cfg.Hooks.VictoriaMetrics.Timeout.Duration = 30 * time.Second
-		}
-	}
-
-	if cfg.Hooks.VictoriaLogs.Enabled {
-		if cfg.Hooks.VictoriaLogs.Endpoint == "" {
-			cfg.Hooks.VictoriaLogs.Endpoint = "http://127.0.0.1:9428"
-		}
-		if cfg.Hooks.VictoriaLogs.HelperImage == "" {
-			cfg.Hooks.VictoriaLogs.HelperImage = "alpine"
-		}
-		if cfg.Hooks.VictoriaLogs.PodmanBinary == "" {
-			cfg.Hooks.VictoriaLogs.PodmanBinary = "podman"
-		}
-		if cfg.Hooks.VictoriaLogs.Timeout.Duration == 0 {
-			cfg.Hooks.VictoriaLogs.Timeout.Duration = 30 * time.Second
-		}
-	}
+	applyHookDefaults(&cfg.Hooks, goos, md)
 
 	if cfg.Maintenance.Forget.Prune == nil {
 		cfg.Maintenance.Forget.Prune = boolPtr(true)
 	}
-	if cfg.Maintenance.Forget.KeepHourly == 0 &&
+	if !isDefined(md, "maintenance", "forget", "keep_hourly") &&
+		!isDefined(md, "maintenance", "forget", "keep_daily") &&
+		!isDefined(md, "maintenance", "forget", "keep_weekly") &&
+		!isDefined(md, "maintenance", "forget", "keep_monthly") &&
+		!isDefined(md, "maintenance", "forget", "keep_yearly") &&
+		cfg.Maintenance.Forget.KeepHourly == 0 &&
 		cfg.Maintenance.Forget.KeepDaily == 0 &&
 		cfg.Maintenance.Forget.KeepWeekly == 0 &&
 		cfg.Maintenance.Forget.KeepMonthly == 0 &&
@@ -540,13 +480,13 @@ func applyDefaults(cfg *Config, goos string) {
 		}
 	}
 
-	if cfg.Maintenance.Check.SubsetCount == 0 {
+	if !isDefined(md, "maintenance", "check", "subset_count") && cfg.Maintenance.Check.SubsetCount == 0 {
 		cfg.Maintenance.Check.SubsetCount = 7
 	}
-	if cfg.Maintenance.StaleLocks.ExclusiveMaxAge.Duration == 0 {
+	if !isDefined(md, "maintenance", "stale_locks", "exclusive_max_age") && cfg.Maintenance.StaleLocks.ExclusiveMaxAge.Duration == 0 {
 		cfg.Maintenance.StaleLocks.ExclusiveMaxAge.Duration = 4 * time.Hour
 	}
-	if cfg.Maintenance.StaleLocks.SharedMaxAge.Duration == 0 {
+	if !isDefined(md, "maintenance", "stale_locks", "shared_max_age") && cfg.Maintenance.StaleLocks.SharedMaxAge.Duration == 0 {
 		cfg.Maintenance.StaleLocks.SharedMaxAge.Duration = 8 * time.Hour
 	}
 	if cfg.Maintenance.MetricsExport.MaxSnapshotAgeDays == nil {
@@ -556,24 +496,110 @@ func applyDefaults(cfg *Config, goos string) {
 	for name, m := range cfg.Mirrors {
 		if m.Type == "rclone" {
 			if m.Binary == "" {
-				m.Binary = "/usr/bin/rclone"
+				if goos == "windows" {
+					m.Binary = "rclone.exe"
+				} else {
+					m.Binary = "/usr/bin/rclone"
+				}
 			}
-			if m.Transfers == 0 {
+			if !isDefined(md, "mirrors", name, "transfers") && m.Transfers == 0 {
 				m.Transfers = 32
 			}
 		}
 		if m.Type == "mc" {
 			if m.Binary == "" {
-				m.Binary = "/usr/local/bin/mc"
+				if goos == "windows" {
+					m.Binary = "mc.exe"
+				} else {
+					m.Binary = "/usr/local/bin/mc"
+				}
 			}
-			if m.MaxAttempts == 0 {
+			if !isDefined(md, "mirrors", name, "max_attempts") && m.MaxAttempts == 0 {
 				m.MaxAttempts = 5
 			}
-			if m.RetryDelay.Duration == 0 {
+			if !isDefined(md, "mirrors", name, "retry_delay") && m.RetryDelay.Duration == 0 {
 				m.RetryDelay.Duration = 5 * time.Second
 			}
 		}
 		cfg.Mirrors[name] = m
+	}
+}
+
+func applyHookDefaults(h *HooksConfig, goos string, md *toml.MetaData) {
+	for i := range h.SQLite {
+		if h.SQLite[i].SQLiteBinary == "" {
+			h.SQLite[i].SQLiteBinary = "sqlite3"
+		}
+		if h.SQLite[i].FileSuffix == "" {
+			h.SQLite[i].FileSuffix = ".sqlite3"
+		}
+		if h.SQLite[i].RetentionDays == nil {
+			h.SQLite[i].RetentionDays = IntPtr(10)
+		}
+	}
+
+	if h.Proxmox.Enabled {
+		if h.Proxmox.ConfigDB == "" {
+			h.Proxmox.ConfigDB = "/var/lib/pve-cluster/config.db"
+		}
+		if h.Proxmox.BackupDir == "" {
+			h.Proxmox.BackupDir = "/var/local/pve_backups"
+		}
+		if h.Proxmox.RetentionDays == nil {
+			h.Proxmox.RetentionDays = IntPtr(30)
+		}
+		if h.Proxmox.SQLiteBinary == "" {
+			h.Proxmox.SQLiteBinary = "sqlite3"
+		}
+		if h.Proxmox.QMBinary == "" {
+			h.Proxmox.QMBinary = "/usr/sbin/qm"
+		}
+	}
+
+	if h.OPNsense.Enabled {
+		if h.OPNsense.BackupDir == "" {
+			if goos == "windows" {
+				h.OPNsense.BackupDir = `C:\restic\opnsense`
+			} else {
+				h.OPNsense.BackupDir = "/var/local/opnsense"
+			}
+		}
+		if h.OPNsense.FilePrefix == "" {
+			h.OPNsense.FilePrefix = "opnsense-router-config-"
+		}
+		if h.OPNsense.RetentionDays == nil {
+			h.OPNsense.RetentionDays = IntPtr(30)
+		}
+		if !isDefined(md, "hooks", "opnsense", "timeout") && h.OPNsense.Timeout.Duration == 0 {
+			h.OPNsense.Timeout.Duration = 30 * time.Second
+		}
+	}
+
+	if h.VictoriaMetrics.Enabled {
+		if h.VictoriaMetrics.Endpoint == "" {
+			h.VictoriaMetrics.Endpoint = "http://127.0.0.1:8428"
+		}
+		if h.VictoriaMetrics.PodmanBinary == "" {
+			h.VictoriaMetrics.PodmanBinary = "podman"
+		}
+		if !isDefined(md, "hooks", "victoriametrics", "timeout") && h.VictoriaMetrics.Timeout.Duration == 0 {
+			h.VictoriaMetrics.Timeout.Duration = 30 * time.Second
+		}
+	}
+
+	if h.VictoriaLogs.Enabled {
+		if h.VictoriaLogs.Endpoint == "" {
+			h.VictoriaLogs.Endpoint = "http://127.0.0.1:9428"
+		}
+		if h.VictoriaLogs.HelperImage == "" {
+			h.VictoriaLogs.HelperImage = "alpine"
+		}
+		if h.VictoriaLogs.PodmanBinary == "" {
+			h.VictoriaLogs.PodmanBinary = "podman"
+		}
+		if !isDefined(md, "hooks", "victorialogs", "timeout") && h.VictoriaLogs.Timeout.Duration == 0 {
+			h.VictoriaLogs.Timeout.Duration = 30 * time.Second
+		}
 	}
 }
 
@@ -586,6 +612,9 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if isWhitespaceOnly(c.Repository.ResticBinary) {
+		errs = append(errs, errors.New("repository.restic_binary must not be whitespace-only"))
+	}
 	hasURI := strings.TrimSpace(c.Repository.URI) != ""
 	hasURIFile := strings.TrimSpace(c.Repository.URIFile) != ""
 	if !hasURI && !hasURIFile {
@@ -600,8 +629,20 @@ func (c *Config) Validate() error {
 	if (strings.TrimSpace(c.Repository.S3AccessKeyFile) == "") != (strings.TrimSpace(c.Repository.S3SecretKeyFile) == "") {
 		errs = append(errs, errors.New("set both repository.s3_access_key_file and repository.s3_secret_key_file"))
 	}
-	addErr(validateTLS("repository", c.Repository.CACertFile, c.Repository.InsecureTLS))
+	addErr(checkTLS("repository", c.Repository.CACertFile, c.Repository.InsecureTLS))
 
+	if isWhitespaceOnly(c.Runtime.Hostname) {
+		errs = append(errs, errors.New("runtime.hostname must not be whitespace-only"))
+	}
+	if isWhitespaceOnly(c.Runtime.LogDir) {
+		errs = append(errs, errors.New("runtime.log_dir must not be whitespace-only"))
+	}
+	if isWhitespaceOnly(c.Runtime.LockDir) {
+		errs = append(errs, errors.New("runtime.lock_dir must not be whitespace-only"))
+	}
+	if isWhitespaceOnly(c.Runtime.DropInDir) {
+		errs = append(errs, errors.New("runtime.dropin_dir must not be whitespace-only"))
+	}
 	if c.Runtime.LockTimeout.Duration <= 0 {
 		errs = append(errs, errors.New("runtime.lock_timeout must be positive"))
 	}
@@ -609,11 +650,11 @@ func (c *Config) Validate() error {
 	if c.Telemetry.Metrics.Timeout.Duration <= 0 {
 		errs = append(errs, errors.New("telemetry.metrics.timeout must be positive"))
 	}
-	addErr(validateTLS("telemetry.metrics", c.Telemetry.Metrics.CACertFile, c.Telemetry.Metrics.InsecureTLS))
+	addErr(checkTLS("telemetry.metrics", c.Telemetry.Metrics.CACertFile, c.Telemetry.Metrics.InsecureTLS))
 	if c.Telemetry.Metrics.Enabled && strings.TrimSpace(c.Telemetry.Metrics.Endpoint) == "" {
 		errs = append(errs, errors.New("set telemetry.metrics.endpoint when you enable telemetry.metrics"))
 	} else if c.Telemetry.Metrics.Endpoint != "" {
-		addErr(validateHTTPURL("telemetry.metrics.endpoint", c.Telemetry.Metrics.Endpoint))
+		addErr(checkHTTPURL("telemetry.metrics.endpoint", c.Telemetry.Metrics.Endpoint))
 	}
 
 	if c.Telemetry.Logs.Timeout.Duration <= 0 {
@@ -625,11 +666,11 @@ func (c *Config) Validate() error {
 	if c.Telemetry.Logs.BatchSize <= 0 {
 		errs = append(errs, errors.New("telemetry.logs.batch_size must be positive"))
 	}
-	addErr(validateTLS("telemetry.logs", c.Telemetry.Logs.CACertFile, c.Telemetry.Logs.InsecureTLS))
+	addErr(checkTLS("telemetry.logs", c.Telemetry.Logs.CACertFile, c.Telemetry.Logs.InsecureTLS))
 	if c.Telemetry.Logs.Enabled && strings.TrimSpace(c.Telemetry.Logs.Endpoint) == "" {
 		errs = append(errs, errors.New("set telemetry.logs.endpoint when you enable telemetry.logs"))
 	} else if c.Telemetry.Logs.Endpoint != "" {
-		addErr(validateHTTPURL("telemetry.logs.endpoint", c.Telemetry.Logs.Endpoint))
+		addErr(checkHTTPURL("telemetry.logs.endpoint", c.Telemetry.Logs.Endpoint))
 	}
 
 	if c.Maintenance.Forget.KeepHourly < 0 {
@@ -651,7 +692,7 @@ func (c *Config) Validate() error {
 	if c.Maintenance.Check.SubsetCount < 1 {
 		errs = append(errs, errors.New("maintenance.check.subset_count must be at least 1"))
 	}
-	errs = append(errs, validateChown("maintenance.chown", c.Maintenance.Chown)...)
+	errs = append(errs, checkChown("maintenance.chown", c.Maintenance.Chown)...)
 	if c.Maintenance.StaleLocks.ExclusiveMaxAge.Duration <= 0 {
 		errs = append(errs, errors.New("maintenance.stale_locks.exclusive_max_age must be positive"))
 	}
@@ -665,7 +706,7 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	errs = append(errs, validateChown("backup.post_chown", c.Backup.PostChown)...)
+	errs = append(errs, checkChown("backup.post_chown", c.Backup.PostChown)...)
 
 	profileNames := make([]string, 0, len(c.Backup.Profiles))
 	for name := range c.Backup.Profiles {
@@ -677,128 +718,13 @@ func (c *Config) Validate() error {
 		if !isSafeName(name) {
 			errs = append(errs, fmt.Errorf("backup profile name %q contains invalid characters", name))
 		}
-		if len(prof.Targets) == 0 {
+		if len(appendUniqueTargets(nil, prof.Targets)) == 0 {
 			errs = append(errs, fmt.Errorf("backup profile %q requires at least one target", name))
 		}
-		errs = append(errs, validateChown(fmt.Sprintf("backup.profiles.%s.post_chown", name), prof.PostChown)...)
+		errs = append(errs, checkChown(fmt.Sprintf("backup.profiles.%s.post_chown", name), prof.PostChown)...)
 	}
 
-	seenSQLite := make(map[string]bool, len(c.Hooks.SQLite))
-	for i, s := range c.Hooks.SQLite {
-		if strings.TrimSpace(s.SourceDB) == "" || strings.TrimSpace(s.BackupDir) == "" || strings.TrimSpace(s.FilePrefix) == "" {
-			errs = append(errs, fmt.Errorf("hooks.sqlite[%d] requires source_db, backup_dir, and file_prefix", i))
-		}
-		addErr(validateFilenameFragment(fmt.Sprintf("hooks.sqlite[%d].file_prefix", i), s.FilePrefix))
-		addErr(validateFilenameFragment(fmt.Sprintf("hooks.sqlite[%d].file_suffix", i), s.FileSuffix))
-		addErr(validateRetentionDays(fmt.Sprintf("hooks.sqlite[%d].retention_days", i), s.RetentionDays))
-		hookName := effectiveHookName(s.Name, s.SourceDB)
-		if hookName != "" {
-			if seenSQLite[hookName] {
-				errs = append(errs, fmt.Errorf("hooks.sqlite contains duplicate name %q", hookName))
-			}
-			seenSQLite[hookName] = true
-		}
-	}
-
-	addErr(validateRetentionDays("hooks.proxmox.retention_days", c.Hooks.Proxmox.RetentionDays))
-	if c.Hooks.Proxmox.Enabled {
-		if strings.TrimSpace(c.Hooks.Proxmox.ConfigDB) == "" {
-			errs = append(errs, errors.New("set hooks.proxmox.config_db when you enable hooks.proxmox"))
-		}
-		if strings.TrimSpace(c.Hooks.Proxmox.BackupDir) == "" {
-			errs = append(errs, errors.New("set hooks.proxmox.backup_dir when you enable hooks.proxmox"))
-		}
-	}
-
-	addErr(validateTLS("hooks.opnsense", c.Hooks.OPNsense.CACertFile, c.Hooks.OPNsense.InsecureTLS))
-	addErr(validateRetentionDays("hooks.opnsense.retention_days", c.Hooks.OPNsense.RetentionDays))
-	if c.Hooks.OPNsense.FilePrefix != "" {
-		addErr(validateFilenameFragment("hooks.opnsense.file_prefix", c.Hooks.OPNsense.FilePrefix))
-	}
-	if c.Hooks.OPNsense.Timeout.Duration < 0 {
-		errs = append(errs, errors.New("hooks.opnsense.timeout must not be negative"))
-	} else if c.Hooks.OPNsense.Enabled && c.Hooks.OPNsense.Timeout.Duration <= 0 {
-		errs = append(errs, errors.New("hooks.opnsense.timeout must be positive when enabled"))
-	}
-	if c.Hooks.OPNsense.Enabled {
-		if strings.TrimSpace(c.Hooks.OPNsense.Host) == "" ||
-			strings.TrimSpace(c.Hooks.OPNsense.KeyFile) == "" ||
-			strings.TrimSpace(c.Hooks.OPNsense.SecretFile) == "" {
-			errs = append(errs, errors.New("hooks.opnsense requires host, key_file, and secret_file when enabled"))
-		}
-	}
-	if c.Hooks.OPNsense.Host != "" && (!c.Hooks.OPNsense.Enabled || strings.TrimSpace(c.Hooks.OPNsense.Host) != "") {
-		addErr(validateOPNsenseHost("hooks.opnsense.host", c.Hooks.OPNsense.Host))
-	}
-
-	addErr(validateTLS("hooks.victoriametrics", c.Hooks.VictoriaMetrics.CACertFile, c.Hooks.VictoriaMetrics.InsecureTLS))
-	addErr(validatePodmanToken("hooks.victoriametrics.podman_container", c.Hooks.VictoriaMetrics.PodmanContainer))
-	if strings.TrimSpace(c.Hooks.VictoriaMetrics.PodmanContainer) != "" &&
-		(strings.TrimSpace(c.Hooks.VictoriaMetrics.CACertFile) != "" || c.Hooks.VictoriaMetrics.InsecureTLS) {
-		errs = append(errs, errors.New("hooks.victoriametrics: podman_container mode does not support ca_cert_file or insecure_tls"))
-	}
-	if c.Hooks.VictoriaMetrics.Timeout.Duration < 0 {
-		errs = append(errs, errors.New("hooks.victoriametrics.timeout must not be negative"))
-	} else if c.Hooks.VictoriaMetrics.Enabled && c.Hooks.VictoriaMetrics.Timeout.Duration <= 0 {
-		errs = append(errs, errors.New("hooks.victoriametrics.timeout must be positive when enabled"))
-	}
-	if c.Hooks.VictoriaMetrics.Enabled && strings.TrimSpace(c.Hooks.VictoriaMetrics.Endpoint) == "" {
-		errs = append(errs, errors.New("set hooks.victoriametrics.endpoint when you enable hooks.victoriametrics"))
-	} else if c.Hooks.VictoriaMetrics.Endpoint != "" {
-		addErr(validateBaseHTTPURL("hooks.victoriametrics.endpoint", c.Hooks.VictoriaMetrics.Endpoint))
-	}
-
-	addErr(validateTLS("hooks.victorialogs", c.Hooks.VictoriaLogs.CACertFile, c.Hooks.VictoriaLogs.InsecureTLS))
-	addErr(validatePodmanToken("hooks.victorialogs.podman_pod", c.Hooks.VictoriaLogs.PodmanPod))
-	addErr(validatePodmanToken("hooks.victorialogs.helper_image", c.Hooks.VictoriaLogs.HelperImage))
-	if strings.TrimSpace(c.Hooks.VictoriaLogs.PodmanPod) != "" &&
-		(strings.TrimSpace(c.Hooks.VictoriaLogs.CACertFile) != "" || c.Hooks.VictoriaLogs.InsecureTLS) {
-		errs = append(errs, errors.New("hooks.victorialogs: podman_pod mode does not support ca_cert_file or insecure_tls"))
-	}
-	if c.Hooks.VictoriaLogs.Timeout.Duration < 0 {
-		errs = append(errs, errors.New("hooks.victorialogs.timeout must not be negative"))
-	} else if c.Hooks.VictoriaLogs.Enabled && c.Hooks.VictoriaLogs.Timeout.Duration <= 0 {
-		errs = append(errs, errors.New("hooks.victorialogs.timeout must be positive when enabled"))
-	}
-	if c.Hooks.VictoriaLogs.Enabled && strings.TrimSpace(c.Hooks.VictoriaLogs.Endpoint) == "" {
-		errs = append(errs, errors.New("set hooks.victorialogs.endpoint when you enable hooks.victorialogs"))
-	} else if c.Hooks.VictoriaLogs.Endpoint != "" {
-		addErr(validateBaseHTTPURL("hooks.victorialogs.endpoint", c.Hooks.VictoriaLogs.Endpoint))
-	}
-
-	seenPre := make(map[string]bool, len(c.Hooks.Pre))
-	for i, h := range c.Hooks.Pre {
-		if strings.TrimSpace(h.Command) == "" {
-			errs = append(errs, fmt.Errorf("set hooks.pre[%d].command", i))
-		}
-		if h.Timeout.Duration < 0 {
-			errs = append(errs, fmt.Errorf("hooks.pre[%d].timeout must not be negative", i))
-		}
-		hookName := effectiveHookName(h.Name, h.Command)
-		if hookName != "" {
-			if seenPre[hookName] {
-				errs = append(errs, fmt.Errorf("hooks.pre contains duplicate name %q", hookName))
-			}
-			seenPre[hookName] = true
-		}
-	}
-
-	seenPost := make(map[string]bool, len(c.Hooks.Post))
-	for i, h := range c.Hooks.Post {
-		if strings.TrimSpace(h.Command) == "" {
-			errs = append(errs, fmt.Errorf("set hooks.post[%d].command", i))
-		}
-		if h.Timeout.Duration < 0 {
-			errs = append(errs, fmt.Errorf("hooks.post[%d].timeout must not be negative", i))
-		}
-		hookName := effectiveHookName(h.Name, h.Command)
-		if hookName != "" {
-			if seenPost[hookName] {
-				errs = append(errs, fmt.Errorf("hooks.post contains duplicate name %q", hookName))
-			}
-			seenPost[hookName] = true
-		}
-	}
+	errs = append(errs, checkHooks(c.Hooks)...)
 
 	mirrorNames := make([]string, 0, len(c.Mirrors))
 	for name := range c.Mirrors {
@@ -810,7 +736,10 @@ func (c *Config) Validate() error {
 		if !isSafeName(name) {
 			errs = append(errs, fmt.Errorf("mirror name %q contains invalid characters", name))
 		}
-		addErr(validateTLS(fmt.Sprintf("mirrors.%s", name), m.CACertFile, m.InsecureTLS))
+		if isWhitespaceOnly(m.Binary) {
+			errs = append(errs, fmt.Errorf("mirrors.%s.binary must not be whitespace-only", name))
+		}
+		addErr(checkTLS(fmt.Sprintf("mirrors.%s", name), m.CACertFile, m.InsecureTLS))
 		if m.Type == "mc" {
 			if strings.TrimSpace(m.CACertFile) != "" {
 				errs = append(errs, fmt.Errorf("mirrors.%s: mc does not support ca_cert_file. Install the CA certificate in ~/.mc/certs/CAs or the OS trust store", name))
@@ -821,12 +750,18 @@ func (c *Config) Validate() error {
 		}
 		if m.Transfers < 0 {
 			errs = append(errs, fmt.Errorf("mirrors.%s.transfers must not be negative", name))
+		} else if m.Type == "rclone" && m.Transfers <= 0 {
+			errs = append(errs, fmt.Errorf("mirrors.%s.transfers must be positive", name))
 		}
 		if m.MaxAttempts < 0 {
 			errs = append(errs, fmt.Errorf("mirrors.%s.max_attempts must not be negative", name))
+		} else if m.Type == "mc" && m.MaxAttempts <= 0 {
+			errs = append(errs, fmt.Errorf("mirrors.%s.max_attempts must be positive", name))
 		}
 		if m.RetryDelay.Duration < 0 {
 			errs = append(errs, fmt.Errorf("mirrors.%s.retry_delay must not be negative", name))
+		} else if m.Type == "mc" && m.RetryDelay.Duration <= 0 {
+			errs = append(errs, fmt.Errorf("mirrors.%s.retry_delay must be positive", name))
 		}
 		if !m.Enabled {
 			continue
@@ -840,6 +775,162 @@ func (c *Config) Validate() error {
 	}
 
 	return errors.Join(errs...)
+}
+
+func checkHooks(h HooksConfig) []error {
+	var errs []error
+	addErr := func(err error) {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	seenSQLite := make(map[string]bool, len(h.SQLite))
+	for i, s := range h.SQLite {
+		if strings.TrimSpace(s.SourceDB) == "" || strings.TrimSpace(s.BackupDir) == "" || strings.TrimSpace(s.FilePrefix) == "" {
+			errs = append(errs, fmt.Errorf("hooks.sqlite[%d] requires source_db, backup_dir, and file_prefix", i))
+		}
+		if isWhitespaceOnly(s.SQLiteBinary) {
+			errs = append(errs, fmt.Errorf("hooks.sqlite[%d].sqlite_binary must not be whitespace-only", i))
+		}
+		if isWhitespaceOnly(s.FileSuffix) {
+			errs = append(errs, fmt.Errorf("hooks.sqlite[%d].file_suffix must not be whitespace-only", i))
+		}
+		addErr(checkFilenameFragment(fmt.Sprintf("hooks.sqlite[%d].file_prefix", i), s.FilePrefix))
+		addErr(checkFilenameFragment(fmt.Sprintf("hooks.sqlite[%d].file_suffix", i), s.FileSuffix))
+		addErr(checkRetentionDays(fmt.Sprintf("hooks.sqlite[%d].retention_days", i), s.RetentionDays))
+		hookName := effectiveHookName(s.Name, s.SourceDB)
+		if hookName != "" {
+			if seenSQLite[hookName] {
+				errs = append(errs, fmt.Errorf("hooks.sqlite contains duplicate name %q", hookName))
+			}
+			seenSQLite[hookName] = true
+		}
+	}
+
+	addErr(checkRetentionDays("hooks.proxmox.retention_days", h.Proxmox.RetentionDays))
+	if isWhitespaceOnly(h.Proxmox.SQLiteBinary) {
+		errs = append(errs, errors.New("hooks.proxmox.sqlite_binary must not be whitespace-only"))
+	}
+	if isWhitespaceOnly(h.Proxmox.QMBinary) {
+		errs = append(errs, errors.New("hooks.proxmox.qm_binary must not be whitespace-only"))
+	}
+	if h.Proxmox.Enabled {
+		if strings.TrimSpace(h.Proxmox.ConfigDB) == "" {
+			errs = append(errs, errors.New("set hooks.proxmox.config_db when you enable hooks.proxmox"))
+		}
+		if strings.TrimSpace(h.Proxmox.BackupDir) == "" {
+			errs = append(errs, errors.New("set hooks.proxmox.backup_dir when you enable hooks.proxmox"))
+		}
+	}
+
+	addErr(checkTLS("hooks.opnsense", h.OPNsense.CACertFile, h.OPNsense.InsecureTLS))
+	addErr(checkRetentionDays("hooks.opnsense.retention_days", h.OPNsense.RetentionDays))
+	if h.OPNsense.FilePrefix != "" {
+		addErr(checkFilenameFragment("hooks.opnsense.file_prefix", h.OPNsense.FilePrefix))
+	}
+	if h.OPNsense.Timeout.Duration < 0 {
+		errs = append(errs, errors.New("hooks.opnsense.timeout must not be negative"))
+	} else if h.OPNsense.Enabled && h.OPNsense.Timeout.Duration <= 0 {
+		errs = append(errs, errors.New("hooks.opnsense.timeout must be positive when you enable hooks.opnsense"))
+	}
+	if h.OPNsense.Enabled {
+		if strings.TrimSpace(h.OPNsense.Host) == "" ||
+			strings.TrimSpace(h.OPNsense.KeyFile) == "" ||
+			strings.TrimSpace(h.OPNsense.SecretFile) == "" {
+			errs = append(errs, errors.New("hooks.opnsense requires host, key_file, and secret_file when you enable hooks.opnsense"))
+		}
+		if strings.TrimSpace(h.OPNsense.BackupDir) == "" {
+			errs = append(errs, errors.New("set hooks.opnsense.backup_dir when you enable hooks.opnsense"))
+		}
+		if strings.TrimSpace(h.OPNsense.FilePrefix) == "" {
+			errs = append(errs, errors.New("set hooks.opnsense.file_prefix when you enable hooks.opnsense"))
+		}
+	}
+	if h.OPNsense.Host != "" && (!h.OPNsense.Enabled || strings.TrimSpace(h.OPNsense.Host) != "") {
+		addErr(checkOPNsenseHost("hooks.opnsense.host", h.OPNsense.Host))
+	}
+
+	addErr(checkTLS("hooks.victoriametrics", h.VictoriaMetrics.CACertFile, h.VictoriaMetrics.InsecureTLS))
+	if isWhitespaceOnly(h.VictoriaMetrics.PodmanBinary) {
+		errs = append(errs, errors.New("hooks.victoriametrics.podman_binary must not be whitespace-only"))
+	}
+	addErr(checkPodmanToken("hooks.victoriametrics.podman_container", h.VictoriaMetrics.PodmanContainer))
+	if strings.TrimSpace(h.VictoriaMetrics.PodmanContainer) != "" &&
+		(strings.TrimSpace(h.VictoriaMetrics.CACertFile) != "" || h.VictoriaMetrics.InsecureTLS) {
+		errs = append(errs, errors.New("hooks.victoriametrics: podman_container mode does not support ca_cert_file or insecure_tls"))
+	}
+	if h.VictoriaMetrics.Timeout.Duration < 0 {
+		errs = append(errs, errors.New("hooks.victoriametrics.timeout must not be negative"))
+	} else if h.VictoriaMetrics.Enabled && h.VictoriaMetrics.Timeout.Duration <= 0 {
+		errs = append(errs, errors.New("hooks.victoriametrics.timeout must be positive when you enable hooks.victoriametrics"))
+	}
+	if h.VictoriaMetrics.Enabled && strings.TrimSpace(h.VictoriaMetrics.Endpoint) == "" {
+		errs = append(errs, errors.New("set hooks.victoriametrics.endpoint when you enable hooks.victoriametrics"))
+	} else if h.VictoriaMetrics.Endpoint != "" {
+		addErr(checkBaseHTTPURL("hooks.victoriametrics.endpoint", h.VictoriaMetrics.Endpoint))
+	}
+
+	addErr(checkTLS("hooks.victorialogs", h.VictoriaLogs.CACertFile, h.VictoriaLogs.InsecureTLS))
+	if isWhitespaceOnly(h.VictoriaLogs.PodmanBinary) {
+		errs = append(errs, errors.New("hooks.victorialogs.podman_binary must not be whitespace-only"))
+	}
+	addErr(checkPodmanToken("hooks.victorialogs.podman_pod", h.VictoriaLogs.PodmanPod))
+	addErr(checkPodmanToken("hooks.victorialogs.helper_image", h.VictoriaLogs.HelperImage))
+	if strings.TrimSpace(h.VictoriaLogs.PodmanPod) != "" &&
+		(strings.TrimSpace(h.VictoriaLogs.CACertFile) != "" || h.VictoriaLogs.InsecureTLS) {
+		errs = append(errs, errors.New("hooks.victorialogs: podman_pod mode does not support ca_cert_file or insecure_tls"))
+	}
+	if h.VictoriaLogs.Timeout.Duration < 0 {
+		errs = append(errs, errors.New("hooks.victorialogs.timeout must not be negative"))
+	} else if h.VictoriaLogs.Enabled && h.VictoriaLogs.Timeout.Duration <= 0 {
+		errs = append(errs, errors.New("hooks.victorialogs.timeout must be positive when you enable hooks.victorialogs"))
+	}
+	if h.VictoriaLogs.Enabled && strings.TrimSpace(h.VictoriaLogs.Endpoint) == "" {
+		errs = append(errs, errors.New("set hooks.victorialogs.endpoint when you enable hooks.victorialogs"))
+	} else if h.VictoriaLogs.Endpoint != "" {
+		addErr(checkBaseHTTPURL("hooks.victorialogs.endpoint", h.VictoriaLogs.Endpoint))
+	}
+
+	seenPre := make(map[string]bool, len(h.Pre))
+	for i, hook := range h.Pre {
+		if strings.TrimSpace(hook.Command) == "" {
+			errs = append(errs, fmt.Errorf("set hooks.pre[%d].command", i))
+		}
+		if hook.Timeout.Duration < 0 {
+			errs = append(errs, fmt.Errorf("hooks.pre[%d].timeout must not be negative", i))
+		}
+		hookName := effectiveHookName(hook.Name, hook.Command)
+		if hookName != "" {
+			if seenPre[hookName] {
+				errs = append(errs, fmt.Errorf("hooks.pre contains duplicate name %q", hookName))
+			}
+			seenPre[hookName] = true
+		}
+	}
+
+	seenPost := make(map[string]bool, len(h.Post))
+	for i, hook := range h.Post {
+		if strings.TrimSpace(hook.Command) == "" {
+			errs = append(errs, fmt.Errorf("set hooks.post[%d].command", i))
+		}
+		if hook.Timeout.Duration < 0 {
+			errs = append(errs, fmt.Errorf("hooks.post[%d].timeout must not be negative", i))
+		}
+		hookName := effectiveHookName(hook.Name, hook.Command)
+		if hookName != "" {
+			if seenPost[hookName] {
+				errs = append(errs, fmt.Errorf("hooks.post contains duplicate name %q", hookName))
+			}
+			seenPost[hookName] = true
+		}
+	}
+
+	return errs
+}
+
+func isWhitespaceOnly(s string) bool {
+	return s != "" && strings.TrimSpace(s) == ""
 }
 
 // ResolveBackup returns the effective backup settings for the default backup or a named profile.
@@ -934,7 +1025,7 @@ func resolveOneFileSystem(v *bool) bool {
 	return runtime.GOOS != "windows"
 }
 
-func validateChown(prefix string, ch ChownConfig) []error {
+func checkChown(prefix string, ch ChownConfig) []error {
 	var errs []error
 	if ch.UID != nil && *ch.UID < -1 {
 		errs = append(errs, fmt.Errorf("%s.uid must be at least -1", prefix))
@@ -945,16 +1036,16 @@ func validateChown(prefix string, ch ChownConfig) []error {
 	if !ch.Enabled {
 		return errs
 	}
-	if err := validateChownPath(prefix+".path", ch.Path); err != nil {
+	if err := checkChownPath(prefix+".path", ch.Path); err != nil {
 		errs = append(errs, err)
 	}
 	if ch.EffectiveUID() < 0 && ch.EffectiveGID() < 0 {
-		errs = append(errs, fmt.Errorf("%s requires uid or gid to be at least 0 when enabled", prefix))
+		errs = append(errs, fmt.Errorf("%s requires uid or gid of at least 0 when you enable %s", prefix, prefix))
 	}
 	return errs
 }
 
-func validateChownPath(field, raw string) error {
+func checkChownPath(field, raw string) error {
 	if strings.TrimSpace(raw) == "" {
 		return fmt.Errorf("set %s", field)
 	}
@@ -972,10 +1063,29 @@ func validateChownPath(field, raw string) error {
 		return nil
 	}
 	if strings.HasPrefix(raw, `\\`) {
-		normalized := path.Clean(strings.ReplaceAll(raw[2:], `\`, "/"))
-		parts := strings.Split(strings.Trim(normalized, "/"), "/")
-		if normalized == "." || normalized == "/" || len(parts) < 3 {
+		rest := strings.ReplaceAll(raw[2:], `\`, "/")
+		rawParts := strings.Split(rest, "/")
+		for _, p := range rawParts {
+			if p == ".." {
+				return fmt.Errorf("%s must not contain parent directory traversal", field)
+			}
+		}
+		if len(rawParts) > 0 && (rawParts[0] == "?" || rawParts[0] == ".") {
+			return fmt.Errorf("%s must not use a Windows device or extended path prefix", field)
+		}
+		normalized := path.Clean(rest)
+		trimmed := strings.Trim(normalized, "/")
+		if normalized == "." || normalized == "/" || trimmed == "" {
 			return fmt.Errorf("%s must not be a share root", field)
+		}
+		parts := strings.Split(trimmed, "/")
+		if len(parts) < 3 {
+			return fmt.Errorf("%s must not be a share root", field)
+		}
+		for _, p := range parts {
+			if p == "" || p == "." || p == ".." {
+				return fmt.Errorf("%s must not be a share root", field)
+			}
 		}
 		return nil
 	}
@@ -996,7 +1106,7 @@ func isWindowsDrivePath(p string) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
-func validateRetentionDays(field string, v *int) error {
+func checkRetentionDays(field string, v *int) error {
 	if v == nil {
 		return nil
 	}
@@ -1006,16 +1116,45 @@ func validateRetentionDays(field string, v *int) error {
 	return nil
 }
 
-func validateTLS(prefix, caCert string, insecure bool) error {
+func checkTLS(prefix, caCert string, insecure bool) error {
 	if strings.TrimSpace(caCert) != "" && insecure {
 		return fmt.Errorf("%s cannot set both ca_cert_file and insecure_tls", prefix)
 	}
 	return nil
 }
 
+func containsSpaceOrControl(s string) bool {
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func checkURLPort(field string, u *url.URL) error {
+	if strings.HasSuffix(u.Host, ":") {
+		return fmt.Errorf("%s has an empty port", field)
+	}
+	port := u.Port()
+	if port == "" {
+		return nil
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return fmt.Errorf("%s has an invalid port %q", field, port)
+		}
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return fmt.Errorf("%s port must be between 1 and 65535", field)
+	}
+	return nil
+}
+
 func parseHTTPURL(field, raw string) (*url.URL, error) {
-	if strings.ContainsAny(raw, " \t\r\n") {
-		return nil, fmt.Errorf("%s must not contain whitespace", field)
+	if containsSpaceOrControl(raw) {
+		return nil, fmt.Errorf("%s must not contain whitespace or control characters", field)
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -1027,30 +1166,43 @@ func parseHTTPURL(field, raw string) (*url.URL, error) {
 	if u.Host == "" || u.Hostname() == "" {
 		return nil, fmt.Errorf("%s must include a host", field)
 	}
+	if err := checkURLPort(field, u); err != nil {
+		return nil, err
+	}
 	return u, nil
 }
 
-func validateHTTPURL(field, raw string) error {
-	_, err := parseHTTPURL(field, raw)
-	return err
-}
-
-func validateBaseHTTPURL(field, raw string) error {
+func checkHTTPURL(field, raw string) error {
 	u, err := parseHTTPURL(field, raw)
 	if err != nil {
 		return err
 	}
-	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if u.User != nil {
+		return fmt.Errorf("%s must not include userinfo", field)
+	}
+	if u.ForceQuery {
+		return fmt.Errorf("%s must not include an empty query", field)
+	}
+	if u.Fragment != "" || strings.ContainsRune(raw, '#') {
+		return fmt.Errorf("%s must not include a fragment", field)
+	}
+	return nil
+}
+
+func checkBaseHTTPURL(field, raw string) error {
+	u, err := parseHTTPURL(field, raw)
+	if err != nil {
+		return err
+	}
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(raw, "?#") {
 		return fmt.Errorf("%s must not include userinfo, query, or fragment", field)
 	}
 	return nil
 }
 
-func validateOPNsenseHost(field, raw string) error {
-	for _, r := range raw {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
-			return fmt.Errorf("%s must not contain whitespace or control characters", field)
-		}
+func checkOPNsenseHost(field, raw string) error {
+	if containsSpaceOrControl(raw) {
+		return fmt.Errorf("%s must not contain whitespace or control characters", field)
 	}
 	if strings.Contains(raw, "://") {
 		u, err := url.Parse(raw)
@@ -1063,40 +1215,52 @@ func validateOPNsenseHost(field, raw string) error {
 		if u.Host == "" || u.Hostname() == "" {
 			return fmt.Errorf("%s must include a host", field)
 		}
-		if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		if err := checkURLPort(field, u); err != nil {
+			return err
+		}
+		if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(raw, "?#") {
 			return fmt.Errorf("%s must not include userinfo, query, or fragment", field)
+		}
+		if u.Path != "" && u.Path != "/" {
+			return fmt.Errorf("%s must not include a path", field)
 		}
 		return nil
 	}
 	trimmed := strings.TrimRight(raw, "/")
-	if trimmed == "" {
+	if trimmed == "" || strings.ContainsAny(trimmed, "?#") {
 		return fmt.Errorf("%s must be a valid hostname or https URL", field)
 	}
 	u, err := url.Parse("https://" + trimmed)
-	if err != nil || u.Host == "" || u.Hostname() == "" || u.Path != "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || u.Host == "" || u.Hostname() == "" || u.Path != "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return fmt.Errorf("%s must be a valid hostname or https URL", field)
 	}
-	return nil
-}
-
-func validateFilenameFragment(field, val string) error {
-	if strings.ContainsAny(val, `/\`+"\x00") || strings.Contains(val, "..") {
-		return fmt.Errorf("%s contains invalid path characters", field)
+	if err := checkURLPort(field, u); err != nil {
+		return err
 	}
 	return nil
 }
 
-func validatePodmanToken(field, val string) error {
+func checkFilenameFragment(field, val string) error {
+	if strings.ContainsAny(val, `/\:*?`+"\x00") || strings.Contains(val, "..") {
+		return fmt.Errorf("%s contains invalid path characters", field)
+	}
+	for _, r := range val {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("%s contains invalid control characters", field)
+		}
+	}
+	return nil
+}
+
+func checkPodmanToken(field, val string) error {
 	if val == "" {
 		return nil
 	}
 	if strings.HasPrefix(val, "-") {
 		return fmt.Errorf("%s must not start with '-'", field)
 	}
-	for _, r := range val {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
-			return fmt.Errorf("%s must not contain whitespace or control characters", field)
-		}
+	if containsSpaceOrControl(val) {
+		return fmt.Errorf("%s must not contain whitespace or control characters", field)
 	}
 	return nil
 }
@@ -1106,22 +1270,30 @@ func effectiveHookName(primary, fallback string) string {
 }
 
 func shortHostname(h string) string {
-	if idx := strings.IndexByte(h, '.'); idx > 0 {
-		return h[:idx]
+	trimmed := strings.TrimSpace(h)
+	if trimmed == "" {
+		return "unknown"
 	}
-	return h
+	if idx := strings.IndexByte(trimmed, '.'); idx > 0 {
+		return trimmed[:idx]
+	}
+	return trimmed
+}
+
+func isSafeNameStart(b byte) bool {
+	return (b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') ||
+		b == '_'
 }
 
 func isSafeName(s string) bool {
-	if s == "" {
+	if s == "" || !isSafeNameStart(s[0]) {
 		return false
 	}
-	for _, r := range s {
-		ok := (r >= 'a' && r <= 'z') ||
-			(r >= 'A' && r <= 'Z') ||
-			(r >= '0' && r <= '9') ||
-			r == '-' || r == '_'
-		if !ok {
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !isSafeNameStart(c) && c != '-' {
 			return false
 		}
 	}

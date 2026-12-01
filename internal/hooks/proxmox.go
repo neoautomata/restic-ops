@@ -18,18 +18,12 @@ import (
 const (
 	defaultQMTimeout   = 2 * time.Minute
 	maxQMListLineBytes = 1024 * 1024
+	maxQMOutputBytes   = 4 * 1024 * 1024
 	pveConfigPrefix    = "pve-config-"
 	pveVMConfigPrefix  = "vm-config-"
 )
 
 func (m *Manager) runProxmoxPre(ctx context.Context, cfg config.ProxmoxHookConfig, stdout, stderr io.Writer) error {
-	if err := validateFilenameFragment("proxmox config prefix", pveConfigPrefix); err != nil {
-		return err
-	}
-	if err := validateFilenameFragment("proxmox VM config prefix", pveVMConfigPrefix); err != nil {
-		return err
-	}
-
 	sqliteCfg := config.SQLiteHookConfig{
 		Name:          "proxmox-config-db",
 		SourceDB:      cfg.ConfigDB,
@@ -52,7 +46,7 @@ func (m *Manager) runProxmoxPre(ctx context.Context, cfg config.ProxmoxHookConfi
 		qmBin = "/usr/sbin/qm"
 	}
 
-	var listBuf bytes.Buffer
+	listBuf := limitedBuffer{limit: maxQMOutputBytes}
 	listCtx, listCancel := withTimeout(ctx, 0, defaultQMTimeout)
 	code, err := m.runHookCommand(listCtx, runner.CommandSpec{
 		Name:   qmBin,
@@ -64,8 +58,11 @@ func (m *Manager) runProxmoxPre(ctx context.Context, cfg config.ProxmoxHookConfi
 	if err != nil {
 		return fmt.Errorf("qm list failed (exit %d): %w", code, err)
 	}
+	if listBuf.exceeded {
+		return fmt.Errorf("qm list output exceeds %d bytes", maxQMOutputBytes)
+	}
 
-	vmids, err := ParseQMList(listBuf.Bytes())
+	vmids, err := ParseQMList(listBuf.buf.Bytes())
 	if err != nil {
 		return err
 	}
@@ -73,7 +70,7 @@ func (m *Manager) runProxmoxPre(ctx context.Context, cfg config.ProxmoxHookConfi
 	cleanDir := filepath.Clean(cfg.BackupDir)
 
 	for _, vmid := range vmids {
-		var cfgBuf bytes.Buffer
+		cfgBuf := limitedBuffer{limit: maxQMOutputBytes}
 		cfgCtx, cfgCancel := withTimeout(ctx, 0, defaultQMTimeout)
 		code, err := m.runHookCommand(cfgCtx, runner.CommandSpec{
 			Name:   qmBin,
@@ -85,11 +82,14 @@ func (m *Manager) runProxmoxPre(ctx context.Context, cfg config.ProxmoxHookConfi
 		if err != nil {
 			return fmt.Errorf("qm config %s failed (exit %d): %w", vmid, code, err)
 		}
+		if cfgBuf.exceeded {
+			return fmt.Errorf("qm config %s output exceeds %d bytes", vmid, maxQMOutputBytes)
+		}
 		dest := filepath.Join(cleanDir, fmt.Sprintf("%s%s-%s", pveVMConfigPrefix, vmid, dateStr))
-		if err := writeFileAtomic(cleanDir, dest, cfgBuf.Bytes(), 0o600); err != nil {
+		if err := writeFileAtomic(cleanDir, dest, cfgBuf.buf.Bytes(), 0o600); err != nil {
 			return fmt.Errorf("write VM config %q: %w", dest, err)
 		}
-		_, _ = fmt.Fprintf(stdout, "[hook:proxmox] wrote %s\n", dest)
+		writeLogLine(stdout, "[hook:proxmox] wrote %s\n", dest)
 	}
 	return nil
 }
@@ -101,22 +101,15 @@ func (m *Manager) runProxmoxPost(cfg config.ProxmoxHookConfig, stdout io.Writer)
 	return errors.Join(err1, err2)
 }
 
-// ParseQMList extracts numeric VMIDs from qm list tabular output.
+// ParseQMList extracts numeric VMIDs from tabular output from qm list.
 func ParseQMList(raw []byte) ([]string, error) {
 	var vmids []string
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	scanner.Buffer(make([]byte, 0, 64*1024), maxQMListLineBytes)
-	firstLine := true
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			continue
-		}
-		if firstLine {
-			firstLine = false
-			if strings.HasPrefix(strings.ToUpper(line), "VMID") {
-				continue
-			}
 		}
 		fields := strings.Fields(line)
 		if len(fields) == 0 {

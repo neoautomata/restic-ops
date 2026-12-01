@@ -58,6 +58,7 @@ func NewStreamOutputs(logDir, operation string, shipper telemetry.LogShipper, co
 	}
 	errFile, err := openLogFile(errPath)
 	if err != nil {
+		// Ignore close error because the stderr open error takes precedence.
 		_ = outFile.Close()
 		return nil, fmt.Errorf("open stderr log %q: %w", errPath, err)
 	}
@@ -95,21 +96,21 @@ func NewStreamOutputs(logDir, operation string, shipper telemetry.LogShipper, co
 	}, nil
 }
 
-// Close flushes remote log shippers, closes local log files, and returns non-console sink errors.
+// Close stops writes, flushes log shippers, closes log files, and returns non-console sink errors.
 func (s *StreamOutputs) Close() error {
 	s.closeOnce.Do(func() {
 		var errs []error
+		if s.outFanOut != nil {
+			errs = append(errs, s.outFanOut.markClosedAndDrainErrors()...)
+		}
+		if s.errFanOut != nil {
+			errs = append(errs, s.errFanOut.markClosedAndDrainErrors()...)
+		}
 		// Close shippers before local files in reverse registration order.
 		for i := len(s.closers) - 1; i >= 0; i-- {
 			if err := s.closers[i].Close(); err != nil {
 				errs = append(errs, err)
 			}
-		}
-		if s.outFanOut != nil {
-			errs = append(errs, s.outFanOut.sinkErrors()...)
-		}
-		if s.errFanOut != nil {
-			errs = append(errs, s.errFanOut.sinkErrors()...)
 		}
 		s.closeErr = errors.Join(errs...)
 	})
@@ -120,22 +121,26 @@ type sinkTarget struct {
 	name      string
 	writer    io.Writer
 	isConsole bool
-	failed    bool
+	disabled  bool
 	firstErr  error
 }
 
 type fanOutWriter struct {
-	mu    sync.Mutex
-	sinks []sinkTarget
+	mu     sync.Mutex
+	closed bool
+	sinks  []sinkTarget
 }
 
 func (f *fanOutWriter) Write(p []byte) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed {
+		return 0, errors.New("stream output is closed")
+	}
 
 	for i := range f.sinks {
 		s := &f.sinks[i]
-		if s.failed {
+		if s.disabled {
 			continue
 		}
 		n, err := s.writer.Write(p)
@@ -144,8 +149,9 @@ func (f *fanOutWriter) Write(p []byte) (int, error) {
 		}
 		if err != nil {
 			if s.isConsole {
-				// Stop writing to a broken console pipe so future writes avoid repeated EPIPE errors.
-				s.failed = true
+				// Disable broken console writers after the first error to skip repeated write errors.
+				// Console errors never stop log file or shipper writes.
+				s.disabled = true
 				continue
 			}
 			if s.firstErr == nil {
@@ -156,9 +162,10 @@ func (f *fanOutWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (f *fanOutWriter) sinkErrors() []error {
+func (f *fanOutWriter) markClosedAndDrainErrors() []error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.closed = true
 
 	var errs []error
 	for i := range f.sinks {
@@ -185,7 +192,7 @@ func sanitizeOperationName(name string) (string, error) {
 		return "", errors.New("operation name is empty")
 	}
 	if strings.Trim(name, ".") == "" {
-		return "", fmt.Errorf("operation name %q is not allowed", name)
+		return "", fmt.Errorf("operation name %q is invalid", name)
 	}
 	if strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") {
 		return "", fmt.Errorf("operation name %q must not end with a dot or space", name)

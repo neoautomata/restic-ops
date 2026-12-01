@@ -21,6 +21,9 @@ var resticUnsetEnv = []string{
 	"RESTIC_PASSWORD_COMMAND",
 	"RESTIC_CACERT",
 	"RESTIC_TLS_CLIENT_CERT",
+	"RESTIC_REST_USERNAME",
+	"RESTIC_REST_PASSWORD",
+	"RESTIC_HOST",
 	"AWS_ACCESS_KEY_ID",
 	"AWS_SECRET_ACCESS_KEY",
 	"AWS_SESSION_TOKEN",
@@ -28,6 +31,10 @@ var resticUnsetEnv = []string{
 	"AWS_SHARED_CREDENTIALS_FILE",
 	"AWS_CONFIG_FILE",
 	"AWS_ENDPOINT_URL",
+	"AWS_ENDPOINT_URL_S3",
+	"AWS_DEFAULT_REGION",
+	"AWS_REGION",
+	"AWS_CA_BUNDLE",
 }
 
 func unsetEnvCopy() []string {
@@ -50,42 +57,46 @@ func NewClient(repo config.RepositoryConfig, r runner.Runner) *Client {
 
 func (c *Client) loadEnv() (map[string]string, error) {
 	enforcePerm := !c.repo.AllowInsecureSecretPerms
-	if strings.TrimSpace(c.repo.PasswordFile) == "" {
+	pwFile := strings.TrimSpace(c.repo.PasswordFile)
+	if pwFile == "" {
 		return nil, errors.New("load repository password file: path is empty")
 	}
-	if _, err := config.ReadSecretFile(c.repo.PasswordFile, enforcePerm); err != nil {
+	if _, err := config.ReadSecretFile(pwFile, enforcePerm); err != nil {
 		return nil, fmt.Errorf("load repository password file: %w", err)
 	}
 
 	repoURI := strings.TrimSpace(c.repo.URI)
 	if repoURI == "" {
-		if strings.TrimSpace(c.repo.URIFile) == "" {
+		uriFile := strings.TrimSpace(c.repo.URIFile)
+		if uriFile == "" {
 			return nil, errors.New("load repository URI: uri and uri_file are empty")
 		}
-		rawURI, err := config.ReadSecretFile(c.repo.URIFile, enforcePerm)
+		rawURI, err := config.ReadSecretFile(uriFile, enforcePerm)
 		if err != nil {
 			return nil, fmt.Errorf("load repository URI: %w", err)
 		}
 		repoURI = strings.TrimSpace(rawURI)
 		if repoURI == "" {
-			return nil, fmt.Errorf("load repository URI: secret file %q is empty", filepath.Clean(c.repo.URIFile))
+			return nil, fmt.Errorf("load repository URI: secret file %q is empty", filepath.Clean(uriFile))
 		}
 	}
 
 	env := map[string]string{
 		"RESTIC_REPOSITORY":    repoURI,
-		"RESTIC_PASSWORD_FILE": filepath.Clean(c.repo.PasswordFile),
+		"RESTIC_PASSWORD_FILE": filepath.Clean(pwFile),
 	}
 
-	if c.repo.S3AccessKeyFile != "" || c.repo.S3SecretKeyFile != "" {
-		if c.repo.S3AccessKeyFile == "" || c.repo.S3SecretKeyFile == "" {
+	s3AccessKeyFile := strings.TrimSpace(c.repo.S3AccessKeyFile)
+	s3SecretKeyFile := strings.TrimSpace(c.repo.S3SecretKeyFile)
+	if s3AccessKeyFile != "" || s3SecretKeyFile != "" {
+		if s3AccessKeyFile == "" || s3SecretKeyFile == "" {
 			return nil, errors.New("load S3 credentials: set both s3_access_key_file and s3_secret_key_file")
 		}
-		ak, err := config.ReadSecretFile(c.repo.S3AccessKeyFile, enforcePerm)
+		ak, err := config.ReadSecretFile(s3AccessKeyFile, enforcePerm)
 		if err != nil {
 			return nil, fmt.Errorf("load S3 access key: %w", err)
 		}
-		sk, err := config.ReadSecretFile(c.repo.S3SecretKeyFile, enforcePerm)
+		sk, err := config.ReadSecretFile(s3SecretKeyFile, enforcePerm)
 		if err != nil {
 			return nil, fmt.Errorf("load S3 secret key: %w", err)
 		}
@@ -136,7 +147,7 @@ func (c *Client) ListSnapshotsJSON(ctx context.Context, stderr io.Writer) ([]byt
 	return out, nil
 }
 
-// ListLockIDs runs restic list locks and returns parsed hexadecimal lock IDs.
+// ListLockIDs runs restic list locks and returns hexadecimal lock IDs.
 func (c *Client) ListLockIDs(ctx context.Context, stderr io.Writer) ([]string, error) {
 	out, code, err := c.Capture(ctx, []string{"--quiet", "--no-lock", "list", "locks"}, stderr)
 	if err != nil {

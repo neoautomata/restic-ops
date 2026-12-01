@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/neoautomata/restic-ops/internal/config"
 	"github.com/neoautomata/restic-ops/internal/runner"
@@ -69,11 +70,13 @@ func (m *Manager) runSQLiteBackup(ctx context.Context, cfg config.SQLiteHookConf
 	defer func() {
 		if cleanup {
 			for _, p := range []string{tmpPath, tmpPath + "-journal", tmpPath + "-wal", tmpPath + "-shm"} {
+				// Deleting temporary SQLite files on failure is best-effort cleanup.
 				_ = os.Remove(p)
 			}
 		}
 	}()
 	if err := tmpFile.Chmod(0o600); err != nil {
+		// Closing the temp file after a chmod error is best-effort cleanup.
 		_ = tmpFile.Close()
 		return fmt.Errorf("set permissions on sqlite temp file %q: %w", tmpPath, err)
 	}
@@ -89,7 +92,7 @@ func (m *Manager) runSQLiteBackup(ctx context.Context, cfg config.SQLiteHookConf
 		sqliteBin = "sqlite3"
 	}
 
-	_, _ = fmt.Fprintf(stdout, "[hook:sqlite] copying %s to %s\n", srcPath, dest)
+	writeLogLine(stdout, "[hook:sqlite] copying %s to %s\n", srcPath, dest)
 	dotCmd := fmt.Sprintf(".backup '%s'", tmpPath)
 	runCtx, cancel := withTimeout(ctx, 0, defaultSQLiteTimeout)
 	defer cancel()
@@ -102,35 +105,53 @@ func (m *Manager) runSQLiteBackup(ctx context.Context, cfg config.SQLiteHookConf
 	if err != nil {
 		return fmt.Errorf("sqlite3 backup failed (exit %d): %w", code, err)
 	}
-	if err := verifySQLiteBackupFile(tmpPath); err != nil {
+	if err := validateSQLiteBackupFile(tmpPath); err != nil {
 		return err
 	}
-	if err := os.Chmod(tmpPath, 0o600); err != nil {
-		return fmt.Errorf("set permissions on sqlite backup %q: %w", tmpPath, err)
-	}
 	if err := os.Rename(tmpPath, dest); err != nil {
-		return fmt.Errorf("move sqlite backup to %q: %w", dest, err)
+		return fmt.Errorf("rename sqlite backup to %q: %w", dest, err)
 	}
 	cleanup = false
-	return nil
+	return syncDir(cleanDir)
 }
 
-func verifySQLiteBackupFile(path string) error {
-	info, err := os.Stat(path)
+func validateSQLiteBackupFile(path string) error {
+	linfo, err := os.Lstat(path)
 	if err != nil {
-		return fmt.Errorf("stat sqlite backup %q: %w", path, err)
+		return fmt.Errorf("lstat sqlite backup %q: %w", path, err)
 	}
-	if !info.Mode().IsRegular() {
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("sqlite backup %q must not be a symlink", path)
+	}
+	if !linfo.Mode().IsRegular() {
 		return fmt.Errorf("sqlite backup %q is not a regular file", path)
 	}
-	if info.Size() < int64(len(sqliteHeader)) {
-		return fmt.Errorf("sqlite backup %q is smaller than %d bytes", path, len(sqliteHeader))
-	}
-	f, err := os.Open(path)
+
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		return fmt.Errorf("open sqlite backup %q: %w", path, err)
 	}
-	defer func() { _ = f.Close() }()
+	closed := false
+	defer func() {
+		if !closed {
+			// Closing the file handle on an error return is best-effort cleanup.
+			_ = f.Close()
+		}
+	}()
+
+	finfo, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat sqlite backup %q: %w", path, err)
+	}
+	if !os.SameFile(linfo, finfo) {
+		return fmt.Errorf("sqlite backup %q changed during validation", path)
+	}
+	if !finfo.Mode().IsRegular() {
+		return fmt.Errorf("sqlite backup %q is not a regular file", path)
+	}
+	if finfo.Size() < int64(len(sqliteHeader)) {
+		return fmt.Errorf("sqlite backup %q is smaller than %d bytes", path, len(sqliteHeader))
+	}
 
 	var header [len(sqliteHeader)]byte
 	if _, err := io.ReadFull(f, header[:]); err != nil {
@@ -138,6 +159,16 @@ func verifySQLiteBackupFile(path string) error {
 	}
 	if string(header[:]) != sqliteHeader {
 		return fmt.Errorf("sqlite backup %q has an invalid SQLite header", path)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		return fmt.Errorf("set permissions on sqlite backup %q: %w", path, err)
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync sqlite backup %q: %w", path, err)
+	}
+	closed = true
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close sqlite backup %q: %w", path, err)
 	}
 	return nil
 }
@@ -154,8 +185,13 @@ func (m *Manager) pruneSQLiteBackups(cfg config.SQLiteHookConfig, stdout io.Writ
 }
 
 func validateSQLiteDest(path string) error {
-	if strings.ContainsAny(path, "'\"\r\n\x00") {
+	if strings.ContainsAny(path, `'"`) {
 		return fmt.Errorf("sqlite destination path %q contains invalid characters", path)
+	}
+	for _, r := range path {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("sqlite destination path %q contains invalid characters", path)
+		}
 	}
 	return nil
 }

@@ -11,13 +11,14 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 func TestFileLockerAcquireReleaseAndContention(t *testing.T) {
 	locker := NewFileLocker(t.TempDir())
-	locker.PollInterval = 15 * time.Millisecond
+	locker.PollInterval = 10 * time.Millisecond
 
 	ctx := context.Background()
 	release1, err := locker.Acquire(ctx, "backup", time.Second)
@@ -25,28 +26,83 @@ func TestFileLockerAcquireReleaseAndContention(t *testing.T) {
 		t.Fatalf("first acquire failed: %v", err)
 	}
 
-	// Second acquire must time out while first lock remains held.
-	_, err = locker.Acquire(ctx, "backup", 60*time.Millisecond)
+	// Second acquire must expire while first lock remains held.
+	_, err = locker.Acquire(ctx, "backup", 50*time.Millisecond)
 	if !errors.Is(err, ErrTimeout) {
 		t.Fatalf("expected ErrTimeout, got %v", err)
 	}
 
-	// Release in a goroutine so a waiting acquire succeeds.
+	type acquireResult struct {
+		rel ReleaseFunc
+		err error
+	}
+	acquired := make(chan acquireResult, 1)
 	go func() {
-		time.Sleep(40 * time.Millisecond)
-		_ = release1()
+		rel, aErr := locker.Acquire(ctx, "backup", 5*time.Second)
+		acquired <- acquireResult{rel: rel, err: aErr}
 	}()
 
-	release2, err := locker.Acquire(ctx, "backup", time.Second)
-	if err != nil {
-		t.Fatalf("second acquire after release failed: %v", err)
+	// Verify the waiting caller stays blocked while the first lock remains held.
+	select {
+	case res := <-acquired:
+		if res.rel != nil {
+			_ = res.rel() // Cleanup unexpected lock before failing the test.
+		}
+		t.Fatalf("second acquire returned before first release: err=%v", res.err)
+	case <-time.After(30 * time.Millisecond):
 	}
+
+	if err := release1(); err != nil {
+		t.Fatalf("first release failed: %v", err)
+	}
+
+	var release2 ReleaseFunc
+	select {
+	case res := <-acquired:
+		if res.err != nil {
+			t.Fatalf("second acquire after release failed: %v", res.err)
+		}
+		release2 = res.rel
+	case <-time.After(5 * time.Second):
+		t.Fatal("second acquire did not succeed after first release")
+	}
+
 	if err := release2(); err != nil {
 		t.Fatalf("second release failed: %v", err)
 	}
 	// Second release call must stay safe and idempotent.
 	if err := release2(); err != nil {
 		t.Fatalf("repeated release failed: %v", err)
+	}
+}
+
+func TestFileLockerConcurrentRelease(t *testing.T) {
+	locker := NewFileLocker(t.TempDir())
+	rel, err := locker.Acquire(context.Background(), "concurrent-release", time.Second)
+	if err != nil {
+		t.Fatalf("acquire failed: %v", err)
+	}
+
+	const workers = 8
+	start := make(chan struct{})
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs <- rel()
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	for rErr := range errs {
+		if rErr != nil {
+			t.Fatalf("concurrent release returned error: %v", rErr)
+		}
 	}
 }
 
@@ -60,28 +116,33 @@ func TestFileLockerSharedAndExclusiveContention(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first shared acquire failed: %v", err)
 	}
+	t.Cleanup(func() {
+		if rErr := sh1(); rErr != nil {
+			t.Errorf("cleanup first shared lock failed: %v", rErr)
+		}
+	})
 	sh2, err := locker.AcquireShared(ctx, "repo", time.Second)
 	if err != nil {
-		_ = sh1()
 		t.Fatalf("second shared acquire failed: %v", err)
 	}
+	t.Cleanup(func() {
+		if rErr := sh2(); rErr != nil {
+			t.Errorf("cleanup second shared lock failed: %v", rErr)
+		}
+	})
 
-	// Exclusive lock must time out while shared locks remain held.
+	// Exclusive lock must expire while shared locks remain held.
 	_, err = locker.Acquire(ctx, "repo", 50*time.Millisecond)
 	if !errors.Is(err, ErrTimeout) {
-		_ = sh1()
-		_ = sh2()
 		t.Fatalf("expected ErrTimeout for exclusive lock while shared held, got %v", err)
 	}
 
 	// Releasing only one shared lock still blocks exclusive acquisition.
 	if err := sh1(); err != nil {
-		_ = sh2()
 		t.Fatalf("release first shared lock failed: %v", err)
 	}
 	_, err = locker.Acquire(ctx, "repo", 50*time.Millisecond)
 	if !errors.Is(err, ErrTimeout) {
-		_ = sh2()
 		t.Fatalf("expected ErrTimeout while second shared lock remains held, got %v", err)
 	}
 
@@ -99,7 +160,7 @@ func TestFileLockerSharedAndExclusiveContention(t *testing.T) {
 		}
 	}()
 
-	// Shared lock must time out while exclusive lock remains held.
+	// Shared lock must expire while exclusive lock remains held.
 	_, err = locker.AcquireShared(ctx, "repo", 50*time.Millisecond)
 	if !errors.Is(err, ErrTimeout) {
 		t.Fatalf("expected ErrTimeout for shared lock while exclusive held, got %v", err)
@@ -108,7 +169,7 @@ func TestFileLockerSharedAndExclusiveContention(t *testing.T) {
 
 func TestFileLockerContextCancel(t *testing.T) {
 	locker := NewFileLocker(t.TempDir())
-	locker.PollInterval = 20 * time.Millisecond
+	locker.PollInterval = 10 * time.Millisecond
 
 	rel, err := locker.Acquire(context.Background(), "forget", time.Second)
 	if err != nil {
@@ -120,13 +181,40 @@ func TestFileLockerContextCancel(t *testing.T) {
 		}
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
+	t.Run("Acquire deadline exceeded while blocked", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
 
-	_, err = locker.Acquire(ctx, "forget", 5*time.Second)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected DeadlineExceeded, got %v", err)
-	}
+		_, err := locker.Acquire(ctx, "forget", 5*time.Second)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded, got %v", err)
+		}
+	})
+
+	t.Run("AcquireShared canceled while blocked on exclusive lock", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, aErr := locker.AcquireShared(ctx, "forget", 5*time.Second)
+			errCh <- aErr
+		}()
+
+		select {
+		case aErr := <-errCh:
+			t.Fatalf("AcquireShared returned before cancel: %v", aErr)
+		case <-time.After(30 * time.Millisecond):
+		}
+		cancel()
+
+		select {
+		case aErr := <-errCh:
+			if !errors.Is(aErr, context.Canceled) {
+				t.Fatalf("expected context.Canceled, got %v", aErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("AcquireShared did not return after cancel")
+		}
+	})
 }
 
 func TestFileLockerAlreadyCanceledContext(t *testing.T) {
@@ -145,6 +233,26 @@ func TestFileLockerAlreadyCanceledContext(t *testing.T) {
 	// Verify no lock file exists because cancellation stopped before opening.
 	if _, err := os.Stat(filepath.Join(dir, "backup.lock")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected no lock file for canceled context, stat err=%v", err)
+	}
+
+	// Pre-create an uncontended lock file and confirm canceled context still never acquires it.
+	existing := filepath.Join(dir, "existing.lock")
+	if err := os.WriteFile(existing, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := locker.Acquire(ctx, "existing", time.Second); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Acquire on existing lock file expected context.Canceled, got %v", err)
+	}
+	if _, err := locker.AcquireShared(ctx, "existing", time.Second); !errors.Is(err, context.Canceled) {
+		t.Fatalf("AcquireShared on existing lock file expected context.Canceled, got %v", err)
+	}
+	// Verify the lock remains unheld after canceled attempts.
+	rel, err := locker.Acquire(context.Background(), "existing", 0)
+	if err != nil {
+		t.Fatalf("expected existing lock to remain unheld: %v", err)
+	}
+	if err := rel(); err != nil {
+		t.Fatalf("release existing lock failed: %v", err)
 	}
 }
 
@@ -176,13 +284,29 @@ func TestFileLockerNonPositiveTimeoutAndDefaultPoll(t *testing.T) {
 	}
 }
 
-func TestFileLockerInvalidDirAndSymlink(t *testing.T) {
+func TestFileLockerInvalidInputsAndSpecialFiles(t *testing.T) {
 	ctx := context.Background()
 
-	// Empty directory must fail closed.
-	emptyLocker := NewFileLocker("")
-	if _, err := emptyLocker.Acquire(ctx, "backup", time.Second); err == nil {
-		t.Fatal("expected error for empty lock directory")
+	// Empty and whitespace directories must fail closed for both Acquire and AcquireShared.
+	for _, dir := range []string{"", "   \t\n"} {
+		badDirLocker := NewFileLocker(dir)
+		if _, err := badDirLocker.Acquire(ctx, "backup", time.Second); err == nil {
+			t.Fatalf("Acquire(%q) expected error for invalid lock directory", dir)
+		}
+		if _, err := badDirLocker.AcquireShared(ctx, "backup", time.Second); err == nil {
+			t.Fatalf("AcquireShared(%q) expected error for invalid lock directory", dir)
+		}
+	}
+
+	// Invalid lock names must fail closed via public Acquire and AcquireShared.
+	validLocker := NewFileLocker(t.TempDir())
+	for _, badName := range []string{"", "../escape", "CON", "bad name", "backup."} {
+		if _, err := validLocker.Acquire(ctx, badName, time.Second); err == nil {
+			t.Errorf("Acquire(%q) expected error for invalid lock name", badName)
+		}
+		if _, err := validLocker.AcquireShared(ctx, badName, time.Second); err == nil {
+			t.Errorf("AcquireShared(%q) expected error for invalid lock name", badName)
+		}
 	}
 
 	// Regular file used as lock directory must fail directory creation.
@@ -206,8 +330,23 @@ func TestFileLockerInvalidDirAndSymlink(t *testing.T) {
 			t.Fatal(err)
 		}
 		symLocker := NewFileLocker(dir)
-		if _, err := symLocker.Acquire(ctx, "sym", time.Second); err == nil {
-			t.Fatal("expected O_NOFOLLOW to reject symlink lock file")
+		if _, err := symLocker.Acquire(ctx, "sym", time.Second); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+			t.Fatalf("expected symbolic link rejection, got %v", err)
+		}
+
+		// Pre-created FIFO lock file must fail immediately without hanging.
+		fifoPath := filepath.Join(dir, "pipe.lock")
+		if out, err := exec.Command("mkfifo", fifoPath).CombinedOutput(); err != nil {
+			t.Fatalf("mkfifo failed: %v (%s)", err, string(out))
+		}
+		start := time.Now()
+		_, err := symLocker.Acquire(ctx, "pipe", time.Second)
+		elapsed := time.Since(start)
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("expected non-regular file rejection for FIFO, got %v", err)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("Acquire blocked on FIFO for %v", elapsed)
 		}
 	}
 }
@@ -281,14 +420,17 @@ func TestLockHelperProcess(t *testing.T) {
 	}
 
 	if _, err := fmt.Fprintln(os.Stdout, "LOCKED"); err != nil {
+		// Ignore release error before exiting with non-zero status.
 		_ = rel()
 		os.Exit(3)
 	}
 
 	// Block until parent closes stdin.
+	// Ignore read error because EOF or broken pipe signals helper exit.
 	_, _ = io.ReadAll(os.Stdin)
 	if err := rel(); err != nil {
-		fmt.Fprintf(os.Stderr, "helper release failed: %v\n", err)
+		// Ignore stderr write error before exiting with non-zero status.
+		_, _ = fmt.Fprintf(os.Stderr, "helper release failed: %v\n", err)
 		os.Exit(4)
 	}
 	os.Exit(0)
@@ -341,14 +483,16 @@ func startLockHelper(t *testing.T, dir, name, mode string) (*exec.Cmd, io.WriteC
 	select {
 	case err := <-ready:
 		if err != nil {
+			// Ignore cleanup errors because the helper startup failure takes precedence.
 			_ = stdin.Close()
 			_ = cmd.Wait()
 			t.Fatalf("%v (stderr=%q)", err, stderr.String())
 		}
 	case <-time.After(5 * time.Second):
+		// Ignore cleanup errors because the helper timeout failure takes precedence.
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		t.Fatalf("helper timed out before locking (stderr=%q)", stderr.String())
+		t.Fatalf("helper exceeded timeout before locking (stderr=%q)", stderr.String())
 	}
 	return cmd, stdin
 }
@@ -362,11 +506,13 @@ func TestFileLockerMultiProcessContention(t *testing.T) {
 	// Verify exclusive lock held by another process blocks both exclusive and shared locks.
 	cmd, stdin := startLockHelper(t, dir, "crossproc", "exclusive")
 	if _, err := locker.Acquire(ctx, "crossproc", 60*time.Millisecond); !errors.Is(err, ErrTimeout) {
+		// Ignore cleanup errors because the contention failure takes precedence.
 		_ = stdin.Close()
 		_ = cmd.Wait()
 		t.Fatalf("expected ErrTimeout for exclusive lock against helper, got %v", err)
 	}
 	if _, err := locker.AcquireShared(ctx, "crossproc", 60*time.Millisecond); !errors.Is(err, ErrTimeout) {
+		// Ignore cleanup errors because the contention failure takes precedence.
 		_ = stdin.Close()
 		_ = cmd.Wait()
 		t.Fatalf("expected ErrTimeout for shared lock against exclusive helper, got %v", err)
@@ -387,15 +533,61 @@ func TestFileLockerMultiProcessContention(t *testing.T) {
 		t.Fatalf("release after helper failed: %v", err)
 	}
 
+	// Verify parent blocks on Acquire while helper holds exclusive lock, then acquires when helper releases.
+	cmdWait, stdinWait := startLockHelper(t, dir, "crossproc_wait", "exclusive")
+	type acquireResult struct {
+		rel ReleaseFunc
+		err error
+	}
+	parentCh := make(chan acquireResult, 1)
+	go func() {
+		pRel, pErr := locker.Acquire(ctx, "crossproc_wait", 5*time.Second)
+		parentCh <- acquireResult{rel: pRel, err: pErr}
+	}()
+
+	select {
+	case res := <-parentCh:
+		if res.rel != nil {
+			// Ignore cleanup error before failing the test.
+			_ = res.rel()
+		}
+		// Ignore cleanup errors before failing the test.
+		_ = stdinWait.Close()
+		_ = cmdWait.Wait()
+		t.Fatalf("parent acquired lock before helper released: err=%v", res.err)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	if err := stdinWait.Close(); err != nil {
+		t.Fatalf("close waiting helper stdin: %v", err)
+	}
+	if err := cmdWait.Wait(); err != nil {
+		t.Fatalf("waiting helper process failed: %v", err)
+	}
+
+	select {
+	case res := <-parentCh:
+		if res.err != nil {
+			t.Fatalf("parent blocking acquire failed after helper exit: %v", res.err)
+		}
+		if err := res.rel(); err != nil {
+			t.Fatalf("release parent lock failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("parent blocking acquire did not complete after helper release")
+	}
+
 	// Verify shared lock held by another process permits shared lock but blocks exclusive lock.
 	cmd2, stdin2 := startLockHelper(t, dir, "crossproc_sh", "shared")
 	shRel, err := locker.AcquireShared(ctx, "crossproc_sh", time.Second)
 	if err != nil {
+		// Ignore cleanup errors because the acquire failure takes precedence.
 		_ = stdin2.Close()
 		_ = cmd2.Wait()
 		t.Fatalf("shared acquire alongside shared helper failed: %v", err)
 	}
 	if _, err := locker.Acquire(ctx, "crossproc_sh", 60*time.Millisecond); !errors.Is(err, ErrTimeout) {
+		// Ignore cleanup errors because the contention failure takes precedence.
 		_ = shRel()
 		_ = stdin2.Close()
 		_ = cmd2.Wait()

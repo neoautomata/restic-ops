@@ -4,13 +4,32 @@ package lock
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"syscall"
 )
 
-// openLockFile opens or creates path with O_NOFOLLOW to reject symlinks.
+// openLockFile opens or creates a regular lock file without following symbolic links.
 func openLockFile(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("lock file %q must not be a symbolic link: %w", path, err)
+		}
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		// Ignore close error because the stat error takes precedence.
+		_ = f.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		// Ignore close error because the non-regular file error takes precedence.
+		_ = f.Close()
+		return nil, fmt.Errorf("lock file %q is not a regular file", path)
+	}
+	return f, nil
 }
 
 func tryLockFile(f *os.File, exclusive bool) (bool, error) {

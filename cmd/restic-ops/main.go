@@ -15,6 +15,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/neoautomata/restic-ops/examples"
@@ -33,13 +35,115 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
+type onceStringFlag struct {
+	name        string
+	value       string
+	set         bool
+	rejectEmpty bool
+}
+
+func (f *onceStringFlag) String() string { return f.value }
+
+func (f *onceStringFlag) Set(val string) error {
+	if f.set {
+		return fmt.Errorf("pass --%s only once", f.name)
+	}
+	if f.rejectEmpty && strings.TrimSpace(val) == "" {
+		return fmt.Errorf("--%s must not be empty", f.name)
+	}
+	f.value = val
+	f.set = true
+	return nil
+}
+
+type onceIntFlag struct {
+	name  string
+	value int
+	set   bool
+}
+
+func (f *onceIntFlag) String() string { return strconv.Itoa(f.value) }
+
+func (f *onceIntFlag) Set(val string) error {
+	if f.set {
+		return fmt.Errorf("pass --%s only once", f.name)
+	}
+	n, err := strconv.Atoi(val)
+	if err != nil {
+		return fmt.Errorf("parse --%s: %w", f.name, err)
+	}
+	f.value = n
+	f.set = true
+	return nil
+}
+
+type onceBoolFlag struct {
+	name  string
+	value bool
+	set   bool
+}
+
+func (f *onceBoolFlag) String() string   { return strconv.FormatBool(f.value) }
+func (f *onceBoolFlag) IsBoolFlag() bool { return true }
+
+func (f *onceBoolFlag) Set(val string) error {
+	if f.set {
+		return fmt.Errorf("pass --%s only once", f.name)
+	}
+	b, err := strconv.ParseBool(val)
+	if err != nil {
+		return fmt.Errorf("parse --%s: %w", f.name, err)
+	}
+	f.value = b
+	f.set = true
+	return nil
+}
+
+type stringListFlag struct {
+	name   string
+	values []string
+}
+
+func (s *stringListFlag) String() string { return strings.Join(s.values, ",") }
+func (s *stringListFlag) Set(val string) error {
+	if strings.TrimSpace(val) == "" {
+		return fmt.Errorf("--%s must not be empty", s.name)
+	}
+	s.values = append(s.values, val)
+	return nil
+}
+
+func writeErrf(w io.Writer, format string, args ...any) {
+	if w == nil {
+		return
+	}
+	// Diagnostic stderr writes are best-effort because no recovery path exists when stderr fails.
+	_, _ = fmt.Fprintf(w, format, args...)
+}
+
+func writeStdout(stdout, stderr io.Writer, text string) bool {
+	if _, err := io.WriteString(stdout, text); err != nil {
+		writeErrf(stderr, "ERROR: write output: %v\n", err)
+		return false
+	}
+	return true
+}
+
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	globalFlags := flag.NewFlagSet("restic-ops", flag.ContinueOnError)
 	globalFlags.SetOutput(stderr)
 
-	configPath := globalFlags.String("config", config.DefaultConfigPath(), "Path to config.toml")
-	showVersion := globalFlags.Bool("version", false, "Print restic-ops version and exit")
-	quiet := globalFlags.Bool("quiet", false, "Disable console output mirroring while keeping log files and remote logs")
+	configFlag := &onceStringFlag{
+		name:        "config",
+		value:       config.DefaultConfigPath(),
+		rejectEmpty: true,
+	}
+	versionFlag := &onceBoolFlag{name: "version"}
+	quietFlag := &onceBoolFlag{name: "quiet"}
+
+	globalFlags.Var(configFlag, "config", "Path to config.toml")
+	globalFlags.Var(versionFlag, "version", "Print restic-ops version and exit")
+	globalFlags.Var(quietFlag, "quiet", "Disable console output mirroring while keeping log files and remote logs")
 	globalFlags.Usage = func() {
 		printUsage(stderr)
 	}
@@ -51,8 +155,18 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	if *showVersion {
-		_, _ = fmt.Fprintf(stdout, "restic-ops %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
+	if versionFlag.value {
+		if configFlag.set || quietFlag.set {
+			writeErrf(stderr, "ERROR: Do not combine --version with --config or --quiet.\n")
+			return 2
+		}
+		if globalFlags.NArg() > 0 {
+			writeErrf(stderr, "ERROR: --version does not accept arguments: %s\n", strings.Join(globalFlags.Args(), " "))
+			return 2
+		}
+		if !writeStdout(stdout, stderr, fmt.Sprintf("restic-ops %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)) {
+			return 1
+		}
 		return 0
 	}
 
@@ -62,6 +176,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	configPath := configFlag.value
+	quiet := quietFlag.value
 	subcmd := rest[0]
 	subArgs := rest[1:]
 
@@ -70,7 +186,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if _, code, ok := parseSubcommandFlags("help", "Usage: restic-ops help", subArgs, nil, false, stderr); !ok {
 			return code
 		}
-		printUsage(stdout)
+		if !writeStdout(stdout, stderr, usageText()) {
+			return 1
+		}
 		return 0
 
 	case "init-config":
@@ -80,32 +198,32 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if _, code, ok := parseSubcommandFlags("validate", "Usage: restic-ops validate", subArgs, nil, false, stderr); !ok {
 			return code
 		}
-		cfg, err := config.Load(*configPath)
+		cfg, err := config.Load(configPath)
 		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			writeErrf(stderr, "ERROR: %v\n", err)
 			return 1
 		}
 		return runValidate(cfg, stdout, stderr)
 
 	case "inspect":
-		return runInspectCommand(*configPath, subArgs, stdout, stderr)
+		return runInspectCommand(configPath, subArgs, stdout, stderr)
 
 	case "backup":
-		var profile string
+		profileFlag := &onceStringFlag{name: "profile", rejectEmpty: true}
 		if _, code, ok := parseSubcommandFlags("backup", "Usage: restic-ops backup [--profile <name>]", subArgs, func(fs *flag.FlagSet) {
-			fs.StringVar(&profile, "profile", "", "Named backup profile from [backup.profiles.<name>]")
+			fs.Var(profileFlag, "profile", "Named backup profile from [backup.profiles.<name>]")
 		}, false, stderr); !ok {
 			return code
 		}
-		return runWithService(*configPath, *quiet, stdout, stderr, func(ctx context.Context, svc *ops.Service) (int, error) {
-			return svc.Backup(ctx, profile)
+		return runWithService(configPath, quiet, stdout, stderr, func(ctx context.Context, svc *ops.Service) (int, error) {
+			return svc.Backup(ctx, profileFlag.value)
 		})
 
 	case "daily":
 		if _, code, ok := parseSubcommandFlags("daily", "Usage: restic-ops daily", subArgs, nil, false, stderr); !ok {
 			return code
 		}
-		return runWithService(*configPath, *quiet, stdout, stderr, func(ctx context.Context, svc *ops.Service) (int, error) {
+		return runWithService(configPath, quiet, stdout, stderr, func(ctx context.Context, svc *ops.Service) (int, error) {
 			return svc.Daily(ctx)
 		})
 
@@ -113,29 +231,29 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if _, code, ok := parseSubcommandFlags("forget", "Usage: restic-ops forget", subArgs, nil, false, stderr); !ok {
 			return code
 		}
-		return runWithService(*configPath, *quiet, stdout, stderr, func(ctx context.Context, svc *ops.Service) (int, error) {
+		return runWithService(configPath, quiet, stdout, stderr, func(ctx context.Context, svc *ops.Service) (int, error) {
 			return svc.Forget(ctx)
 		})
 
 	case "check":
-		return runCheckCommand(*configPath, *quiet, subArgs, stdout, stderr)
+		return runCheckCommand(configPath, quiet, subArgs, stdout, stderr)
 
 	case "mirror":
-		var target string
+		targetFlag := &onceStringFlag{name: "target", rejectEmpty: true}
 		if _, code, ok := parseSubcommandFlags("mirror", "Usage: restic-ops mirror [--target <name>]", subArgs, func(fs *flag.FlagSet) {
-			fs.StringVar(&target, "target", "", "Run only one named mirror target")
+			fs.Var(targetFlag, "target", "Run only one named mirror target")
 		}, false, stderr); !ok {
 			return code
 		}
-		return runWithService(*configPath, *quiet, stdout, stderr, func(ctx context.Context, svc *ops.Service) (int, error) {
-			return svc.Mirror(ctx, target)
+		return runWithService(configPath, quiet, stdout, stderr, func(ctx context.Context, svc *ops.Service) (int, error) {
+			return svc.Mirror(ctx, targetFlag.value)
 		})
 
 	case "export-metrics":
 		if _, code, ok := parseSubcommandFlags("export-metrics", "Usage: restic-ops export-metrics", subArgs, nil, false, stderr); !ok {
 			return code
 		}
-		return runWithService(*configPath, *quiet, stdout, stderr, func(ctx context.Context, svc *ops.Service) (int, error) {
+		return runWithService(configPath, quiet, stdout, stderr, func(ctx context.Context, svc *ops.Service) (int, error) {
 			return svc.ExportMetrics(ctx)
 		})
 
@@ -143,7 +261,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if _, code, ok := parseSubcommandFlags("unlock-stale", "Usage: restic-ops unlock-stale", subArgs, nil, false, stderr); !ok {
 			return code
 		}
-		return runWithService(*configPath, *quiet, stdout, stderr, func(ctx context.Context, svc *ops.Service) (int, error) {
+		return runWithService(configPath, quiet, stdout, stderr, func(ctx context.Context, svc *ops.Service) (int, error) {
 			return svc.UnlockStale(ctx)
 		})
 
@@ -151,7 +269,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if _, code, ok := parseSubcommandFlags("self-update", "Usage: restic-ops self-update", subArgs, nil, false, stderr); !ok {
 			return code
 		}
-		return runWithService(*configPath, *quiet, stdout, stderr, func(ctx context.Context, svc *ops.Service) (int, error) {
+		return runWithService(configPath, quiet, stdout, stderr, func(ctx context.Context, svc *ops.Service) (int, error) {
 			return svc.SelfUpdate(ctx)
 		})
 
@@ -159,12 +277,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if len(subArgs) > 0 && subArgs[0] == "--" {
 			subArgs = subArgs[1:]
 		}
-		return runWithService(*configPath, *quiet, stdout, stderr, func(ctx context.Context, svc *ops.Service) (int, error) {
+		return runWithService(configPath, quiet, stdout, stderr, func(ctx context.Context, svc *ops.Service) (int, error) {
 			return svc.ResticPassthrough(ctx, subArgs, stdin, stdout, stderr)
 		})
 
 	default:
-		_, _ = fmt.Fprintf(stderr, "ERROR: unknown subcommand %q\n\n", subcmd)
+		writeErrf(stderr, "ERROR: unknown subcommand %q\n\n", subcmd)
 		printUsage(stderr)
 		return 2
 	}
@@ -184,13 +302,13 @@ func parseSubcommandFlags(
 		configure(fs)
 	}
 	fs.Usage = func() {
-		_, _ = fmt.Fprintln(stderr, usage)
+		writeErrf(stderr, "%s\n", usage)
 		hasFlags := false
 		fs.VisitAll(func(*flag.Flag) {
 			hasFlags = true
 		})
 		if hasFlags {
-			_, _ = fmt.Fprintln(stderr, "\nFlags:")
+			writeErrf(stderr, "\nFlags:\n")
 			fs.PrintDefaults()
 		}
 	}
@@ -202,11 +320,52 @@ func parseSubcommandFlags(
 		return nil, 2, false
 	}
 	if !allowPositional && fs.NArg() > 0 {
-		_, _ = fmt.Fprintf(stderr, "ERROR: %s does not accept positional arguments: %s\n", name, strings.Join(fs.Args(), " "))
+		writeErrf(stderr, "ERROR: %s does not accept positional arguments: %s\n", name, strings.Join(fs.Args(), " "))
 		fs.Usage()
 		return nil, 2, false
 	}
 	return fs.Args(), 0, true
+}
+
+func notifyShutdownContext(parent context.Context) (context.Context, func(), func() os.Signal) {
+	ctx, cancel := context.WithCancel(parent)
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, shutdownSignals()...)
+
+	var (
+		mu       sync.Mutex
+		received os.Signal
+	)
+	done := make(chan struct{})
+
+	go func() {
+		select {
+		case sig := <-ch:
+			// Stop signal capture immediately so a second signal ends the process through the OS default handler.
+			signal.Stop(ch)
+			mu.Lock()
+			received = sig
+			mu.Unlock()
+			cancel()
+		case <-done:
+		case <-ctx.Done():
+		}
+	}()
+
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			signal.Stop(ch)
+			close(done)
+			cancel()
+		})
+	}
+	getSignal := func() os.Signal {
+		mu.Lock()
+		defer mu.Unlock()
+		return received
+	}
+	return ctx, stop, getSignal
 }
 
 func runWithService(
@@ -217,38 +376,54 @@ func runWithService(
 ) int {
 	cfg, err := config.Load(configPath)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		writeErrf(stderr, "ERROR: %v\n", err)
 		return 1
 	}
+	return runWithLoadedService(cfg, quiet, stdout, stderr, action)
+}
 
-	ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals()...)
+func runWithLoadedService(
+	cfg *config.Config,
+	quiet bool,
+	stdout, stderr io.Writer,
+	action func(ctx context.Context, svc *ops.Service) (int, error),
+) int {
+	ctx, stop, getSignal := notifyShutdownContext(context.Background())
 	defer stop()
 
 	svc, err := buildService(cfg, quiet, stdout, stderr)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "ERROR: initialize service: %v\n", err)
+		writeErrf(stderr, "ERROR: initialize service: %v\n", err)
 		return 1
 	}
 
 	code, err := action(ctx, svc)
-	return finish(code, err, stderr)
+	return finish(code, err, getSignal(), stderr)
 }
 
 func runInitConfig(args []string, stdout, stderr io.Writer) int {
-	var (
-		tmpl       string
-		detectHost bool
-		configDir  string
-		outPath    string
-	)
+	tmplFlag := &onceStringFlag{name: "template", value: "auto", rejectEmpty: true}
+	detectFlag := &onceBoolFlag{name: "detect"}
+	configDirFlag := &onceStringFlag{name: "config-dir", rejectEmpty: true}
+	outFlag := &onceStringFlag{name: "output", rejectEmpty: true}
+
 	usage := "Usage: restic-ops init-config [--template <name>] [--detect] [--config-dir <dir>] [--output <path>]"
 	if _, code, ok := parseSubcommandFlags("init-config", usage, args, func(fs *flag.FlagSet) {
-		fs.StringVar(&tmpl, "template", "auto", fmt.Sprintf("Starter template (auto, %s)", strings.Join(examples.TemplateNames(), ", ")))
-		fs.BoolVar(&detectHost, "detect", false, "Detect template and non-empty directories on this host")
-		fs.StringVar(&configDir, "config-dir", "", "Override the configuration directory inside the generated template")
-		fs.StringVar(&outPath, "output", "", "Write template to this file instead of stdout")
+		fs.Var(tmplFlag, "template", fmt.Sprintf("Starter template (auto, %s)", strings.Join(examples.TemplateNames(), ", ")))
+		fs.Var(detectFlag, "detect", "Detect template and non-empty directories on this host")
+		fs.Var(configDirFlag, "config-dir", "Override the configuration directory inside the generated template")
+		fs.Var(outFlag, "output", "Write template to this file instead of stdout")
 	}, false, stderr); !ok {
 		return code
+	}
+
+	tmpl := tmplFlag.value
+	detectHost := detectFlag.value
+	configDir := configDirFlag.value
+	outPath := outFlag.value
+	if outFlag.set && strings.TrimSpace(outPath) == "-" {
+		writeErrf(stderr, "ERROR: --output cannot be \"-\". Omit --output to write to stdout.\n")
+		return 2
 	}
 
 	var data []byte
@@ -272,13 +447,13 @@ func runInitConfig(args []string, stdout, stderr io.Writer) int {
 		data, err = examples.Template(tmpl)
 	}
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		writeErrf(stderr, "ERROR: %v\n", err)
 		return 2
 	}
 
-	if outPath == "" {
+	if !outFlag.set {
 		if _, err := stdout.Write(data); err != nil {
-			_, _ = fmt.Fprintf(stderr, "ERROR: write output: %v\n", err)
+			writeErrf(stderr, "ERROR: write output: %v\n", err)
 			return 1
 		}
 		return 0
@@ -286,24 +461,33 @@ func runInitConfig(args []string, stdout, stderr io.Writer) int {
 
 	if err := writeFileExclusive(outPath, data, 0o640); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			_, _ = fmt.Fprintf(stderr, "ERROR: file %q already exists\n", outPath)
+			writeErrf(stderr, "ERROR: file %q already exists\n", outPath)
 			return 1
 		}
-		_, _ = fmt.Fprintf(stderr, "ERROR: write %q: %v\n", outPath, err)
+		writeErrf(stderr, "ERROR: write %q: %v\n", outPath, err)
 		return 1
 	}
 
+	var b strings.Builder
 	if detectedRes != nil {
 		selected := detectedRes.Template
 		if tmpl != "" && tmpl != "auto" {
 			selected = tmpl
 		}
-		_, _ = fmt.Fprintf(stdout, "Detected template: %s (%s)\n", selected, detectedRes.Reason)
-		_, _ = fmt.Fprintf(stdout, "Auto-populated %d existing backup targets\n", len(detectedRes.ExistingTargets))
+		fmt.Fprintf(&b, "Detected template: %s (%s)\n", selected, detectedRes.Reason)
+		fmt.Fprintf(&b, "Auto-populated %d existing backup targets\n", len(detectedRes.ExistingTargets))
 	}
-	_, _ = fmt.Fprintf(stdout, "Wrote starter config to %s\n", outPath)
-	_, _ = fmt.Fprintf(stdout, "IMPORTANT: Review and edit %s before scheduling backups.\n", outPath)
+	fmt.Fprintf(&b, "Wrote starter config to %s\n", outPath)
+	fmt.Fprintf(&b, "IMPORTANT: Review and edit %s before scheduling backups.\n", outPath)
+	if !writeStdout(stdout, stderr, b.String()) {
+		return 1
+	}
 	return 0
+}
+
+type syncWriteCloser interface {
+	io.WriteCloser
+	Sync() error
 }
 
 func writeFileExclusive(path string, data []byte, perm os.FileMode) error {
@@ -311,24 +495,72 @@ func writeFileExclusive(path string, data []byte, perm os.FileMode) error {
 	if err != nil {
 		return err
 	}
+	return writeAndSyncFile(f, path, data, os.Remove)
+}
+
+func writeAndSyncFile(f syncWriteCloser, path string, data []byte, remove func(string) error) error {
+	removeIncomplete := func() error {
+		if err := remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove incomplete file %q: %w", path, err)
+		}
+		return nil
+	}
 	if _, err := f.Write(data); err != nil {
+		// Close before removing the file because the write error already takes precedence.
 		_ = f.Close()
-		_ = os.Remove(path)
-		return err
+		return errors.Join(err, removeIncomplete())
+	}
+	if err := f.Sync(); err != nil {
+		// Close before removing the file because the sync error already takes precedence.
+		_ = f.Close()
+		return errors.Join(err, removeIncomplete())
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(path)
-		return err
+		return errors.Join(err, removeIncomplete())
 	}
 	return nil
 }
 
 func runValidate(cfg *config.Config, stdout, stderr io.Writer) int {
+	return runValidateForOS(cfg, runtime.GOOS, stdout, stderr)
+}
+
+func runValidateForOS(cfg *config.Config, goos string, stdout, stderr io.Writer) int {
 	var errs []error
 
+	// Validate dropin_dir permissions even when callers invoke runValidate directly.
 	if dir := strings.TrimSpace(cfg.Runtime.DropInDir); dir != "" {
 		if err := config.CheckDropInDirPerm(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
+		}
+	}
+
+	profileNames := sortedProfileNames(cfg.Backup.Profiles)
+	if goos == "windows" {
+		if cfg.Maintenance.Chown.Enabled {
+			errs = append(errs, errors.New("maintenance.chown cannot run on Windows"))
+		}
+		if cfg.Backup.PostChown.Enabled {
+			errs = append(errs, errors.New("backup.post_chown cannot run on Windows"))
+		}
+		for _, name := range profileNames {
+			if cfg.Backup.Profiles[name].PostChown.Enabled {
+				errs = append(errs, fmt.Errorf("backup.profiles.%s.post_chown cannot run on Windows", name))
+			}
+		}
+	}
+
+	for _, p := range cfg.Backup.ExcludeFiles {
+		if err := checkExcludeFile("backup.exclude_files", p); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for _, name := range profileNames {
+		label := fmt.Sprintf("backup.profiles.%s.exclude_files", name)
+		for _, p := range cfg.Backup.Profiles[name].ExcludeFiles {
+			if err := checkExcludeFile(label, p); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 
@@ -428,60 +660,85 @@ func runValidate(cfg *config.Config, stdout, stderr io.Writer) int {
 	}
 
 	if cfg.Maintenance.StaleLocks.ExclusiveMaxAge.Duration < resticMinUnlockAge {
-		_, _ = fmt.Fprintf(stderr, "WARNING: maintenance.stale_locks.exclusive_max_age (%s) is under 30m. Restic unlock only removes locks 30m or older.\n",
+		writeErrf(stderr, "WARNING: maintenance.stale_locks.exclusive_max_age (%s) is under 30m. Restic unlock only removes locks 30m or older.\n",
 			cfg.Maintenance.StaleLocks.ExclusiveMaxAge.Duration)
 	}
 	if cfg.Maintenance.StaleLocks.SharedMaxAge.Duration < resticMinUnlockAge {
-		_, _ = fmt.Fprintf(stderr, "WARNING: maintenance.stale_locks.shared_max_age (%s) is under 30m. Restic unlock only removes locks 30m or older.\n",
+		writeErrf(stderr, "WARNING: maintenance.stale_locks.shared_max_age (%s) is under 30m. Restic unlock only removes locks 30m or older.\n",
 			cfg.Maintenance.StaleLocks.SharedMaxAge.Duration)
 	}
 
 	if len(errs) > 0 {
 		for _, err := range errs {
-			_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			writeErrf(stderr, "ERROR: %v\n", err)
 		}
 		return 1
 	}
 
-	_, _ = fmt.Fprintf(stdout, "Configuration is valid (host=%s, log_dir=%s, lock_dir=%s, auto_update=%t)\n",
+	summary := fmt.Sprintf("Configuration is valid (host=%s, log_dir=%s, lock_dir=%s, auto_update=%t)\n",
 		cfg.Runtime.Hostname, cfg.Runtime.LogDir, cfg.Runtime.LockDir, cfg.Repository.AutoUpdate)
+	if !writeStdout(stdout, stderr, summary) {
+		return 1
+	}
 	return 0
 }
 
-type stringListFlag []string
+func sortedProfileNames(profiles map[string]config.BackupProfile) []string {
+	names := make([]string, 0, len(profiles))
+	for name := range profiles {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
 
-func (s *stringListFlag) String() string { return strings.Join(*s, ",") }
-func (s *stringListFlag) Set(val string) error {
-	*s = append(*s, val)
+func checkExcludeFile(label, path string) error {
+	if strings.TrimSpace(path) == "" {
+		return fmt.Errorf("%s contains an empty path", label)
+	}
+	// Open with O_NONBLOCK so a FIFO does not block before Stat rejects it.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("%s %q: %w", label, path, err)
+	}
+	info, statErr := f.Stat()
+	closeErr := f.Close()
+	if statErr != nil {
+		return fmt.Errorf("%s %q: %w", label, path, statErr)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s %q must be a regular file", label, path)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("%s %q: %w", label, path, closeErr)
+	}
 	return nil
 }
 
 func runInspectCommand(configPath string, args []string, stdout, stderr io.Writer) int {
-	var (
-		profile     string
-		asJSON      bool
-		wantTargets stringListFlag
-		wantHooks   stringListFlag
-		wantDropIns stringListFlag
-	)
+	profileFlag := &onceStringFlag{name: "profile", rejectEmpty: true}
+	jsonFlag := &onceBoolFlag{name: "json"}
+	hasTargets := stringListFlag{name: "has-target"}
+	hasHooks := stringListFlag{name: "has-hook"}
+	hasDropIns := stringListFlag{name: "has-dropin"}
 	usage := "Usage: restic-ops inspect [--profile <name>] [--json] [--has-target <path>] [--has-hook <name>] [--has-dropin <file>]"
 	if _, code, ok := parseSubcommandFlags("inspect", usage, args, func(fs *flag.FlagSet) {
-		fs.StringVar(&profile, "profile", "", "Inspect a named backup profile instead of default")
-		fs.BoolVar(&asJSON, "json", false, "Print machine-readable JSON output")
-		fs.Var(&wantTargets, "has-target", "Check whether a backup target path is configured (repeatable)")
-		fs.Var(&wantHooks, "has-hook", "Check whether a hook name is installed (repeatable)")
-		fs.Var(&wantDropIns, "has-dropin", "Check whether a conf.d drop-in filename is loaded (repeatable)")
+		fs.Var(profileFlag, "profile", "Inspect a named backup profile instead of default")
+		fs.Var(jsonFlag, "json", "Print machine-readable JSON output")
+		fs.Var(&hasTargets, "has-target", "Check whether a backup target path is configured (repeatable)")
+		fs.Var(&hasHooks, "has-hook", "Check whether a hook name is installed (repeatable)")
+		fs.Var(&hasDropIns, "has-dropin", "Check whether a conf.d drop-in filename is loaded (repeatable)")
 	}, false, stderr); !ok {
 		return code
 	}
 
 	cfg, err := config.Load(configPath)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		writeErrf(stderr, "ERROR: %v\n", err)
 		return 1
 	}
 
-	return runInspect(cfg, profile, asJSON, wantTargets, wantHooks, wantDropIns, stdout, stderr)
+	return runInspect(cfg, profileFlag.value, jsonFlag.value, hasTargets.values, hasHooks.values, hasDropIns.values, stdout, stderr)
 }
 
 func runInspect(
@@ -493,7 +750,7 @@ func runInspect(
 ) int {
 	report, err := cfg.BuildInspectReport(profile)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		writeErrf(stderr, "ERROR: %v\n", err)
 		return 1
 	}
 
@@ -516,47 +773,53 @@ func runInspect(
 		}
 		if len(missing) > 0 {
 			for _, m := range missing {
-				_, _ = fmt.Fprintf(stderr, "MISSING: %s\n", m)
+				writeErrf(stderr, "MISSING: %s\n", m)
 			}
 			return 1
 		}
 		if asJSON {
 			if err := writeJSON(stdout, report); err != nil {
-				_, _ = fmt.Fprintf(stderr, "ERROR: encode JSON: %v\n", err)
+				writeErrf(stderr, "ERROR: encode JSON: %v\n", err)
 				return 1
 			}
 		} else {
-			_, _ = fmt.Fprintln(stdout, "OK: all requested targets, hooks, and drop-ins are installed")
+			if !writeStdout(stdout, stderr, "OK: all requested targets, hooks, and drop-ins are installed\n") {
+				return 1
+			}
 		}
 		return 0
 	}
 
 	if asJSON {
 		if err := writeJSON(stdout, report); err != nil {
-			_, _ = fmt.Fprintf(stderr, "ERROR: encode JSON: %v\n", err)
+			writeErrf(stderr, "ERROR: encode JSON: %v\n", err)
 			return 1
 		}
 		return 0
 	}
 
-	_, _ = fmt.Fprintf(stdout, "Host: %s\nProfile: %s\nRun hooks: %t\nDrop-in directory: %s (%d loaded)\n",
+	var b strings.Builder
+	fmt.Fprintf(&b, "Host: %s\nProfile: %s\nRun hooks: %t\nDrop-in directory: %s (%d loaded)\n",
 		report.Hostname, report.Profile, report.RunHooks, report.DropInDir, len(report.DropIns))
-	_, _ = fmt.Fprintln(stdout, "\nTargets:")
+	b.WriteString("\nTargets:\n")
 	for _, t := range report.Targets {
-		_, _ = fmt.Fprintf(stdout, "  - %s\n", t)
+		fmt.Fprintf(&b, "  - %s\n", t)
 	}
-	_, _ = fmt.Fprintln(stdout, "\nHooks:")
+	b.WriteString("\nHooks:\n")
 	if len(report.Hooks) == 0 {
-		_, _ = fmt.Fprintln(stdout, "  (none)")
+		b.WriteString("  (none)\n")
 	}
 	for _, h := range report.Hooks {
-		_, _ = fmt.Fprintf(stdout, "  - %s (type=%s, phase=%s, source=%s)\n", h.Name, h.Type, h.Phase, h.Source)
+		fmt.Fprintf(&b, "  - %s (type=%s, phase=%s, source=%s)\n", h.Name, h.Type, h.Phase, h.Source)
 	}
 	if len(report.DropIns) > 0 {
-		_, _ = fmt.Fprintln(stdout, "\nLoaded drop-ins:")
+		b.WriteString("\nLoaded drop-ins:\n")
 		for _, di := range report.DropIns {
-			_, _ = fmt.Fprintf(stdout, "  - %s\n", di.Name)
+			fmt.Fprintf(&b, "  - %s\n", di.Name)
 		}
+	}
+	if !writeStdout(stdout, stderr, b.String()) {
+		return 1
 	}
 	return 0
 }
@@ -567,60 +830,80 @@ func writeJSON(w io.Writer, value any) error {
 	return enc.Encode(value)
 }
 
-func runCheckCommand(configPath string, quiet bool, args []string, stdout, stderr io.Writer) int {
-	var (
-		subsetStr string
-		shardsStr string
-		countFlag int
-		countSet  bool
-	)
-	usage := "Usage: restic-ops check [--subset N/M | --shards 1,3,5 [--count M]] [-- extra restic args...]"
-	fs := flag.NewFlagSet("check", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	fs.StringVar(&subsetStr, "subset", "", "Single shard in N/M format (for example, 3/7)")
-	fs.StringVar(&shardsStr, "shards", "", "Comma-separated shard numbers to check in order (for example, 1,3,5)")
-	fs.IntVar(&countFlag, "count", 0, "Total shard count for --shards or default check (defaults to maintenance.check.subset_count)")
-	fs.Usage = func() {
-		_, _ = fmt.Fprintln(stderr, usage)
-		_, _ = fmt.Fprintln(stderr, "\nFlags:")
-		fs.PrintDefaults()
-	}
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
+func splitArgsAtDoubleDash(args []string) (flagArgs, extraArgs []string) {
+	for i, arg := range args {
+		if arg == "--" {
+			return args[:i], args[i+1:]
 		}
-		return 2
 	}
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "count" {
-			countSet = true
-		}
-	})
+	return args, nil
+}
 
-	if countFlag < 0 {
-		_, _ = fmt.Fprintf(stderr, "ERROR: --count must not be negative (got %d)\n", countFlag)
+func parseSubset(raw string) (int, int, error) {
+	parts := strings.Split(raw, "/")
+	if len(parts) != 2 {
+		return 0, 0, fmt.Errorf("invalid --subset %q (expected N/M)", raw)
+	}
+	n, err1 := strconv.Atoi(parts[0])
+	m, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil || n < 1 || m < 1 || n > m {
+		return 0, 0, fmt.Errorf("invalid --subset %q", raw)
+	}
+	return n, m, nil
+}
+
+func parseShardList(raw string) ([]int, error) {
+	parts := strings.Split(raw, ",")
+	shards := make([]int, 0, len(parts))
+	seen := make(map[int]struct{}, len(parts))
+	for _, part := range parts {
+		n, err := strconv.Atoi(strings.TrimSpace(part))
+		if err != nil || n < 1 {
+			return nil, fmt.Errorf("invalid shard number %q", part)
+		}
+		if _, dup := seen[n]; dup {
+			return nil, fmt.Errorf("duplicate shard %d", n)
+		}
+		seen[n] = struct{}{}
+		shards = append(shards, n)
+	}
+	return shards, nil
+}
+
+func runCheckCommand(configPath string, quiet bool, args []string, stdout, stderr io.Writer) int {
+	flagArgs, extra := splitArgsAtDoubleDash(args)
+
+	subsetFlag := &onceStringFlag{name: "subset", rejectEmpty: true}
+	shardsFlag := &onceStringFlag{name: "shards", rejectEmpty: true}
+	countFlag := &onceIntFlag{name: "count"}
+
+	usage := "Usage: restic-ops check [--subset N/M | --shards 1,3,5 [--count M] | --count M] [-- extra restic args...]"
+	if _, code, ok := parseSubcommandFlags("check", usage, flagArgs, func(fs *flag.FlagSet) {
+		fs.Var(subsetFlag, "subset", "Single shard in N/M format (for example, 3/7)")
+		fs.Var(shardsFlag, "shards", "Comma-separated shard numbers to check in order (for example, 1,3,5)")
+		fs.Var(countFlag, "count", "Total shard count for --shards or default check (defaults to maintenance.check.subset_count)")
+	}, false, stderr); !ok {
+		return code
+	}
+
+	if countFlag.set && countFlag.value < 1 {
+		writeErrf(stderr, "ERROR: --count must be at least 1 (got %d)\n", countFlag.value)
 		return 2
 	}
-	if subsetStr != "" && shardsStr != "" {
-		_, _ = fmt.Fprintln(stderr, "ERROR: use either --subset or --shards, not both")
+	if subsetFlag.set && shardsFlag.set {
+		writeErrf(stderr, "ERROR: Use either --subset or --shards, not both.\n")
 		return 2
 	}
-	if subsetStr != "" && countSet {
-		_, _ = fmt.Fprintln(stderr, "ERROR: do not combine --subset with --count")
+	if subsetFlag.set && countFlag.set {
+		writeErrf(stderr, "ERROR: Do not combine --subset with --count.\n")
 		return 2
 	}
 
 	var subsetNum, subsetCount int
-	if subsetStr != "" {
-		parts := strings.Split(subsetStr, "/")
-		if len(parts) != 2 {
-			_, _ = fmt.Fprintf(stderr, "ERROR: invalid --subset %q (expected N/M)\n", subsetStr)
-			return 2
-		}
-		n, err1 := strconv.Atoi(parts[0])
-		m, err2 := strconv.Atoi(parts[1])
-		if err1 != nil || err2 != nil || n < 1 || m < 1 || n > m {
-			_, _ = fmt.Fprintf(stderr, "ERROR: invalid --subset %q\n", subsetStr)
+	if subsetFlag.set {
+		n, m, err := parseSubset(subsetFlag.value)
+		if err != nil {
+			writeErrf(stderr, "ERROR: %v\n", err)
 			return 2
 		}
 		subsetNum = n
@@ -628,57 +911,43 @@ func runCheckCommand(configPath string, quiet bool, args []string, stdout, stder
 	}
 
 	var shards []int
-	if shardsStr != "" {
-		for _, raw := range strings.Split(shardsStr, ",") {
-			n, err := strconv.Atoi(strings.TrimSpace(raw))
-			if err != nil || n < 1 {
-				_, _ = fmt.Fprintf(stderr, "ERROR: invalid shard number %q\n", raw)
-				return 2
-			}
-			shards = append(shards, n)
+	if shardsFlag.set {
+		parsed, err := parseShardList(shardsFlag.value)
+		if err != nil {
+			writeErrf(stderr, "ERROR: %v\n", err)
+			return 2
 		}
+		shards = parsed
 	}
-
-	extra := fs.Args()
 
 	cfg, err := config.Load(configPath)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		writeErrf(stderr, "ERROR: %v\n", err)
 		return 1
 	}
 
 	if len(shards) > 0 {
-		effectiveCount := countFlag
-		if effectiveCount <= 0 {
+		effectiveCount := countFlag.value
+		if !countFlag.set {
 			effectiveCount = cfg.Maintenance.Check.SubsetCount
 		}
 		for _, shard := range shards {
 			if shard < 1 || shard > effectiveCount {
-				_, _ = fmt.Fprintf(stderr, "ERROR: shard %d exceeds subset count %d\n", shard, effectiveCount)
+				writeErrf(stderr, "ERROR: shard %d exceeds subset count %d\n", shard, effectiveCount)
 				return 2
 			}
 		}
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals()...)
-	defer stop()
-
-	svc, err := buildService(cfg, quiet, stdout, stderr)
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "ERROR: initialize service: %v\n", err)
-		return 1
-	}
-
-	if subsetStr != "" {
-		code, err := svc.Check(ctx, subsetNum, subsetCount, extra)
-		return finish(code, err, stderr)
-	}
-	if len(shards) > 0 {
-		code, err := svc.CheckShards(ctx, shards, countFlag, extra)
-		return finish(code, err, stderr)
-	}
-	code, err := svc.Check(ctx, 0, countFlag, extra)
-	return finish(code, err, stderr)
+	return runWithLoadedService(cfg, quiet, stdout, stderr, func(ctx context.Context, svc *ops.Service) (int, error) {
+		if subsetFlag.set {
+			return svc.Check(ctx, subsetNum, subsetCount, extra)
+		}
+		if len(shards) > 0 {
+			return svc.CheckShards(ctx, shards, countFlag.value, extra)
+		}
+		return svc.Check(ctx, 0, countFlag.value, extra)
+	})
 }
 
 func buildService(cfg *config.Config, quiet bool, stdout, stderr io.Writer) (*ops.Service, error) {
@@ -723,7 +992,7 @@ func buildService(cfg *config.Config, quiet bool, stdout, stderr io.Writer) (*op
 			cfg.Telemetry.Logs.FlushInterval.Duration,
 			func(err error) {
 				if consoleErr != nil {
-					_, _ = fmt.Fprintf(consoleErr, "[logs] shipping error: %v\n", err)
+					writeErrf(consoleErr, "[logs] shipping error: %v\n", err)
 				}
 			},
 		)
@@ -742,18 +1011,23 @@ func buildService(cfg *config.Config, quiet bool, stdout, stderr io.Writer) (*op
 	}), nil
 }
 
-func finish(code int, err error, stderr io.Writer) int {
+func finish(code int, err error, sig os.Signal, stderr io.Writer) int {
 	if err != nil && code == 0 {
 		code = 1
 	}
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		writeErrf(stderr, "ERROR: %v\n", err)
+	}
+	if sig != nil && (code == 0 || code == 1) {
+		if sigCode, ok := signalExitCode(sig); ok {
+			return sigCode
+		}
 	}
 	return code
 }
 
-func printUsage(w io.Writer) {
-	_, _ = fmt.Fprintf(w, `Usage: restic-ops [global flags] <subcommand> [subcommand flags]
+func usageText() string {
+	return fmt.Sprintf(`Usage: restic-ops [global flags] <subcommand> [subcommand flags]
 
 Global flags:
   --config <path>   Path to config.toml (default: %s)
@@ -761,18 +1035,35 @@ Global flags:
   --version         Print version and exit
 
 Subcommands:
-  backup [--profile <name>]              Run pre-hooks, restic backup, post-hooks, and optional chown
-  daily                                  Run backup, forget with chown, then parallel check and mirrors
-  forget                                 Run restic forget and optional chown
-  check [--subset N/M | --shards 1,3,5]  Run sharded restic check (defaults to rotating daily shard)
-  mirror [--target <name>]               Run all enabled mirrors in parallel, or one named mirror
-  export-metrics                         Push latest snapshot timestamps and lock count to metrics
-  unlock-stale                           Inspect repository locks and unlock stale locks
-  self-update                            Run restic self-update and report the updated version
-  restic -- [args...]                    Run interactive restic commands with configured credentials
-  inspect [--has-target|--has-hook|...]  List or check installed targets, hooks, and conf.d drop-ins
-  validate                               Check configuration syntax, secret files, CA certificates, and binaries
-  init-config [--template <name>]        Print or write an embedded starter config.toml
-  help                                   Print this usage summary
+  backup [--profile <name>]
+      Run pre-hooks, restic backup, post-hooks, and optional chown
+  daily
+      Run backup, forget with chown, and parallel check and mirrors
+  forget
+      Run restic forget and optional chown
+  check [--subset N/M | --shards 1,3,5 [--count M] | --count M] [-- extra restic args...]
+      Run sharded restic check (defaults to rotating daily shard)
+  mirror [--target <name>]
+      Run all enabled mirrors in parallel, or run one named mirror
+  export-metrics
+      Push latest snapshot timestamps and lock count to metrics
+  unlock-stale
+      Inspect repository locks and unlock stale locks
+  self-update
+      Run restic self-update and report the updated version
+  restic -- [args...]
+      Run interactive restic commands with configured credentials
+  inspect [--profile <name>] [--json] [--has-target <path>] [--has-hook <name>] [--has-dropin <file>]
+      List or check installed targets, hooks, and conf.d drop-ins
+  validate
+      Validate configuration, secret files, CA certificates, exclude files, and binaries
+  init-config [--template <name>] [--detect] [--config-dir <dir>] [--output <path>]
+      Print or write an embedded starter config.toml
+  help
+      Print this usage summary
 `, config.DefaultConfigPath())
+}
+
+func printUsage(w io.Writer) {
+	writeErrf(w, "%s", usageText())
 }

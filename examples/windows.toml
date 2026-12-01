@@ -1,4 +1,4 @@
-# Windows client configuration for restic-ops.
+# Client configuration for Windows hosts.
 # Save this file at C:\restic\config.toml.
 # Restrict C:\restic\secrets\ ACLs to SYSTEM and Administrators with install.ps1.
 
@@ -40,7 +40,7 @@ flush_interval = "2s"
 
 [backup]
 one_file_system = false
-# Enable VSS when running as NT AUTHORITY\SYSTEM to read locked files.
+# Enable VSS when you run as NT AUTHORITY\SYSTEM to read locked files.
 use_vss = true
 # Skip directories that contain a CACHEDIR.TAG file.
 exclude_caches = true

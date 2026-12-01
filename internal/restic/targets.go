@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 // TargetIssue describes a missing, unreadable, unmatched, empty, or unsupported backup target.
@@ -52,8 +53,9 @@ func resolveTargetCandidates(raw string) (candidates []string, empty bool, issue
 	return []string{trimmed}, false, "", nil
 }
 
-// InspectTargets expands globs and checks each target for existence, type, and content.
+// InspectTargets expands globs and checks that each target exists, is readable, and has a valid type.
 // It returns usable targets in validTargets and records problems in issues.
+// Empty files and empty directories appear in both validTargets and issues.
 func InspectTargets(targets []string) (validTargets []string, issues []TargetIssue) {
 	seen := make(map[string]bool)
 
@@ -107,6 +109,15 @@ func InspectTargets(targets []string) (validTargets []string, issues []TargetIss
 				continue
 			}
 
+			if readErr := checkReadableFile(cleaned); readErr != nil {
+				if errors.Is(readErr, os.ErrNotExist) {
+					issues = append(issues, TargetIssue{Target: cleaned, Reason: "does not exist"})
+				} else {
+					issues = append(issues, TargetIssue{Target: cleaned, Reason: fmt.Sprintf("cannot read file: %v", readErr)})
+				}
+				continue
+			}
+
 			if info.Size() == 0 {
 				issues = append(issues, TargetIssue{Target: cleaned, Reason: "file is empty"})
 			}
@@ -117,12 +128,26 @@ func InspectTargets(targets []string) (validTargets []string, issues []TargetIss
 	return validTargets, issues
 }
 
+func checkReadableFile(path string) error {
+	// Pass O_NONBLOCK so a regular file replaced by a FIFO does not block.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	// Ignore close errors on a read-only probe handle.
+	_ = f.Close()
+	return nil
+}
+
 func isDirEmpty(dir string) (bool, error) {
 	f, err := os.Open(dir)
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = f.Close() }()
+	defer func() {
+		// Ignore close errors on a read-only directory handle.
+		_ = f.Close()
+	}()
 
 	entries, err := f.Readdirnames(1)
 	if err != nil {

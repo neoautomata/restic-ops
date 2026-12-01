@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -48,6 +49,7 @@ type VictoriaLogsClient struct {
 	flushInterval time.Duration
 	queueSize     int
 	closeTimeout  time.Duration
+	onErrorMu     sync.Mutex
 	onError       func(error)
 }
 
@@ -58,7 +60,7 @@ func NewVictoriaLogsClient(endpoint, hostname string, httpClient *http.Client, b
 		return nil, err
 	}
 	if httpClient == nil {
-		return nil, errors.New("http client must not be nil")
+		return nil, errors.New("HTTP client must not be nil")
 	}
 	if batchSize <= 0 {
 		batchSize = defaultLogsBatchSize
@@ -115,6 +117,15 @@ func (c *VictoriaLogsClient) shutdownTimeout() time.Duration {
 	return t
 }
 
+func (c *VictoriaLogsClient) reportError(err error) {
+	if err == nil || c.onError == nil {
+		return
+	}
+	c.onErrorMu.Lock()
+	defer c.onErrorMu.Unlock()
+	c.onError(err)
+}
+
 type logRecord struct {
 	Time      string `json:"_time"`
 	Host      string `json:"host"`
@@ -153,21 +164,34 @@ func (w *logStreamWriter) Write(p []byte) (int, error) {
 	}
 
 	reportDrop := false
+	var encodeErrs []error
 	remaining := p
 	for len(remaining) > 0 {
 		nl := bytes.IndexByte(remaining, '\n')
 		if nl >= 0 {
-			if w.appendPartialChunksLocked(remaining[:nl]) {
+			dropped, err := w.appendPartialChunksLocked(remaining[:nl])
+			if dropped {
 				reportDrop = true
 			}
-			if w.flushPartialLineLocked() {
+			if err != nil {
+				encodeErrs = append(encodeErrs, err)
+			}
+			dropped, err = w.flushPartialLineLocked()
+			if dropped {
 				reportDrop = true
+			}
+			if err != nil {
+				encodeErrs = append(encodeErrs, err)
 			}
 			remaining = remaining[nl+1:]
 			continue
 		}
-		if w.appendPartialChunksLocked(remaining) {
+		dropped, err := w.appendPartialChunksLocked(remaining)
+		if dropped {
 			reportDrop = true
+		}
+		if err != nil {
+			encodeErrs = append(encodeErrs, err)
 		}
 		remaining = nil
 	}
@@ -175,6 +199,9 @@ func (w *logStreamWriter) Write(p []byte) (int, error) {
 
 	if reportDrop {
 		w.reportError(errors.New("logs queue is full: dropped log batch"))
+	}
+	for _, err := range encodeErrs {
+		w.reportError(err)
 	}
 	return len(p), nil
 }
@@ -188,10 +215,14 @@ func (w *logStreamWriter) Close() error {
 		stopCancel := context.AfterFunc(shutdownCtx, w.cancelBase)
 		defer stopCancel()
 
+		var encodeErr error
 		w.mu.Lock()
 		w.closed = true
 		if rem := strings.TrimRight(w.partial.String(), "\r\n"); rem != "" {
-			if encoded, err := w.encodeLine(rem); err == nil {
+			encoded, err := w.encodeLine(rem)
+			if err != nil {
+				encodeErr = fmt.Errorf("encode log line: %w", err)
+			} else {
 				w.batch = append(w.batch, encoded)
 			}
 		}
@@ -203,46 +234,92 @@ func (w *logStreamWriter) Close() error {
 		close(w.queue)
 		w.mu.Unlock()
 
+		if encodeErr != nil {
+			w.reportError(encodeErr)
+		}
+
 		<-w.stopped
-		w.closeErr = w.drainErr
+		w.closeErr = errors.Join(encodeErr, w.drainErr)
 	})
 	return w.closeErr
 }
 
-func (w *logStreamWriter) appendPartialChunksLocked(data []byte) bool {
+func (w *logStreamWriter) appendPartialChunksLocked(data []byte) (bool, error) {
 	reportDrop := false
+	var firstErr error
 	for len(data) > 0 {
 		space := maxLineBytes - w.partial.Len()
 		if len(data) < space {
 			w.partial.Write(data)
-			return reportDrop
+			return reportDrop, firstErr
 		}
 		w.partial.Write(data[:space])
 		data = data[space:]
-		if w.flushPartialLineLocked() {
+
+		buf := w.partial.Bytes()
+		split := utf8SplitPoint(buf)
+		var carry []byte
+		if split < len(buf) {
+			carry = append([]byte(nil), buf[split:]...)
+			w.partial.Truncate(split)
+		}
+
+		dropped, err := w.flushPartialLineLocked()
+		if dropped {
 			reportDrop = true
 		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if len(carry) > 0 {
+			w.partial.Write(carry)
+		}
 	}
-	return reportDrop
+	return reportDrop, firstErr
 }
 
-func (w *logStreamWriter) flushPartialLineLocked() bool {
+// utf8SplitPoint returns the largest split index up to len(b) that keeps a trailing UTF-8 rune intact.
+func utf8SplitPoint(b []byte) int {
+	n := len(b)
+	if n == 0 {
+		return 0
+	}
+	// An incomplete trailing UTF-8 rune has 1 to 3 bytes.
+	minIdx := n - utf8.UTFMax + 1
+	if minIdx < 0 {
+		minIdx = 0
+	}
+	for i := n - 1; i >= minIdx; i-- {
+		if utf8.RuneStart(b[i]) {
+			if utf8.FullRune(b[i:]) {
+				return n
+			}
+			if i > 0 {
+				return i
+			}
+			return n
+		}
+	}
+	return n
+}
+
+func (w *logStreamWriter) flushPartialLineLocked() (bool, error) {
 	line := strings.TrimRight(w.partial.String(), "\r")
 	w.partial.Reset()
 	if line == "" {
-		return false
+		return false, nil
 	}
 	encoded, err := w.encodeLine(line)
 	if err != nil {
-		return false
+		return false, fmt.Errorf("encode log line: %w", err)
 	}
 	w.batch = append(w.batch, encoded)
 	if len(w.batch) < w.client.batchSize {
-		return false
+		return false, nil
 	}
 	chunk := w.batch
 	w.batch = nil
-	return w.enqueueLocked(chunk)
+	return w.enqueueLocked(chunk), nil
 }
 
 func (w *logStreamWriter) enqueueLocked(chunk [][]byte) bool {
@@ -298,7 +375,7 @@ func (w *logStreamWriter) runLoop() {
 
 				for _, fb := range finals {
 					if err := w.baseCtx.Err(); err != nil {
-						drainErrs = append(drainErrs, fmt.Errorf("drain logs timed out: %w", err))
+						drainErrs = append(drainErrs, fmt.Errorf("log drain exceeded timeout: %w", err))
 						break
 					}
 					if err := w.postBatch(fb); err != nil {
@@ -309,7 +386,7 @@ func (w *logStreamWriter) runLoop() {
 				return
 			}
 			if err := w.baseCtx.Err(); err != nil {
-				drainErrs = append(drainErrs, fmt.Errorf("drain logs timed out: %w", err))
+				drainErrs = append(drainErrs, fmt.Errorf("log drain exceeded timeout: %w", err))
 				w.drainErr = errors.Join(drainErrs...)
 				return
 			}
@@ -338,9 +415,7 @@ func (w *logStreamWriter) encodeLine(line string) ([]byte, error) {
 }
 
 func (w *logStreamWriter) reportError(err error) {
-	if err != nil && w.client.onError != nil {
-		w.client.onError(err)
-	}
+	w.client.reportError(err)
 }
 
 func (w *logStreamWriter) postBatch(lines [][]byte) error {
@@ -363,12 +438,17 @@ func (w *logStreamWriter) postBatch(lines [][]byte) error {
 	if err != nil {
 		return fmt.Errorf("post logs batch: %w", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		// Ignore close error after reading or draining the response body.
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Ignore read error because the HTTP status error takes precedence.
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return fmt.Errorf("logs endpoint returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
+	// Ignore drain error because the server already accepted the log batch with 2xx status.
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseDrainBytes))
 	return nil
 }

@@ -3,10 +3,11 @@ set -euo pipefail
 
 # Install restic-ops on Linux hosts.
 # This script checks prerequisites, builds a static binary, and creates restricted directories.
-# It also generates a starter configuration when absent and installs optional systemd timers.
+# It generates a starter configuration when absent and installs optional systemd timers.
 
 PREFIX="/usr/local/bin"
 CONFIG_DIR="/etc/restic"
+CONFIG_FILE="${CONFIG_DIR}/config.toml"
 LOG_DIR="/var/log/restic"
 LOCK_DIR="/run/lock/restic-ops"
 TEMPLATE="auto"
@@ -14,7 +15,13 @@ INSTALL_SYSTEMD=""
 SYSTEMD_CLIENT=0
 SYSTEMD_SERVER=0
 SKIP_BUILD=0
+PREFIX_SET=0
+CONFIG_DIR_SET=0
+TEMPLATE_SET=0
 DEFERRED_TIMERS=()
+STAGING_DIR=""
+INFLIGHT_TMP_FILE=""
+SCRIPT_DIR="$(CDPATH="" cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
   cat <<'EOF'
@@ -23,7 +30,7 @@ Usage: ./install.sh [options]
 Options:
   --prefix <dir>          Binary directory (default: /usr/local/bin)
   --config-dir <dir>      Configuration directory (default: /etc/restic)
-  --template <name>       Starter template: auto, client, windows, proxmox, services, server (default: auto)
+  --template <name>       Starter template: auto, client, proxmox, services, server (default: auto)
   --systemd-client        Install and enable daily client backup timer
   --systemd-server        Install and enable server timers (daily, optional nas, export-metrics, unlock-stale)
   --skip-build            Install prebuilt ./restic-ops instead of building with Go
@@ -61,8 +68,8 @@ validate_path_arg() {
     echo "ERROR: Option ${opt} must not contain whitespace or control characters." >&2
     exit 2
   fi
-  if [[ "${val}" == *%* || "${val}" == *\"* || "${val}" == *\'* || "${val}" == *\\* ]]; then
-    echo "ERROR: Option ${opt} must not contain %, quotes, or backslashes." >&2
+  if [[ "${val}" == *%* || "${val}" == *'$'* || "${val}" == *\"* || "${val}" == *\'* || "${val}" == *\\* ]]; then
+    echo "ERROR: Option ${opt} must not contain %, $, quotes, or backslashes." >&2
     exit 2
   fi
   if [[ "/${val}/" == */../* || "/${val}/" == */./* ]]; then
@@ -79,90 +86,96 @@ strip_trailing_slash() {
   printf '%s' "${p}"
 }
 
-reject_symlink() {
-  local target="$1"
+reject_symlink_ancestors() {
+  local path
+  path="$(strip_trailing_slash "$1")"
+  if [[ -z "${path}" || "${path}" != /* ]]; then
+    echo "ERROR: Path ${path} must start with /." >&2
+    exit 1
+  fi
+
+  local parent="${path%/*}"
+  if [[ -z "${parent}" ]]; then
+    return 0
+  fi
+
+  local cur=""
+  local seg
+  local IFS="/"
+  local -a parts=()
+  read -r -a parts <<< "${parent#/}"
+  if [[ "${#parts[@]}" -eq 0 ]]; then
+    return 0
+  fi
+
+  for seg in "${parts[@]}"; do
+    if [[ -z "${seg}" ]]; then
+      continue
+    fi
+    cur="${cur}/${seg}"
+    if [[ -L "${cur}" ]]; then
+      echo "ERROR: Ancestor path ${cur} must not be a symlink." >&2
+      exit 1
+    fi
+    if [[ -e "${cur}" && ! -d "${cur}" ]]; then
+      echo "ERROR: Ancestor path ${cur} must be a directory." >&2
+      exit 1
+    fi
+    if [[ ! -e "${cur}" ]]; then
+      break
+    fi
+  done
+}
+
+reject_unsafe_file_dest() {
+  local target
+  target="$(strip_trailing_slash "$1")"
+  reject_symlink_ancestors "${target}"
   if [[ -L "${target}" ]]; then
     echo "ERROR: Path ${target} must not be a symlink." >&2
     exit 1
   fi
-}
-
-while [[ "$#" -gt 0 ]]; do
-  case "$1" in
-    --prefix)
-      require_option_value "$1" "$#" "${2-}"
-      PREFIX="$2"
-      shift 2
-      ;;
-    --config-dir)
-      require_option_value "$1" "$#" "${2-}"
-      CONFIG_DIR="$2"
-      shift 2
-      ;;
-    --template)
-      require_option_value "$1" "$#" "${2-}"
-      TEMPLATE="$2"
-      shift 2
-      ;;
-    --systemd-client)
-      SYSTEMD_CLIENT=1
-      INSTALL_SYSTEMD="client"
-      shift
-      ;;
-    --systemd-server)
-      SYSTEMD_SERVER=1
-      INSTALL_SYSTEMD="server"
-      shift
-      ;;
-    --skip-build)
-      SKIP_BUILD=1
-      shift
-      ;;
-    -h|--help)
-      usage
-      exit 0
-      ;;
-    *)
-      echo "ERROR: Unknown option: $1" >&2
-      usage >&2
-      exit 2
-      ;;
-  esac
-done
-
-if [[ "${SYSTEMD_CLIENT}" -eq 1 && "${SYSTEMD_SERVER}" -eq 1 ]]; then
-  echo "ERROR: Use either --systemd-client or --systemd-server, not both." >&2
-  exit 2
-fi
-
-case "${TEMPLATE}" in
-  auto|client|windows|proxmox|services|server)
-    ;;
-  *)
-    echo "ERROR: Invalid template: ${TEMPLATE}. Use auto, client, windows, proxmox, services, or server." >&2
-    exit 2
-    ;;
-esac
-
-validate_path_arg "--prefix" "${PREFIX}"
-validate_path_arg "--config-dir" "${CONFIG_DIR}"
-PREFIX="$(strip_trailing_slash "${PREFIX}")"
-CONFIG_DIR="$(strip_trailing_slash "${CONFIG_DIR}")"
-
-if [[ "${EUID}" -ne 0 ]]; then
-  echo "ERROR: Run this installer as root." >&2
-  exit 1
-fi
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
-STAGING_DIR=""
-cleanup_staging() {
-  if [[ -n "${STAGING_DIR}" && -d "${STAGING_DIR}" ]]; then
-    rm -rf "${STAGING_DIR}"
+  if [[ -d "${target}" ]]; then
+    echo "ERROR: Path ${target} must not be a directory." >&2
+    exit 1
+  fi
+  if [[ -e "${target}" && ! -f "${target}" ]]; then
+    echo "ERROR: Path ${target} must be a regular file." >&2
+    exit 1
   fi
 }
-trap cleanup_staging EXIT
+
+reject_unsafe_dir_dest() {
+  local target
+  target="$(strip_trailing_slash "$1")"
+  reject_symlink_ancestors "${target}"
+  if [[ -L "${target}" ]]; then
+    echo "ERROR: Path ${target} must not be a symlink." >&2
+    exit 1
+  fi
+  if [[ -e "${target}" && ! -d "${target}" ]]; then
+    echo "ERROR: Path ${target} must be a directory." >&2
+    exit 1
+  fi
+}
+
+cleanup_staging() {
+  if [[ -n "${INFLIGHT_TMP_FILE}" ]]; then
+    rm -f -- "${INFLIGHT_TMP_FILE}"
+    INFLIGHT_TMP_FILE=""
+  fi
+  if [[ -n "${STAGING_DIR}" && -d "${STAGING_DIR}" ]]; then
+    rm -rf -- "${STAGING_DIR}"
+    STAGING_DIR=""
+  fi
+}
+
+setup_traps() {
+  trap cleanup_staging EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+}
 
 ensure_staging_dir() {
   if [[ -z "${STAGING_DIR}" ]]; then
@@ -170,127 +183,206 @@ ensure_staging_dir() {
   fi
 }
 
-# Add /usr/local/go/bin when Go is installed outside the root PATH.
-if [[ "${SKIP_BUILD}" -eq 0 ]]; then
-  if ! command -v go >/dev/null 2>&1 && [[ -x "/usr/local/go/bin/go" ]]; then
-    PATH="/usr/local/go/bin:${PATH}"
-    export PATH
-  fi
-  if ! command -v go >/dev/null 2>&1; then
-    echo "ERROR: Go compiler is not in PATH. Install Go or pass --skip-build." >&2
+check_go_version() {
+  local gomod="${1:-${SCRIPT_DIR}/go.mod}"
+  local have_raw="${2-}"
+
+  if [[ ! -f "${gomod}" ]]; then
+    echo "ERROR: Cannot read Go version directive from ${gomod}." >&2
     exit 1
   fi
-fi
 
-if ! command -v restic >/dev/null 2>&1; then
-  echo "WARNING: restic is not in PATH. Install restic before you run backups." >&2
-fi
+  local want_maj=""
+  local want_min=""
+  local want_pat="0"
+  local line
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    if [[ "${line}" =~ ^go[[:space:]]+([0-9]+)\.([0-9]+)(\.([0-9]+))?([[:space:]]|$) ]]; then
+      want_maj="${BASH_REMATCH[1]}"
+      want_min="${BASH_REMATCH[2]}"
+      want_pat="${BASH_REMATCH[4]:-0}"
+      break
+    fi
+  done < "${gomod}"
 
-for opt_tool in sqlite3 rclone mc podman qm; do
-  if command -v "${opt_tool}" >/dev/null 2>&1; then
-    echo "Found optional tool: ${opt_tool} ($(command -v "${opt_tool}"))"
-  fi
-done
-
-if [[ "${SKIP_BUILD}" -eq 0 ]]; then
-  ensure_staging_dir
-  BUILD_BIN="${STAGING_DIR}/restic-ops"
-  echo "Building static restic-ops binary..."
-  (
-    cd "${SCRIPT_DIR}"
-    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "${BUILD_BIN}" ./cmd/restic-ops
-  )
-else
-  BUILD_BIN="${SCRIPT_DIR}/restic-ops"
-  if [[ ! -f "${BUILD_BIN}" || ! -x "${BUILD_BIN}" ]]; then
-    echo "ERROR: The prebuilt binary does not exist at ${BUILD_BIN}." >&2
+  if [[ -z "${want_maj}" ]]; then
+    echo "ERROR: Cannot read Go version directive from ${gomod}." >&2
     exit 1
   fi
-fi
 
-echo "Installing binary to ${PREFIX}/restic-ops..."
-reject_symlink "${PREFIX}/restic-ops"
-install -d -m 0755 "${PREFIX}"
-install -m 0755 "${BUILD_BIN}" "${PREFIX}/restic-ops"
-chown 0:0 "${PREFIX}/restic-ops"
+  local want_str="${want_maj}.${want_min}.${want_pat}"
 
-echo "Preparing directories (${CONFIG_DIR}, ${CONFIG_DIR}/conf.d, ${CONFIG_DIR}/secrets, ${LOG_DIR}, ${LOCK_DIR})..."
-for managed_dir in "${CONFIG_DIR}" "${CONFIG_DIR}/conf.d" "${CONFIG_DIR}/secrets" "${LOG_DIR}" "${LOCK_DIR}"; do
-  reject_symlink "${managed_dir}"
-done
-
-# Allow standard users to read config.toml and conf.d for `restic-ops inspect`.
-# Restrict secrets to root only (0700).
-install -d -m 0755 "${CONFIG_DIR}"
-install -d -m 0755 "${CONFIG_DIR}/conf.d"
-install -d -m 0700 "${CONFIG_DIR}/secrets"
-install -d -m 0750 "${LOG_DIR}"
-install -d -m 0750 "${LOCK_DIR}"
-
-# Enforce root ownership and permissions on every run so pre-existing paths remain restricted.
-chown 0:0 "${CONFIG_DIR}" "${CONFIG_DIR}/conf.d" "${CONFIG_DIR}/secrets" "${LOG_DIR}" "${LOCK_DIR}"
-chmod 0755 "${CONFIG_DIR}" "${CONFIG_DIR}/conf.d"
-chmod 0700 "${CONFIG_DIR}/secrets"
-chmod 0750 "${LOG_DIR}" "${LOCK_DIR}"
-
-CONFIG_FILE="${CONFIG_DIR}/config.toml"
-reject_symlink "${CONFIG_FILE}"
-if [[ ! -f "${CONFIG_FILE}" ]]; then
-  echo "Generating starter configuration at ${CONFIG_FILE} (template=${TEMPLATE})..."
-  "${PREFIX}/restic-ops" init-config --detect --template "${TEMPLATE}" --config-dir "${CONFIG_DIR}" --output "${CONFIG_FILE}"
-  chown 0:0 "${CONFIG_FILE}"
-  chmod 0644 "${CONFIG_FILE}"
-else
-  echo "Keeping existing configuration at ${CONFIG_FILE}."
-fi
-
-# Create empty 0600 secret files when absent and enforce root ownership and mode 0600.
-for sec in repo repo_pass access_key secret_key; do
-  sec_path="${CONFIG_DIR}/secrets/${sec}"
-  reject_symlink "${sec_path}"
-  if [[ ! -f "${sec_path}" ]]; then
-    install -m 0600 /dev/null "${sec_path}"
-    chown 0:0 "${sec_path}"
-    echo "Created empty secret file: ${sec_path} (mode 0600)"
-  else
-    chown 0:0 "${sec_path}"
-    chmod 0600 "${sec_path}"
+  if [[ -z "${have_raw}" ]]; then
+    if ! have_raw="$(go env GOVERSION 2>/dev/null)"; then
+      echo "ERROR: Cannot read installed Go version from go env GOVERSION." >&2
+      exit 1
+    fi
   fi
-done
+  have_raw="${have_raw%$'\r'}"
+
+  if [[ ! "${have_raw}" =~ ^go([0-9]+)\.([0-9]+)(\.([0-9]+))?([^[:space:]]*) ]]; then
+    echo "ERROR: Cannot parse installed Go version: ${have_raw}." >&2
+    exit 1
+  fi
+
+  local have_maj="${BASH_REMATCH[1]}"
+  local have_min="${BASH_REMATCH[2]}"
+  local have_pat="${BASH_REMATCH[4]:-0}"
+  local have_suffix="${BASH_REMATCH[5]:-}"
+  local have_prerelease=0
+  if [[ "${have_suffix}" =~ ^(alpha|beta|rc) ]]; then
+    have_prerelease=1
+  fi
+
+  local ok=0
+  if (( 10#${have_maj} > 10#${want_maj} )); then
+    ok=1
+  elif (( 10#${have_maj} == 10#${want_maj} )); then
+    if (( 10#${have_min} > 10#${want_min} )); then
+      ok=1
+    elif (( 10#${have_min} == 10#${want_min} )); then
+      if (( 10#${have_pat} > 10#${want_pat} )); then
+        ok=1
+      elif (( 10#${have_pat} == 10#${want_pat} && have_prerelease == 0 )); then
+        ok=1
+      fi
+    fi
+  fi
+
+  if [[ "${ok}" -ne 1 ]]; then
+    echo "ERROR: Installed Go ${have_raw} does not meet Go ${want_str} in ${gomod}." >&2
+    exit 1
+  fi
+}
+
+atomic_install_file() {
+  local src="$1"
+  local dst
+  dst="$(strip_trailing_slash "$2")"
+  local mode="$3"
+  local tmp=""
+
+  reject_unsafe_file_dest "${dst}"
+
+  tmp="$(mktemp "${dst}.tmp.XXXXXX")"
+  INFLIGHT_TMP_FILE="${tmp}"
+
+  if ! cp -- "${src}" "${tmp}"; then
+    rm -f -- "${tmp}"
+    INFLIGHT_TMP_FILE=""
+    return 1
+  fi
+  if [[ "$(id -u)" -eq 0 ]]; then
+    if ! chown 0:0 -- "${tmp}"; then
+      rm -f -- "${tmp}"
+      INFLIGHT_TMP_FILE=""
+      return 1
+    fi
+  fi
+  if ! chmod "${mode}" -- "${tmp}"; then
+    rm -f -- "${tmp}"
+    INFLIGHT_TMP_FILE=""
+    return 1
+  fi
+  if ! mv -fT -- "${tmp}" "${dst}"; then
+    rm -f -- "${tmp}"
+    INFLIGHT_TMP_FILE=""
+    return 1
+  fi
+  INFLIGHT_TMP_FILE=""
+}
+
+ensure_secret_file() {
+  local sec_path
+  sec_path="$(strip_trailing_slash "$1")"
+  reject_unsafe_file_dest "${sec_path}"
+
+  if [[ -f "${sec_path}" ]]; then
+    if [[ "$(id -u)" -eq 0 ]]; then
+      chown 0:0 -- "${sec_path}"
+    fi
+    chmod 0600 -- "${sec_path}"
+    return 0
+  fi
+
+  local tmp=""
+  tmp="$(mktemp "${sec_path}.tmp.XXXXXX")"
+  INFLIGHT_TMP_FILE="${tmp}"
+
+  if [[ "$(id -u)" -eq 0 ]]; then
+    if ! chown 0:0 -- "${tmp}"; then
+      rm -f -- "${tmp}"
+      INFLIGHT_TMP_FILE=""
+      return 1
+    fi
+  fi
+  if ! chmod 0600 -- "${tmp}"; then
+    rm -f -- "${tmp}"
+    INFLIGHT_TMP_FILE=""
+    return 1
+  fi
+
+  # Link atomically so concurrent creation never overwrites an existing secret.
+  if ln -- "${tmp}" "${sec_path}" 2>/dev/null; then
+    rm -f -- "${tmp}"
+    INFLIGHT_TMP_FILE=""
+    echo "Created empty secret file: ${sec_path} (mode 0600)."
+    return 0
+  fi
+
+  if [[ ! -e "${sec_path}" && ! -L "${sec_path}" ]]; then
+    if mv -nT -- "${tmp}" "${sec_path}" && [[ ! -e "${tmp}" ]]; then
+      INFLIGHT_TMP_FILE=""
+      echo "Created empty secret file: ${sec_path} (mode 0600)."
+      return 0
+    fi
+  fi
+
+  rm -f -- "${tmp}"
+  INFLIGHT_TMP_FILE=""
+  reject_unsafe_file_dest "${sec_path}"
+  if [[ -f "${sec_path}" ]]; then
+    if [[ "$(id -u)" -eq 0 ]]; then
+      chown 0:0 -- "${sec_path}"
+    fi
+    chmod 0600 -- "${sec_path}"
+    return 0
+  fi
+  echo "ERROR: Cannot create secret file ${sec_path}." >&2
+  return 1
+}
 
 install_tmpfiles_entry() {
   local tmpfiles_dir="/etc/tmpfiles.d"
   local tmpfiles_conf="${tmpfiles_dir}/restic-ops.conf"
 
-  if [[ ! -d "${tmpfiles_dir}" && -z "${INSTALL_SYSTEMD}" ]]; then
+  if [[ ! -d "${tmpfiles_dir}" && ! -L "${tmpfiles_dir}" && -z "${INSTALL_SYSTEMD}" ]]; then
     return 0
   fi
 
-  reject_symlink "${tmpfiles_dir}"
-  reject_symlink "${tmpfiles_conf}"
+  reject_unsafe_dir_dest "${tmpfiles_dir}"
+  reject_unsafe_file_dest "${tmpfiles_conf}"
   install -d -m 0755 "${tmpfiles_dir}"
 
   ensure_staging_dir
   local tmp_conf="${STAGING_DIR}/restic-ops.conf"
   printf 'd %s 0750 root root -\n' "${LOCK_DIR}" > "${tmp_conf}"
-  install -m 0644 "${tmp_conf}" "${tmpfiles_conf}"
-  chown 0:0 "${tmpfiles_conf}"
+  atomic_install_file "${tmp_conf}" "${tmpfiles_conf}" 0644
 
   if command -v systemd-tmpfiles >/dev/null 2>&1; then
     systemd-tmpfiles --create "${tmpfiles_conf}"
   fi
 }
 
-install_tmpfiles_entry
-
 render_systemd_unit() {
   local src="$1"
   local dst="$2"
   local tmp_unit
 
-  reject_symlink "${dst}"
+  reject_unsafe_file_dest "${dst}"
   ensure_staging_dir
-  tmp_unit="${STAGING_DIR}/$(basename "${dst}")"
+  tmp_unit="${STAGING_DIR}/$(basename -- "${dst}")"
   OLD_BIN="/usr/local/bin/restic-ops" \
   NEW_BIN="${PREFIX}/restic-ops" \
   OLD_CFG="/etc/restic/config.toml" \
@@ -312,8 +404,7 @@ render_systemd_unit() {
       print $0
     }
   ' "${src}" > "${tmp_unit}"
-  install -m 0644 "${tmp_unit}" "${dst}"
-  chown 0:0 "${dst}"
+  atomic_install_file "${tmp_unit}" "${dst}" 0644
 }
 
 install_systemd_units() {
@@ -325,6 +416,8 @@ install_systemd_units() {
     echo "ERROR: PATH does not contain systemctl. Install cron or anacron jobs manually." >&2
     exit 1
   fi
+
+  reject_unsafe_dir_dest "${unit_dir}"
 
   local units=()
   local timers=()
@@ -353,7 +446,7 @@ install_systemd_units() {
     elif [[ "${inspect_err}" == *"unknown backup profile"* ]]; then
       echo "Skipping restic-ops-backup-nas.timer because config.toml does not define profile \"nas\"."
     else
-      echo "ERROR: restic-ops inspect failed for profile \"nas\": ${inspect_err}" >&2
+      echo "ERROR: restic-ops inspect failed for profile \"nas\": ${inspect_err}." >&2
       exit 1
     fi
   fi
@@ -371,13 +464,13 @@ install_systemd_units() {
     for t in "${timers[@]}"; do
       systemctl enable --now "${t}"
     done
-    echo "Enabled and started systemd timers: ${timers[*]}"
+    echo "Enabled and started systemd timers: ${timers[*]}."
   else
     for t in "${timers[@]}"; do
       systemctl enable "${t}"
     done
     DEFERRED_TIMERS=("${timers[@]}")
-    echo "Enabled systemd timers without starting them because validation failed: ${timers[*]}"
+    echo "Enabled systemd timers without starting them because validation failed: ${timers[*]}."
     if [[ -n "${validate_out}" ]]; then
       echo "Validation output:"
       printf '%s\n' "${validate_out}"
@@ -385,11 +478,203 @@ install_systemd_units() {
   fi
 }
 
-if [[ -n "${INSTALL_SYSTEMD}" ]]; then
-  install_systemd_units "${INSTALL_SYSTEMD}"
-fi
+parse_args() {
+  PREFIX="/usr/local/bin"
+  CONFIG_DIR="/etc/restic"
+  TEMPLATE="auto"
+  INSTALL_SYSTEMD=""
+  SYSTEMD_CLIENT=0
+  SYSTEMD_SERVER=0
+  SKIP_BUILD=0
+  PREFIX_SET=0
+  CONFIG_DIR_SET=0
+  TEMPLATE_SET=0
+  DEFERRED_TIMERS=()
 
-cat <<EOF
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      --prefix)
+        if [[ "${PREFIX_SET}" -ne 0 ]]; then
+          echo "ERROR: Pass --prefix only once." >&2
+          usage >&2
+          exit 2
+        fi
+        require_option_value "$1" "$#" "${2-}"
+        PREFIX="$2"
+        PREFIX_SET=1
+        shift 2
+        ;;
+      --config-dir)
+        if [[ "${CONFIG_DIR_SET}" -ne 0 ]]; then
+          echo "ERROR: Pass --config-dir only once." >&2
+          usage >&2
+          exit 2
+        fi
+        require_option_value "$1" "$#" "${2-}"
+        CONFIG_DIR="$2"
+        CONFIG_DIR_SET=1
+        shift 2
+        ;;
+      --template)
+        if [[ "${TEMPLATE_SET}" -ne 0 ]]; then
+          echo "ERROR: Pass --template only once." >&2
+          usage >&2
+          exit 2
+        fi
+        require_option_value "$1" "$#" "${2-}"
+        TEMPLATE="$2"
+        TEMPLATE_SET=1
+        shift 2
+        ;;
+      --systemd-client)
+        SYSTEMD_CLIENT=1
+        INSTALL_SYSTEMD="client"
+        shift
+        ;;
+      --systemd-server)
+        SYSTEMD_SERVER=1
+        INSTALL_SYSTEMD="server"
+        shift
+        ;;
+      --skip-build)
+        SKIP_BUILD=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        echo "ERROR: Unknown option: $1." >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
+  done
+
+  if [[ "${SYSTEMD_CLIENT}" -eq 1 && "${SYSTEMD_SERVER}" -eq 1 ]]; then
+    echo "ERROR: Use either --systemd-client or --systemd-server, not both." >&2
+    exit 2
+  fi
+
+  case "${TEMPLATE}" in
+    auto|client|proxmox|services|server)
+      ;;
+    *)
+      echo "ERROR: Invalid template ${TEMPLATE}. Use auto, client, proxmox, services, or server." >&2
+      exit 2
+      ;;
+  esac
+
+  validate_path_arg "--prefix" "${PREFIX}"
+  validate_path_arg "--config-dir" "${CONFIG_DIR}"
+  PREFIX="$(strip_trailing_slash "${PREFIX}")"
+  CONFIG_DIR="$(strip_trailing_slash "${CONFIG_DIR}")"
+  CONFIG_FILE="${CONFIG_DIR}/config.toml"
+}
+
+main() {
+  parse_args "$@"
+
+  if [[ "${EUID}" -ne 0 ]]; then
+    echo "ERROR: Run this installer as root." >&2
+    exit 1
+  fi
+
+  setup_traps
+
+  # Add /usr/local/go/bin when root PATH omits Go.
+  if [[ "${SKIP_BUILD}" -eq 0 ]]; then
+    if ! command -v go >/dev/null 2>&1 && [[ -x "/usr/local/go/bin/go" ]]; then
+      PATH="/usr/local/go/bin:${PATH}"
+      export PATH
+    fi
+    if ! command -v go >/dev/null 2>&1; then
+      echo "ERROR: PATH does not contain go. Install Go or pass --skip-build." >&2
+      exit 1
+    fi
+    check_go_version "${SCRIPT_DIR}/go.mod"
+  fi
+
+  if ! command -v restic >/dev/null 2>&1; then
+    echo "WARNING: PATH does not contain restic. Install restic before you run backups." >&2
+  fi
+
+  local opt_tool
+  for opt_tool in sqlite3 rclone mc podman qm; do
+    if command -v "${opt_tool}" >/dev/null 2>&1; then
+      echo "Found optional tool: ${opt_tool} ($(command -v "${opt_tool}"))"
+    fi
+  done
+
+  local build_bin
+  if [[ "${SKIP_BUILD}" -eq 0 ]]; then
+    ensure_staging_dir
+    build_bin="${STAGING_DIR}/restic-ops"
+    echo "Building static restic-ops binary..."
+    (
+      cd -- "${SCRIPT_DIR}"
+      CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "${build_bin}" ./cmd/restic-ops
+    )
+  else
+    build_bin="${SCRIPT_DIR}/restic-ops"
+    if [[ ! -f "${build_bin}" || ! -x "${build_bin}" ]]; then
+      echo "ERROR: The prebuilt binary does not exist at ${build_bin}." >&2
+      exit 1
+    fi
+  fi
+
+  echo "Installing binary to ${PREFIX}/restic-ops..."
+  reject_unsafe_dir_dest "${PREFIX}"
+  reject_unsafe_file_dest "${PREFIX}/restic-ops"
+  install -d -m 0755 "${PREFIX}"
+  atomic_install_file "${build_bin}" "${PREFIX}/restic-ops" 0755
+
+  echo "Preparing directories (${CONFIG_DIR}, ${CONFIG_DIR}/conf.d, ${CONFIG_DIR}/secrets, ${LOG_DIR}, ${LOCK_DIR})..."
+  local managed_dir
+  for managed_dir in "${CONFIG_DIR}" "${CONFIG_DIR}/conf.d" "${CONFIG_DIR}/secrets" "${LOG_DIR}" "${LOCK_DIR}"; do
+    reject_unsafe_dir_dest "${managed_dir}"
+  done
+
+  # Allow standard users to read config.toml and conf.d for `restic-ops inspect`.
+  # Restrict secrets to root only (0700).
+  install -d -m 0755 "${CONFIG_DIR}"
+  install -d -m 0755 "${CONFIG_DIR}/conf.d"
+  install -d -m 0700 "${CONFIG_DIR}/secrets"
+  install -d -m 0750 "${LOG_DIR}"
+  install -d -m 0750 "${LOCK_DIR}"
+
+  # Enforce root ownership and permissions on every run so pre-existing paths remain restricted.
+  chown 0:0 "${CONFIG_DIR}" "${CONFIG_DIR}/conf.d" "${CONFIG_DIR}/secrets" "${LOG_DIR}" "${LOCK_DIR}"
+  chmod 0755 "${CONFIG_DIR}" "${CONFIG_DIR}/conf.d"
+  chmod 0700 "${CONFIG_DIR}/secrets"
+  chmod 0750 "${LOG_DIR}" "${LOCK_DIR}"
+
+  reject_unsafe_file_dest "${CONFIG_FILE}"
+  if [[ ! -f "${CONFIG_FILE}" ]]; then
+    echo "Generating starter configuration at ${CONFIG_FILE} (template=${TEMPLATE})..."
+    "${PREFIX}/restic-ops" init-config --detect --template "${TEMPLATE}" --config-dir "${CONFIG_DIR}" --output "${CONFIG_FILE}"
+    chown 0:0 "${CONFIG_FILE}"
+    chmod 0644 "${CONFIG_FILE}"
+  else
+    echo "Keeping existing configuration at ${CONFIG_FILE}."
+  fi
+
+  # Create empty 0600 secret files when absent and enforce root ownership and mode 0600.
+  local sec
+  local sec_path
+  for sec in repo repo_pass access_key secret_key; do
+    sec_path="${CONFIG_DIR}/secrets/${sec}"
+    ensure_secret_file "${sec_path}"
+  done
+
+  install_tmpfiles_entry
+
+  if [[ -n "${INSTALL_SYSTEMD}" ]]; then
+    install_systemd_units "${INSTALL_SYSTEMD}"
+  fi
+
+  cat <<EOF
 
 Installation complete.
 Next steps:
@@ -399,9 +684,14 @@ Next steps:
      "${PREFIX}/restic-ops" --config "${CONFIG_FILE}" validate
 EOF
 
-if [[ "${#DEFERRED_TIMERS[@]}" -gt 0 ]]; then
-  cat <<EOF
+  if [[ "${#DEFERRED_TIMERS[@]}" -gt 0 ]]; then
+    cat <<EOF
   4. Start the enabled systemd timers after validation succeeds:
      systemctl start ${DEFERRED_TIMERS[*]}
 EOF
+  fi
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
 fi

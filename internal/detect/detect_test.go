@@ -2,6 +2,7 @@ package detect
 
 import (
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -37,23 +38,72 @@ func (d fakeDirEntry) IsDir() bool                { return false }
 func (d fakeDirEntry) Type() os.FileMode          { return 0 }
 func (d fakeDirEntry) Info() (os.FileInfo, error) { return fakeFileInfo{name: d.name, size: 10}, nil }
 
-func makeProbe(goos string, existingDirs map[string]int, unreadable map[string]bool, existingBins map[string]string) Probe {
+// makeProbe builds a parent-consistent filesystem probe.
+// When any directory or regular file exists at a path, all ancestor directories exist and are non-empty.
+func makeProbe(goos string, existingDirs map[string]int, existingFiles map[string]int64, unreadable map[string]bool, existingBins map[string]string) Probe {
+	dirs := make(map[string]int, len(existingDirs))
+	for p, n := range existingDirs {
+		cleaned := cleanPathForOS(goos, p)
+		dirs[cleaned] = n
+	}
+	files := make(map[string]int64, len(existingFiles))
+	for p, sz := range existingFiles {
+		cleaned := cleanPathForOS(goos, p)
+		files[cleaned] = sz
+	}
+	unreadableClean := make(map[string]bool, len(unreadable))
+	for p, v := range unreadable {
+		if v {
+			unreadableClean[cleanPathForOS(goos, p)] = true
+		}
+	}
+
+	ensureAncestors := func(child string) {
+		cur := child
+		for {
+			parent := parentPathForOS(goos, cur)
+			if parent == "" || parent == cur {
+				break
+			}
+			if _, ok := files[parent]; !ok && !unreadableClean[parent] {
+				if dirs[parent] == 0 {
+					dirs[parent] = 1
+				}
+			}
+			cur = parent
+		}
+	}
+	for p := range existingDirs {
+		ensureAncestors(cleanPathForOS(goos, p))
+	}
+	for p := range existingFiles {
+		ensureAncestors(cleanPathForOS(goos, p))
+	}
+	for p := range unreadableClean {
+		ensureAncestors(p)
+	}
+
 	return Probe{
 		GOOS: goos,
 		Stat: func(p string) (os.FileInfo, error) {
-			if _, ok := existingDirs[p]; ok {
-				return fakeFileInfo{name: p, dir: true}, nil
+			cleaned := cleanPathForOS(goos, p)
+			if sz, ok := files[cleaned]; ok {
+				return fakeFileInfo{name: cleaned, dir: false, size: sz}, nil
 			}
-			if unreadable[p] {
-				return fakeFileInfo{name: p, dir: true}, nil
+			if _, ok := dirs[cleaned]; ok {
+				return fakeFileInfo{name: cleaned, dir: true}, nil
+			}
+			if unreadableClean[cleaned] {
+				return fakeFileInfo{name: cleaned, dir: true}, nil
 			}
 			return nil, os.ErrNotExist
 		},
 		ReadDir: func(p string) ([]os.DirEntry, error) {
-			if unreadable[p] {
+			cleaned := cleanPathForOS(goos, p)
+			if unreadableClean[cleaned] {
 				return nil, os.ErrPermission
 			}
-			n, ok := existingDirs[p]
+			n, ok := dirs[cleaned]
 			if !ok {
 				return nil, os.ErrNotExist
 			}
@@ -72,11 +122,34 @@ func makeProbe(goos string, existingDirs map[string]int, unreadable map[string]b
 	}
 }
 
+func parentPathForOS(goos, p string) string {
+	if goos == "windows" {
+		norm := strings.ReplaceAll(p, `\`, "/")
+		if len(norm) >= 2 && norm[1] == ':' {
+			rest := norm[2:]
+			if rest == "" || rest == "/" {
+				return ""
+			}
+			parent := path.Dir(rest)
+			if parent == "." || parent == "/" {
+				return norm[:2] + `\`
+			}
+			return norm[:2] + strings.ReplaceAll(parent, "/", `\`)
+		}
+		return ""
+	}
+	if p == "/" || p == "" {
+		return ""
+	}
+	return path.Dir(p)
+}
+
 func TestInspectTemplateDetectionAndNonEmptyTargets(t *testing.T) {
 	tests := []struct {
 		name              string
 		goos              string
 		existingDirs      map[string]int
+		existingFiles     map[string]int64
 		existingBins      map[string]string
 		wantTemplate      string
 		wantInspectTarget []string
@@ -99,7 +172,7 @@ func TestInspectTemplateDetectionAndNonEmptyTargets(t *testing.T) {
 			wantResticBinary:  "/usr/bin/restic",
 		},
 		{
-			name: "backup server via /mnt/nas/s3 preserves empty /var/local",
+			name: "backup server via /mnt/nas/s3 preserves empty /var/local and parent /var/spool/cron",
 			goos: "linux",
 			existingDirs: map[string]int{
 				"/etc":                     4,
@@ -109,8 +182,8 @@ func TestInspectTemplateDetectionAndNonEmptyTargets(t *testing.T) {
 			},
 			existingBins:      map[string]string{"restic": "/usr/local/bin/restic"},
 			wantTemplate:      "server",
-			wantInspectTarget: []string{"/etc", "/var/local", "/var/spool/cron/crontabs"},
-			wantParsedTargets: []string{"/etc", "/var/local", "/var/spool/cron/crontabs"},
+			wantInspectTarget: []string{"/etc", "/var/local", "/var/spool/cron"},
+			wantParsedTargets: []string{"/etc", "/var/local", "/var/spool/cron"},
 			wantResticBinary:  "/usr/local/bin/restic",
 		},
 		{
@@ -159,9 +232,12 @@ func TestInspectTemplateDetectionAndNonEmptyTargets(t *testing.T) {
 				`C:\Users`: 3,
 				`C:\Data`:  0,
 			},
+			existingFiles: map[string]int64{
+				`C:\restic\config.toml`: 128,
+			},
 			existingBins:      map[string]string{"restic": `C:\Program Files\restic\restic.exe`},
 			wantTemplate:      "windows",
-			wantInspectTarget: []string{`C:\Users`},
+			wantInspectTarget: []string{`C:\Users`, `C:\restic\config.toml`},
 			wantParsedTargets: []string{`C:\Users`, `C:\restic\config.toml`},
 			wantResticBinary:  `C:\Program Files\restic\restic.exe`,
 		},
@@ -169,7 +245,7 @@ func TestInspectTemplateDetectionAndNonEmptyTargets(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			probe := makeProbe(tc.goos, tc.existingDirs, nil, tc.existingBins)
+			probe := makeProbe(tc.goos, tc.existingDirs, tc.existingFiles, nil, tc.existingBins)
 
 			res := Inspect(probe)
 			if res.Template != tc.wantTemplate {
@@ -183,8 +259,8 @@ func TestInspectTemplateDetectionAndNonEmptyTargets(t *testing.T) {
 			if err != nil {
 				t.Fatalf("RenderConfig failed: %v", err)
 			}
-			if !strings.Contains(string(rendered), "Review and edit this file") {
-				t.Fatalf("expected review notice in rendered config")
+			if !strings.Contains(string(rendered), "Review this file before you run backups") {
+				t.Fatalf("expected review notice in rendered config:\n%s", string(rendered))
 			}
 			cfg, err := config.Parse(rendered, tc.goos)
 			if err != nil {
@@ -200,12 +276,62 @@ func TestInspectTemplateDetectionAndNonEmptyTargets(t *testing.T) {
 	}
 }
 
+func TestDetectTemplateAllTriggers(t *testing.T) {
+	tests := []struct {
+		name          string
+		existingDirs  map[string]int
+		existingFiles map[string]int64
+		wantTemplate  string
+	}{
+		{
+			name:          "proxmox via config.db file alone",
+			existingFiles: map[string]int64{"/var/lib/pve-cluster/config.db": 4096},
+			wantTemplate:  "proxmox",
+		},
+		{
+			name:          "proxmox via /usr/sbin/qm alone",
+			existingFiles: map[string]int64{"/usr/sbin/qm": 1024},
+			wantTemplate:  "proxmox",
+		},
+		{
+			name:          "server via /etc/truenas-release alone",
+			existingFiles: map[string]int64{"/etc/truenas-release": 64},
+			wantTemplate:  "server",
+		},
+		{
+			name:          "server via /usr/local/bin/midclt alone",
+			existingFiles: map[string]int64{"/usr/local/bin/midclt": 2048},
+			wantTemplate:  "server",
+		},
+		{
+			name:         "services via /opt/quadlet_data alone",
+			existingDirs: map[string]int{"/opt/quadlet_data": 2},
+			wantTemplate: "services",
+		},
+		{
+			name:         "services via /var/lib/docker/volumes alone",
+			existingDirs: map[string]int{"/var/lib/docker/volumes": 1},
+			wantTemplate: "services",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := makeProbe("linux", tc.existingDirs, tc.existingFiles, nil, nil)
+			res := Inspect(probe)
+			if res.Template != tc.wantTemplate {
+				t.Fatalf("Template = %q, want %q (reason: %q)", res.Template, tc.wantTemplate, res.Reason)
+			}
+		})
+	}
+}
+
 func TestRenderConfigWithOptionsCustomConfigDir(t *testing.T) {
 	t.Run("unix custom config dir rewrites all paths", func(t *testing.T) {
 		probe := makeProbe("linux", map[string]int{
 			"/etc":         2,
 			"/etc/truenas": 1,
-		}, nil, map[string]string{"restic": "/opt/bin/restic"})
+		}, nil, nil, map[string]string{"restic": "/opt/bin/restic"})
 		res := Inspect(probe)
 
 		rendered, err := RenderConfigWithOptions(res, RenderOptions{
@@ -242,10 +368,10 @@ func TestRenderConfigWithOptionsCustomConfigDir(t *testing.T) {
 		}
 	})
 
-	t.Run("windows custom config dir with apostrophe produces valid TOML", func(t *testing.T) {
+	t.Run("windows custom config dir with apostrophe produces valid TOML even when commented keys are uncommented", func(t *testing.T) {
 		probe := makeProbe("windows", map[string]int{
 			`C:\Users`: 3,
-		}, nil, nil)
+		}, nil, nil, nil)
 		res := Inspect(probe)
 
 		rendered, err := RenderConfigWithOptions(res, RenderOptions{
@@ -274,12 +400,60 @@ func TestRenderConfigWithOptionsCustomConfigDir(t *testing.T) {
 		if strings.Contains(string(rendered), `C:\restic\config.toml`) {
 			t.Fatalf("expected C:\\restic\\config.toml to be filtered from missing candidates when ConfigDir is set:\n%s", string(rendered))
 		}
+
+		// Uncommenting S3 credentials and CA cert lines must still parse cleanly as valid TOML.
+		uncommented := string(rendered)
+		uncommented = strings.Replace(uncommented, "# s3_access_key_file = ", "s3_access_key_file = ", 1)
+		uncommented = strings.Replace(uncommented, "# s3_secret_key_file = ", "s3_secret_key_file = ", 1)
+		uncommented = strings.Replace(uncommented, "# ca_cert_file = ", "ca_cert_file = ", 1)
+		cfg2, err := config.Parse([]byte(uncommented), "windows")
+		if err != nil {
+			t.Fatalf("uncommented windows config failed config.Parse: %v\n%s", err, uncommented)
+		}
+		if cfg2.Repository.S3AccessKeyFile != `D:\O'Brien\restic\secrets\access_key` {
+			t.Fatalf("uncommented s3_access_key_file = %q", cfg2.Repository.S3AccessKeyFile)
+		}
+		if cfg2.Repository.S3SecretKeyFile != `D:\O'Brien\restic\secrets\secret_key` {
+			t.Fatalf("uncommented s3_secret_key_file = %q", cfg2.Repository.S3SecretKeyFile)
+		}
+		if cfg2.Repository.CACertFile != `D:\O'Brien\restic\ca.pem` {
+			t.Fatalf("uncommented ca_cert_file = %q", cfg2.Repository.CACertFile)
+		}
+	})
+}
+
+func TestRenderConfigWithOptionsEdgeCases(t *testing.T) {
+	t.Run("unknown template returns error", func(t *testing.T) {
+		probe := makeProbe("linux", map[string]int{"/etc": 1}, nil, nil, nil)
+		res := Inspect(probe)
+		if _, err := RenderConfigWithOptions(res, RenderOptions{TemplateOverride: "unknown-tmpl"}); err == nil || !strings.Contains(err.Error(), "unknown template") {
+			t.Fatalf("expected unknown template error, got %v", err)
+		}
+	})
+
+	t.Run("empty existing targets preserves default template targets", func(t *testing.T) {
+		probe := makeProbe("linux", nil, nil, nil, nil)
+		res := Inspect(probe)
+		if len(res.ExistingTargets) != 0 {
+			t.Fatalf("expected no ExistingTargets, got %v", res.ExistingTargets)
+		}
+		rendered, err := RenderConfig("auto", res)
+		if err != nil {
+			t.Fatalf("RenderConfig failed: %v", err)
+		}
+		cfg, err := config.Parse(rendered, "linux")
+		if err != nil {
+			t.Fatalf("config.Parse failed: %v", err)
+		}
+		if !containsString(cfg.Backup.Targets, "/etc") || !containsString(cfg.Backup.Targets, "/home") {
+			t.Fatalf("expected default client targets to stay intact, got %v", cfg.Backup.Targets)
+		}
 	})
 }
 
 func TestRenderConfigWithOptionsCrossOSAndTemplateOverride(t *testing.T) {
 	t.Run("linux host overriding to windows keeps windows defaults", func(t *testing.T) {
-		probe := makeProbe("linux", map[string]int{"/etc": 4, "/home": 2}, nil, map[string]string{"restic": "/usr/local/bin/restic"})
+		probe := makeProbe("linux", map[string]int{"/etc": 4, "/home": 2}, nil, nil, map[string]string{"restic": "/usr/local/bin/restic"})
 		res := Inspect(probe)
 
 		rendered, err := RenderConfigWithOptions(res, RenderOptions{
@@ -302,7 +476,7 @@ func TestRenderConfigWithOptionsCrossOSAndTemplateOverride(t *testing.T) {
 	})
 
 	t.Run("windows host overriding to client keeps unix defaults", func(t *testing.T) {
-		probe := makeProbe("windows", map[string]int{`C:\Users`: 2}, nil, map[string]string{"restic": `C:\tools\restic.exe`})
+		probe := makeProbe("windows", map[string]int{`C:\Users`: 2}, nil, nil, map[string]string{"restic": `C:\tools\restic.exe`})
 		res := Inspect(probe)
 
 		rendered, err := RenderConfigWithOptions(res, RenderOptions{
@@ -327,7 +501,7 @@ func TestRenderConfigWithOptionsCrossOSAndTemplateOverride(t *testing.T) {
 		probe := makeProbe("linux", map[string]int{
 			"/etc":       3,
 			"/var/local": 0,
-		}, nil, nil)
+		}, nil, nil, nil)
 		res := Inspect(probe)
 		if res.Template != "client" {
 			t.Fatalf("expected client template, got %q", res.Template)
@@ -352,7 +526,7 @@ func TestRenderConfigWithOptionsCrossOSAndTemplateOverride(t *testing.T) {
 	})
 
 	t.Run("matching template override keeps detected reason", func(t *testing.T) {
-		probe := makeProbe("linux", map[string]int{"/etc": 3}, nil, nil)
+		probe := makeProbe("linux", map[string]int{"/etc": 3}, nil, nil, nil)
 		res := Inspect(probe)
 		if res.Reason != "default client template for Linux" {
 			t.Fatalf("unexpected client reason: %q", res.Reason)
@@ -373,6 +547,7 @@ func TestRenderConfigWithOptionsCrossOSAndTemplateOverride(t *testing.T) {
 func TestInspectPermissionDeniedPreservesDirectories(t *testing.T) {
 	probe := makeProbe("linux",
 		map[string]int{"/etc": 3},
+		nil,
 		map[string]bool{"/root": true, "/var/spool/cron": true},
 		nil,
 	)
@@ -468,6 +643,14 @@ func TestRewriteConfigDirLine(t *testing.T) {
 			want:   `uri_file = "/opt/custom/secrets/repo"`,
 		},
 		{
+			name:   "unix commented assignment with quote in ConfigDir re-quoted",
+			line:   `# ca_cert_file = "/etc/restic/ca.pem"`,
+			oldDir: "/etc/restic",
+			newDir: `/opt/my"dir`,
+			sep:    "/",
+			want:   `# ca_cert_file = "/opt/my\"dir/ca.pem"`,
+		},
+		{
 			name:   "unix URL in comment not corrupted",
 			line:   `# See https://docs.example.com/etc/restic/guide for details`,
 			oldDir: "/etc/restic",
@@ -492,13 +675,22 @@ func TestRewriteConfigDirLine(t *testing.T) {
 			want:   `docs = "https://docs.example.com/etc/restic/guide" # and /opt/custom/secrets/`,
 		},
 		{
-			name:     "windows apostrophe in comment does not pair quotes",
+			name:     "windows apostrophe in prose comment does not pair quotes",
 			line:     `# Don't edit 'C:\restic\config.toml' directly`,
 			oldDir:   `C:\restic`,
 			newDir:   `D:\O'Brien\restic`,
 			sep:      `\`,
 			foldCase: true,
 			want:     `# Don't edit 'D:\O'Brien\restic\config.toml' directly`,
+		},
+		{
+			name:     "windows commented assignment with apostrophe re-quoted for safe uncommenting",
+			line:     `# ca_cert_file = 'C:\restic\ca.pem'`,
+			oldDir:   `C:\restic`,
+			newDir:   `D:\O'Brien\restic`,
+			sep:      `\`,
+			foldCase: true,
+			want:     `# ca_cert_file = "D:\\O'Brien\\restic\\ca.pem"`,
 		},
 		{
 			name:     "windows inline comment with apostrophe preserves code and rewrites both",
@@ -567,17 +759,63 @@ func TestReplaceDefaultBackupTargetsEdgeCases(t *testing.T) {
 	}
 }
 
+func TestReplaceResticBinaryEdgeCases(t *testing.T) {
+	tests := []struct {
+		name       string
+		content    string
+		resticPath string
+		want       string
+	}{
+		{
+			name:       "only replaces inside [repository] section",
+			content:    "[other]\nrestic_binary = \"/keep\"\n[repository] # main\nrestic_binary = \"/usr/bin/restic\" # default\n[runtime]\nrestic_binary = \"/also-keep\"\n",
+			resticPath: "/opt/bin/restic",
+			want:       "[other]\nrestic_binary = \"/keep\"\n[repository] # main\nrestic_binary = \"/opt/bin/restic\"\n[runtime]\nrestic_binary = \"/also-keep\"\n",
+		},
+		{
+			name:       "windows path with apostrophe double-quoted with CRLF preserved",
+			content:    "[repository]\r\nrestic_binary = 'C:\\restic\\restic.exe'\r\n",
+			resticPath: `D:\O'Brien\restic.exe`,
+			want:       "[repository]\r\nrestic_binary = \"D:\\\\O'Brien\\\\restic.exe\"\r\n",
+		},
+		{
+			name:       "missing key leaves content unchanged",
+			content:    "[repository]\nuri = \"local:/repo\"\n",
+			resticPath: "/opt/bin/restic",
+			want:       "[repository]\nuri = \"local:/repo\"\n",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := replaceResticBinary(tc.content, tc.resticPath)
+			if got != tc.want {
+				t.Fatalf("got:\n%q\nwant:\n%q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestCleanPathForOS(t *testing.T) {
 	tests := []struct {
 		goos string
 		raw  string
 		want string
 	}{
+		{goos: "linux", raw: "", want: ""},
+		{goos: "linux", raw: "   ", want: ""},
 		{goos: "linux", raw: "/etc/restic/", want: "/etc/restic"},
 		{goos: "linux", raw: "/var//local/.", want: "/var/local"},
 		{goos: "windows", raw: `C:\restic\`, want: `C:\restic`},
 		{goos: "windows", raw: `D:/Data/../Restic/`, want: `D:\Restic`},
 		{goos: "windows", raw: `C:\`, want: `C:\`},
+		{goos: "windows", raw: `C:\.`, want: `C:\`},
+		{goos: "windows", raw: `C:`, want: `C:`},
+		{goos: "windows", raw: `C:.`, want: `C:.`},
+		{goos: "windows", raw: `C:foo\..`, want: `C:.`},
+		{goos: "windows", raw: `C:foo\..\..`, want: `C:..`},
+		{goos: "windows", raw: `C:foo\bar\`, want: `C:foo\bar`},
+		{goos: "windows", raw: `\\`, want: `\\`},
 		{goos: "windows", raw: `\\srv\share\dir\`, want: `\\srv\share\dir`},
 	}
 	for _, tc := range tests {
@@ -588,10 +826,14 @@ func TestCleanPathForOS(t *testing.T) {
 	}
 }
 
-func TestDefaultProbeReadDirAtMostOne(t *testing.T) {
+func TestDefaultProbeFilesystemStates(t *testing.T) {
 	dir := t.TempDir()
 	emptyDir := filepath.Join(dir, "empty")
 	fullDir := filepath.Join(dir, "full")
+	emptyFile := filepath.Join(dir, "empty.txt")
+	fullFile := filepath.Join(dir, "full.txt")
+	missingPath := filepath.Join(dir, "missing")
+
 	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -604,18 +846,49 @@ func TestDefaultProbeReadDirAtMostOne(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := os.WriteFile(emptyFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fullFile, []byte("content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	probe := DefaultProbe()
-	entries, err := probe.ReadDir(emptyDir)
-	if err != nil || len(entries) != 0 {
-		t.Fatalf("empty dir got len=%d err=%v want 0, nil", len(entries), err)
-	}
-	entries, err = probe.ReadDir(fullDir)
-	if err != nil || len(entries) != 1 {
-		t.Fatalf("full dir got len=%d err=%v want 1, nil", len(entries), err)
-	}
 
-	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+	t.Run("readDirAtMostOne bounds directory read", func(t *testing.T) {
+		entries, err := probe.ReadDir(emptyDir)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("empty dir got len=%d err=%v want 0, nil", len(entries), err)
+		}
+		entries, err = probe.ReadDir(fullDir)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("full dir got len=%d err=%v want 1, nil", len(entries), err)
+		}
+	})
+
+	t.Run("inspectPathState handles regular files directories and missing paths", func(t *testing.T) {
+		cases := []struct {
+			name string
+			path string
+			want pathState
+		}{
+			{name: "empty dir", path: emptyDir, want: pathEmpty},
+			{name: "non-empty dir", path: fullDir, want: pathNonEmpty},
+			{name: "empty file", path: emptyFile, want: pathEmpty},
+			{name: "non-empty file", path: fullFile, want: pathNonEmpty},
+			{name: "missing path", path: missingPath, want: pathMissing},
+		}
+		for _, tc := range cases {
+			if got := inspectPathState(probe, tc.path); got != tc.want {
+				t.Errorf("%s: inspectPathState(%q) = %v, want %v", tc.name, tc.path, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("unreadable directory", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("requires non-root Unix user to enforce chmod 0000")
+		}
 		unreadableDir := filepath.Join(dir, "no-read")
 		if err := os.MkdirAll(unreadableDir, 0o700); err != nil {
 			t.Fatal(err)
@@ -623,11 +896,14 @@ func TestDefaultProbeReadDirAtMostOne(t *testing.T) {
 		if err := os.Chmod(unreadableDir, 0o000); err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = os.Chmod(unreadableDir, 0o700) }()
+		t.Cleanup(func() {
+			if err := os.Chmod(unreadableDir, 0o700); err != nil {
+				t.Errorf("restore unreadable dir mode: %v", err)
+			}
+		})
 
-		state := inspectPathState(probe, unreadableDir)
-		if state != pathUnreadable {
-			t.Fatalf("unreadable dir state got %v want pathUnreadable", state)
+		if got := inspectPathState(probe, unreadableDir); got != pathUnreadable {
+			t.Fatalf("unreadable dir state = %v, want pathUnreadable", got)
 		}
-	}
+	})
 }

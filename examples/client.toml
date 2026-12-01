@@ -1,4 +1,4 @@
-# Linux workstation or server client configuration for restic-ops.
+# Client configuration for Linux workstations and servers.
 # Store secret files in /etc/restic/secrets/ with mode 0600.
 
 [repository]

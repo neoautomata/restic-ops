@@ -33,14 +33,35 @@ type Runner interface {
 
 // ExecRunner implements Runner with os/exec.
 type ExecRunner struct {
-	// WaitDelay bounds how long Run waits after cancellation or exit for I/O pipes to close.
+	// WaitDelay limits how long Run waits after cancellation or exit for I/O pipes to close.
 	// Zero uses the default 15s delay.
 	WaitDelay time.Duration
 }
 
 // Run starts the command with context cancellation and returns its exit code.
 func (r ExecRunner) Run(ctx context.Context, spec CommandSpec) (int, error) {
-	cmd := exec.CommandContext(ctx, spec.Name, spec.Args...)
+	if err := ctx.Err(); err != nil {
+		return 1, err
+	}
+
+	waitDelay := r.WaitDelay
+	if waitDelay <= 0 {
+		waitDelay = defaultWaitDelay
+	}
+
+	err := runCommand(ctx, spec, waitDelay)
+	if err == nil {
+		return 0, nil
+	}
+
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitCodeFromError(exitErr), err
+	}
+	return 1, err
+}
+
+func applyCommandSpec(cmd *exec.Cmd, spec CommandSpec) {
 	cmd.Dir = spec.Dir
 	cmd.Stdin = spec.Stdin
 	cmd.Stdout = spec.Stdout
@@ -48,24 +69,6 @@ func (r ExecRunner) Run(ctx context.Context, spec CommandSpec) (int, error) {
 	if len(spec.Env) > 0 || len(spec.UnsetEnv) > 0 {
 		cmd.Env = mergeEnv(os.Environ(), spec.UnsetEnv, spec.Env, runtime.GOOS)
 	}
-
-	waitDelay := r.WaitDelay
-	if waitDelay <= 0 {
-		waitDelay = defaultWaitDelay
-	}
-	configureCommand(cmd, waitDelay)
-
-	err := cmd.Run()
-	if err == nil {
-		return 0, nil
-	}
-	cleanupAfterWaitDelay(cmd, err)
-
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		return exitCodeFromError(exitErr), err
-	}
-	return 1, err
 }
 
 func mergeEnv(base []string, unset []string, overrides map[string]string, goos string) []string {
@@ -100,7 +103,7 @@ func mergeEnv(base []string, unset []string, overrides map[string]string, goos s
 
 	overrideKeys := make([]string, 0, len(overrides))
 	for k := range overrides {
-		if k == "" {
+		if k == "" || strings.ContainsAny(k, "=\x00") {
 			continue
 		}
 		overrideKeys = append(overrideKeys, k)

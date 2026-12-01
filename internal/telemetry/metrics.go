@@ -42,7 +42,7 @@ func NewVictoriaMetricsClient(endpoint, hostname string, httpClient *http.Client
 		return nil, err
 	}
 	if httpClient == nil {
-		return nil, errors.New("http client must not be nil")
+		return nil, errors.New("HTTP client must not be nil")
 	}
 	return &VictoriaMetricsClient{
 		endpoint: u.String(),
@@ -76,12 +76,17 @@ func (c *VictoriaMetricsClient) Push(ctx context.Context, name string, value flo
 	if err != nil {
 		return fmt.Errorf("send metric %q: %w", name, err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		// Ignore close error after reading or draining the response body.
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Ignore read error because the HTTP status error takes precedence.
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return fmt.Errorf("metrics endpoint returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
+	// Ignore drain error because the server already accepted the metric with 2xx status.
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseDrainBytes))
 	return nil
 }
@@ -133,15 +138,36 @@ func validateEndpointURL(raw, kind string) (*url.URL, error) {
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return nil, fmt.Errorf("parse %s endpoint %q: %w", kind, trimmed, err)
+		// Omit raw URL text because it may contain embedded credentials.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) && urlErr.Err != nil {
+			return nil, fmt.Errorf("parse %s endpoint: %w", kind, urlErr.Err)
+		}
+		return nil, fmt.Errorf("parse %s endpoint: %w", kind, err)
 	}
+	safeURL := redactEndpointURL(u)
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return nil, fmt.Errorf("%s endpoint %q must use http or https scheme", kind, trimmed)
+		return nil, fmt.Errorf("%s endpoint %q must use http or https scheme", kind, safeURL)
 	}
-	if u.Host == "" {
-		return nil, fmt.Errorf("%s endpoint %q has no host", kind, trimmed)
+	if u.User != nil {
+		return nil, fmt.Errorf("%s endpoint %q must not include credentials", kind, safeURL)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return nil, fmt.Errorf("%s endpoint %q has no host", kind, safeURL)
+	}
+	if u.Fragment != "" || strings.Contains(trimmed, "#") {
+		return nil, fmt.Errorf("%s endpoint %q must not include a fragment", kind, safeURL)
 	}
 	return u, nil
+}
+
+func redactEndpointURL(u *url.URL) string {
+	if u.User == nil {
+		return u.Redacted()
+	}
+	clone := *u
+	clone.User = nil
+	return clone.Redacted()
 }
 
 func escapeLabelValue(v string) string {
@@ -167,7 +193,7 @@ func isValidMetricName(s string) bool {
 }
 
 func isValidLabelName(s string) bool {
-	if s == "" {
+	if s == "" || strings.HasPrefix(s, "__") {
 		return false
 	}
 	for i, r := range s {

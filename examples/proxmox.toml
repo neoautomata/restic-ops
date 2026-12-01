@@ -1,5 +1,5 @@
-# Proxmox VE host configuration for restic-ops.
-# Runs SQLite cluster database dumps and VM configuration exports before backup.
+# Configuration for a Proxmox VE host.
+# Pre-backup hooks dump the SQLite cluster database and export VM configurations.
 
 [repository]
 restic_binary = "/usr/bin/restic"

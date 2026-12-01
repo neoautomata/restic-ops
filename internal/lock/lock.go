@@ -13,8 +13,8 @@ import (
 
 const defaultPollInterval = 200 * time.Millisecond
 
-// ErrTimeout reports that lock acquisition exceeded the timeout.
-var ErrTimeout = errors.New("lock acquisition timed out")
+// ErrTimeout reports that the lock timeout expired.
+var ErrTimeout = errors.New("lock timeout expired")
 
 // ReleaseFunc unlocks and closes a held lock.
 type ReleaseFunc func() error
@@ -79,8 +79,14 @@ func (l *FileLocker) acquire(ctx context.Context, name string, timeout time.Dura
 	deadline := time.Now().Add(timeout)
 
 	for {
+		if err := ctx.Err(); err != nil {
+			// Ignore close error because context cancellation takes precedence.
+			_ = f.Close()
+			return nil, err
+		}
 		locked, err := tryLockFile(f, exclusive)
 		if err != nil {
+			// Ignore close error because the lock error takes precedence.
 			_ = f.Close()
 			return nil, fmt.Errorf("lock file %q: %w", lockPath, err)
 		}
@@ -97,13 +103,15 @@ func (l *FileLocker) acquire(ctx context.Context, name string, timeout time.Dura
 			}, nil
 		}
 
-		if timeout <= 0 || !time.Now().Before(deadline) {
+		if timeout <= 0 {
+			// Ignore close error because the timeout error takes precedence.
 			_ = f.Close()
 			return nil, fmt.Errorf("%w: %s", ErrTimeout, safeName)
 		}
 
 		wait := time.Until(deadline)
 		if wait <= 0 {
+			// Ignore close error because the timeout error takes precedence.
 			_ = f.Close()
 			return nil, fmt.Errorf("%w: %s", ErrTimeout, safeName)
 		}
@@ -114,6 +122,7 @@ func (l *FileLocker) acquire(ctx context.Context, name string, timeout time.Dura
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			// Ignore close error because context cancellation takes precedence.
 			_ = f.Close()
 			return nil, ctx.Err()
 		case <-timer.C:
@@ -126,7 +135,7 @@ func sanitizeLockName(name string) (string, error) {
 		return "", errors.New("lock name is empty")
 	}
 	if strings.Trim(name, ".") == "" {
-		return "", fmt.Errorf("lock name %q is not allowed", name)
+		return "", fmt.Errorf("lock name %q is invalid", name)
 	}
 	if strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") {
 		return "", fmt.Errorf("lock name %q must not end with a dot or space", name)

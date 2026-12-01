@@ -22,7 +22,7 @@ type BackupOptions struct {
 	Tags                   []string
 }
 
-// ExpandTargets expands target globs, preserves existing literal paths, and removes duplicates.
+// ExpandTargets expands target globs, preserves literal paths even when missing, and removes duplicates.
 func ExpandTargets(targets []string) ([]string, error) {
 	seen := make(map[string]bool)
 	var expanded []string
@@ -43,7 +43,7 @@ func ExpandTargets(targets []string) ([]string, error) {
 		}
 	}
 	if len(expanded) == 0 {
-		return nil, fmt.Errorf("no backup targets resolved")
+		return nil, fmt.Errorf("target expansion returned no paths")
 	}
 	return expanded, nil
 }

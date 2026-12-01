@@ -34,6 +34,121 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+function Get-ExistingAttributes {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    try {
+        return [System.IO.File]::GetAttributes($Path)
+    } catch [System.IO.FileNotFoundException] {
+        return $null
+    } catch [System.IO.DirectoryNotFoundException] {
+        return $null
+    }
+}
+
+function Assert-NoReparseAncestors {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    $fullPath = [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+    $root = [System.IO.Path]::GetPathRoot($fullPath)
+    $rootTrimmed = if ($null -ne $root) { $root.TrimEnd('\', '/') } else { "" }
+
+    $ancestors = New-Object System.Collections.Generic.List[string]
+    $cur = [System.IO.Path]::GetDirectoryName($fullPath)
+    while (-not [string]::IsNullOrEmpty($cur)) {
+        $curTrimmed = $cur.TrimEnd('\', '/')
+        if ($curTrimmed -eq $rootTrimmed) {
+            break
+        }
+        $ancestors.Add($curTrimmed)
+        $cur = [System.IO.Path]::GetDirectoryName($curTrimmed)
+    }
+
+    for ($i = $ancestors.Count - 1; $i -ge 0; $i--) {
+        $anc = $ancestors[$i]
+        $attrs = Get-ExistingAttributes -Path $anc
+        if ($null -eq $attrs) {
+            continue
+        }
+        if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Ancestor path $anc must not be a symlink or junction."
+        }
+        if (($attrs -band [System.IO.FileAttributes]::Directory) -eq 0) {
+            throw "Ancestor path $anc must be a directory."
+        }
+    }
+}
+
+function Assert-NotReparsePoint {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+        [ValidateSet("File", "Directory")]
+        [Parameter(Mandatory = $true)]
+        [string]$ExpectedType
+    )
+
+    $fullPath = [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+    Assert-NoReparseAncestors -Path $fullPath
+
+    $attrs = Get-ExistingAttributes -Path $fullPath
+    if ($null -eq $attrs) {
+        return
+    }
+    if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Path $fullPath must not be a symlink or junction."
+    }
+    $isDir = (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0)
+    if ($ExpectedType -eq "Directory" -and -not $isDir) {
+        throw "Path $fullPath must be a directory."
+    }
+    if ($ExpectedType -eq "File" -and $isDir) {
+        throw "Path $fullPath must be a file, not a directory."
+    }
+}
+
+function Assert-NoReparseDescendants {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    $fullPath = [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+    $rootAttrs = Get-ExistingAttributes -Path $fullPath
+    if ($null -eq $rootAttrs) {
+        return
+    }
+    if (($rootAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Path $fullPath must not be a symlink or junction."
+    }
+    if (($rootAttrs -band [System.IO.FileAttributes]::Directory) -eq 0) {
+        throw "Path $fullPath must be a directory."
+    }
+
+    $pending = New-Object System.Collections.Generic.Queue[string]
+    $pending.Enqueue($fullPath)
+
+    while ($pending.Count -gt 0) {
+        $cur = $pending.Dequeue()
+        foreach ($entry in [System.IO.Directory]::EnumerateFileSystemEntries($cur)) {
+            # Check reparse attributes on each direct child before descending into subdirectories.
+            $attrs = [System.IO.File]::GetAttributes($entry)
+            if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Descendant path $entry must not be a symlink or junction."
+            }
+            if (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) {
+                $pending.Enqueue($entry)
+            }
+        }
+    }
+}
+
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     throw "InstallDir must not be empty."
 }
@@ -72,12 +187,14 @@ $LogsDir = Join-Path $InstallDir "logs"
 $LocksDir = Join-Path $InstallDir "locks"
 $ConfigFile = Join-Path $InstallDir "config.toml"
 $ResticBin = Join-Path $InstallDir "restic.exe"
+$SecretNames = @("repo", "repo_pass", "access_key", "secret_key")
 
 $StagingDir = $null
+$InFlightTempBinary = $null
 try {
     if (-not $SkipBuild) {
         if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
-            throw "Go compiler is not in PATH. Install Go or pass -SkipBuild."
+            throw "PATH does not contain go. Install Go or pass -SkipBuild."
         }
 
         $TargetArch = ""
@@ -138,73 +255,102 @@ try {
         }
     }
 
-    if (-not (Test-Path -LiteralPath $BuiltBin)) {
+    if (Test-Path -LiteralPath $BuiltBin -PathType Container) {
+        throw "The binary path $BuiltBin must be a file, not a directory."
+    }
+    if (-not (Test-Path -LiteralPath $BuiltBin -PathType Leaf)) {
         throw "The binary does not exist at $BuiltBin."
     }
 
-    if (-not (Test-Path -LiteralPath $InstallDir)) {
+    # Check all managed paths and ancestors before creating directories or modifying ACLs.
+    Assert-NotReparsePoint -Path $InstallDir -ExpectedType Directory
+    foreach ($dir in @($ConfDDir, $SecretsDir, $LogsDir, $LocksDir)) {
+        Assert-NotReparsePoint -Path $dir -ExpectedType Directory
+    }
+    Assert-NotReparsePoint -Path $BinaryDest -ExpectedType File
+    Assert-NotReparsePoint -Path $ConfigFile -ExpectedType File
+    foreach ($sec in $SecretNames) {
+        $secPath = Join-Path $SecretsDir $sec
+        Assert-NotReparsePoint -Path $secPath -ExpectedType File
+    }
+
+    if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) {
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     }
 
     # Restrict InstallDir immediately so standard users cannot replace restic-ops.exe or config.toml.
     # Universal SIDs: *S-1-5-18 (SYSTEM), *S-1-5-32-544 (Administrators), *S-1-5-32-545 (Users).
     Write-Host "Restricting NTFS permissions on $InstallDir..."
-    & icacls $InstallDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
+    & icacls $InstallDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /L | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "icacls failed on $InstallDir."
     }
 
     foreach ($dir in @($ConfDDir, $SecretsDir, $LogsDir, $LocksDir)) {
-        if (-not (Test-Path -LiteralPath $dir)) {
+        Assert-NotReparsePoint -Path $dir -ExpectedType Directory
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
         }
     }
 
     $ResolvedSrc = (Resolve-Path -LiteralPath $BuiltBin).ProviderPath
-    if (Test-Path -LiteralPath $BinaryDest) {
+    if (Test-Path -LiteralPath $BinaryDest -PathType Leaf) {
         $ResolvedDest = (Resolve-Path -LiteralPath $BinaryDest).ProviderPath
     } else {
         $ResolvedDest = [System.IO.Path]::GetFullPath($BinaryDest)
     }
 
     if (-not [string]::Equals($ResolvedSrc, $ResolvedDest, [System.StringComparison]::OrdinalIgnoreCase)) {
-        Copy-Item -LiteralPath $BuiltBin -Destination $BinaryDest -Force
+        $InFlightTempBinary = Join-Path $InstallDir ("restic-ops.exe.tmp." + [System.Guid]::NewGuid().ToString("N"))
+        Copy-Item -LiteralPath $BuiltBin -Destination $InFlightTempBinary -Force
+        & icacls $InFlightTempBinary /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" /L | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "icacls failed on $InFlightTempBinary."
+        }
+        Assert-NotReparsePoint -Path $BinaryDest -ExpectedType File
+        Move-Item -LiteralPath $InFlightTempBinary -Destination $BinaryDest -Force
+        $InFlightTempBinary = $null
         Write-Host "Installed $BinaryDest."
     } else {
         Write-Host "Binary is already at $BinaryDest."
-    }
-
-    # Restrict the binary itself so pre-existing files cannot retain loose write permissions.
-    & icacls $BinaryDest /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "icacls failed on $BinaryDest."
+        # Restrict the binary itself so pre-existing files cannot retain loose write permissions.
+        & icacls $BinaryDest /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" /L | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "icacls failed on $BinaryDest."
+        }
     }
 
     # Allow standard users to read conf.d for restic-ops inspect. Restrict writes to SYSTEM and Administrators.
+    Assert-NotReparsePoint -Path $ConfDDir -ExpectedType Directory
+    Assert-NoReparseDescendants -Path $ConfDDir
     Write-Host "Restricting NTFS permissions on $ConfDDir..."
-    & icacls $ConfDDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /T | Out-Null
+    & icacls $ConfDDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /T /L | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "icacls failed on $ConfDDir."
     }
 
     # Restrict secrets, logs, and locks to SYSTEM and Administrators only.
     foreach ($privDir in @($SecretsDir, $LogsDir, $LocksDir)) {
+        Assert-NotReparsePoint -Path $privDir -ExpectedType Directory
+        Assert-NoReparseDescendants -Path $privDir
         Write-Host "Restricting NTFS permissions on $privDir..."
-        & icacls $privDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /T | Out-Null
+        & icacls $privDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /T /L | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "icacls failed on $privDir."
         }
     }
 
-    foreach ($sec in @("repo", "repo_pass", "access_key", "secret_key")) {
+    foreach ($sec in $SecretNames) {
         $secPath = Join-Path $SecretsDir $sec
-        if (-not (Test-Path -LiteralPath $secPath)) {
-            New-Item -ItemType File -Path $secPath -Force | Out-Null
+        Assert-NotReparsePoint -Path $secPath -ExpectedType File
+        if (-not (Test-Path -LiteralPath $secPath -PathType Leaf)) {
+            New-Item -ItemType File -Path $secPath | Out-Null
             Write-Host "Created empty secret file: $secPath"
         }
     }
 
-    if (-not (Test-Path -LiteralPath $ConfigFile)) {
+    Assert-NotReparsePoint -Path $ConfigFile -ExpectedType File
+    if (-not (Test-Path -LiteralPath $ConfigFile -PathType Leaf)) {
         Write-Host "Generating starter configuration at $ConfigFile..."
         & $BinaryDest init-config --detect --template windows --config-dir $InstallDir --output $ConfigFile
         if ($LASTEXITCODE -ne 0) {
@@ -214,12 +360,16 @@ try {
         Write-Host "Keeping existing configuration at $ConfigFile."
     }
 
-    & icacls $ConfigFile /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" | Out-Null
+    Assert-NotReparsePoint -Path $ConfigFile -ExpectedType File
+    & icacls $ConfigFile /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" /L | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "icacls failed on $ConfigFile."
     }
 
-    if (-not (Test-Path -LiteralPath $ResticBin)) {
+    if (Test-Path -LiteralPath $ResticBin -PathType Container) {
+        throw "The restic binary path $ResticBin must be a file, not a directory."
+    }
+    if (-not (Test-Path -LiteralPath $ResticBin -PathType Leaf)) {
         Write-Warning "The directory does not contain restic.exe at $ResticBin. Save restic.exe for Windows at $ResticBin."
     }
 
@@ -248,7 +398,10 @@ try {
     Write-Host "  3. Review $ConfigFile. Edit targets, excludes, telemetry, and auto_update."
     Write-Host "  4. Validate the configuration: & `"$BinaryDest`" --config `"$ConfigFile`" validate"
 } finally {
-    if ($null -ne $StagingDir -and (Test-Path -LiteralPath $StagingDir)) {
+    if ($null -ne $InFlightTempBinary -and (Test-Path -LiteralPath $InFlightTempBinary -PathType Leaf)) {
+        Remove-Item -LiteralPath $InFlightTempBinary -Force -ErrorAction SilentlyContinue
+    }
+    if ($null -ne $StagingDir -and (Test-Path -LiteralPath $StagingDir -PathType Container)) {
         Remove-Item -LiteralPath $StagingDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

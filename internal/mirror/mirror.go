@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/neoautomata/restic-ops/internal/config"
@@ -98,6 +99,15 @@ func Run(ctx context.Context, r runner.Runner, m config.MirrorConfig, sleep Slee
 	if r == nil {
 		return 1, errors.New("mirror runner is nil")
 	}
+	if strings.TrimSpace(m.Binary) == "" {
+		return 1, errors.New("mirror binary is empty")
+	}
+	if strings.TrimSpace(m.Source) == "" {
+		return 1, errors.New("mirror source is empty")
+	}
+	if strings.TrimSpace(m.Destination) == "" {
+		return 1, errors.New("mirror destination is empty")
+	}
 	if stdout == nil {
 		stdout = io.Discard
 	}
@@ -117,6 +127,12 @@ func Run(ctx context.Context, r runner.Runner, m config.MirrorConfig, sleep Slee
 	}
 }
 
+// writeLine writes one diagnostic status line to w.
+func writeLine(w io.Writer, format string, args ...any) {
+	// Ignore diagnostic write errors so they do not mask the mirror command result.
+	_, _ = fmt.Fprintf(w, format, args...)
+}
+
 func normalizeRunResult(op string, code int, err error) (int, error) {
 	if err != nil {
 		if code == 0 {
@@ -131,6 +147,9 @@ func normalizeRunResult(op string, code int, err error) (int, error) {
 }
 
 func runRclone(ctx context.Context, r runner.Runner, m config.MirrorConfig, stdout, stderr io.Writer) (int, error) {
+	if strings.TrimSpace(m.CACertFile) != "" && m.InsecureTLS {
+		return 1, errors.New("rclone mirror cannot set both ca_cert_file and insecure_tls")
+	}
 	if err := ctx.Err(); err != nil {
 		return 1, err
 	}
@@ -157,7 +176,7 @@ func runRclone(ctx context.Context, r runner.Runner, m config.MirrorConfig, stdo
 		})
 		cleanCode, cleanErr = normalizeRunResult("rclone cleanup", cleanCode, cleanErr)
 		if cleanErr != nil {
-			_, _ = fmt.Fprintf(stderr, "[mirror:rclone] cleanup failed (exit %d): %v\n", cleanCode, cleanErr)
+			writeLine(stderr, "[mirror:rclone] cleanup failed (exit %d): %v\n", cleanCode, cleanErr)
 			return cleanCode, fmt.Errorf("rclone cleanup failed: %w", cleanErr)
 		}
 	}
@@ -166,10 +185,10 @@ func runRclone(ctx context.Context, r runner.Runner, m config.MirrorConfig, stdo
 }
 
 func runMC(ctx context.Context, r runner.Runner, m config.MirrorConfig, sleep SleepFunc, stdout, stderr io.Writer) (int, error) {
-	if m.CACertFile != "" {
+	if strings.TrimSpace(m.CACertFile) != "" {
 		return 1, errors.New("mc mirror does not support ca_cert_file")
 	}
-	if m.ConfigFile != "" {
+	if strings.TrimSpace(m.ConfigFile) != "" {
 		return 1, errors.New("mc mirror does not support config_file")
 	}
 
@@ -189,7 +208,7 @@ func runMC(ctx context.Context, r runner.Runner, m config.MirrorConfig, sleep Sl
 			}
 			return lastCode, err
 		}
-		_, _ = fmt.Fprintf(stdout, "[mirror:mc] attempt %d of %d\n", attempt, maxAttempts)
+		writeLine(stdout, "[mirror:mc] attempt %d of %d\n", attempt, maxAttempts)
 		code, err := r.Run(ctx, runner.CommandSpec{
 			Name:   m.Binary,
 			Args:   args,
@@ -197,7 +216,7 @@ func runMC(ctx context.Context, r runner.Runner, m config.MirrorConfig, sleep Sl
 			Stderr: stderr,
 		})
 		code, err = normalizeRunResult("mc mirror", code, err)
-		_, _ = fmt.Fprintf(stdout, "[mirror:mc] attempt %d exit code %d\n", attempt, code)
+		writeLine(stdout, "[mirror:mc] attempt %d exit code %d\n", attempt, code)
 		if err == nil {
 			return 0, nil
 		}
@@ -206,9 +225,6 @@ func runMC(ctx context.Context, r runner.Runner, m config.MirrorConfig, sleep Sl
 
 		if attempt < maxAttempts {
 			if sErr := sleep(ctx, m.RetryDelay.Duration); sErr != nil {
-				if lastCode == 0 {
-					lastCode = 1
-				}
 				return lastCode, sErr
 			}
 		}

@@ -6,7 +6,9 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/restic-ops --config /etc/restic/config.toml --quiet export-metrics
+KillMode=mixed
 TimeoutStartSec=5m
+TimeoutStopSec=1m
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full

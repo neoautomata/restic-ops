@@ -3,15 +3,17 @@
 package runner
 
 import (
+	"context"
 	"os/exec"
 	"time"
 )
 
-func configureCommand(cmd *exec.Cmd, waitDelay time.Duration) {
+func runCommand(ctx context.Context, spec CommandSpec, waitDelay time.Duration) error {
+	cmd := exec.CommandContext(ctx, spec.Name, spec.Args...)
+	applyCommandSpec(cmd, spec)
 	cmd.WaitDelay = waitDelay
+	return cmd.Run()
 }
-
-func cleanupAfterWaitDelay(_ *exec.Cmd, _ error) {}
 
 func exitCodeFromError(exitErr *exec.ExitError) int {
 	code := exitErr.ExitCode()

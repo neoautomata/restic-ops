@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -68,12 +69,19 @@ func (c *Config) LoadDropIns(goos string) error {
 	if dir == "" {
 		return nil
 	}
-	cleanedDir := filepath.Clean(dir)
-	entries, err := openAndReadDropInDir(cleanedDir)
+	dirHandle, err := openDropInDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
+		return err
+	}
+	defer func() {
+		_ = dirHandle.Close() // Read-only directory handle close errors do not affect loaded drop-ins.
+	}()
+
+	entries, err := dirHandle.ReadDir()
+	if err != nil {
 		return err
 	}
 
@@ -87,22 +95,25 @@ func (c *Config) LoadDropIns(goos string) error {
 	sort.Strings(files)
 
 	for _, name := range files {
-		fullPath := filepath.Join(cleanedDir, name)
-		data, err := readDropInFile(fullPath)
+		fullPath := filepath.Join(dirHandle.dirPath, name)
+		data, err := dirHandle.ReadFile(name)
 		if err != nil {
 			return err
 		}
-		if err := c.MergeDropIn(name, fullPath, data); err != nil {
+		if err := c.mergeDropIn(name, fullPath, data, goos); err != nil {
 			return fmt.Errorf("drop-in %q: %w", fullPath, err)
 		}
 	}
 
-	applyDefaults(c, goos)
 	return c.Validate()
 }
 
-// MergeDropIn decodes and merges a single drop-in TOML payload into Config.
+// MergeDropIn decodes, checks, and merges a single drop-in TOML payload into Config.
 func (c *Config) MergeDropIn(name, fullPath string, data []byte) error {
+	return c.mergeDropIn(name, fullPath, data, runtime.GOOS)
+}
+
+func (c *Config) mergeDropIn(name, fullPath string, data []byte, goos string) error {
 	var di DropInConfig
 	md, err := toml.Decode(string(data), &di)
 	if err != nil {
@@ -116,12 +127,23 @@ func (c *Config) MergeDropIn(name, fullPath string, data []byte) error {
 		return fmt.Errorf("unsupported drop-in keys: %s", strings.Join(keys, ", "))
 	}
 
-	if di.Backup.Profile != "" && !isSafeName(di.Backup.Profile) {
-		return fmt.Errorf("invalid backup profile name %q", di.Backup.Profile)
+	if di.Backup.Profile != "" {
+		if !isSafeName(di.Backup.Profile) {
+			return fmt.Errorf("invalid backup profile name %q", di.Backup.Profile)
+		}
+		existing, exists := c.Backup.Profiles[di.Backup.Profile]
+		if !exists && len(appendUniqueTargets(existing.Targets, di.Backup.Targets)) == 0 {
+			return fmt.Errorf("backup profile %q requires at least one target", di.Backup.Profile)
+		}
 	}
 
-	if err := c.validateDropInHooks(di.Hooks); err != nil {
+	if err := c.checkDropInHooks(di.Hooks, &md); err != nil {
 		return err
+	}
+
+	applyHookDefaults(&di.Hooks, goos, &md)
+	if errs := checkHooks(di.Hooks); len(errs) > 0 {
+		return errors.Join(errs...)
 	}
 
 	if di.Backup.Profile == "" {
@@ -133,7 +155,11 @@ func (c *Config) MergeDropIn(name, fullPath string, data []byte) error {
 		}
 		prof, exists := c.Backup.Profiles[di.Backup.Profile]
 		if !exists && prof.OneFileSystem == nil {
-			prof.OneFileSystem = boolPtr(resolveOneFileSystem(c.Backup.OneFileSystem))
+			defaultOneFS := goos != "windows"
+			if c.Backup.OneFileSystem != nil {
+				defaultOneFS = *c.Backup.OneFileSystem
+			}
+			prof.OneFileSystem = boolPtr(defaultOneFS)
 		}
 		prof.Targets = appendUniqueTargets(prof.Targets, di.Backup.Targets)
 		prof.ExtraExcludes = appendUnique(prof.ExtraExcludes, di.Backup.ExtraExcludes)
@@ -188,12 +214,12 @@ func (c *Config) MergeDropIn(name, fullPath string, data []byte) error {
 	return nil
 }
 
-func (c *Config) validateDropInHooks(dh HooksConfig) error {
+func (c *Config) checkDropInHooks(dh HooksConfig, md *toml.MetaData) error {
 	if dh.Proxmox.Enabled {
 		if c.Hooks.Proxmox.Enabled {
 			return errors.New("hooks.proxmox is already enabled")
 		}
-	} else if proxmoxHasFields(dh.Proxmox) {
+	} else if proxmoxHasFields(dh.Proxmox, md) {
 		return errors.New("hooks.proxmox sets fields while enabled is false")
 	}
 
@@ -201,7 +227,7 @@ func (c *Config) validateDropInHooks(dh HooksConfig) error {
 		if c.Hooks.OPNsense.Enabled {
 			return errors.New("hooks.opnsense is already enabled")
 		}
-	} else if opnsenseHasFields(dh.OPNsense) {
+	} else if opnsenseHasFields(dh.OPNsense, md) {
 		return errors.New("hooks.opnsense sets fields while enabled is false")
 	}
 
@@ -209,7 +235,7 @@ func (c *Config) validateDropInHooks(dh HooksConfig) error {
 		if c.Hooks.VictoriaMetrics.Enabled {
 			return errors.New("hooks.victoriametrics is already enabled")
 		}
-	} else if vmetricsHasFields(dh.VictoriaMetrics) {
+	} else if vmetricsHasFields(dh.VictoriaMetrics, md) {
 		return errors.New("hooks.victoriametrics sets fields while enabled is false")
 	}
 
@@ -217,7 +243,7 @@ func (c *Config) validateDropInHooks(dh HooksConfig) error {
 		if c.Hooks.VictoriaLogs.Enabled {
 			return errors.New("hooks.victorialogs is already enabled")
 		}
-	} else if vlogsHasFields(dh.VictoriaLogs) {
+	} else if vlogsHasFields(dh.VictoriaLogs, md) {
 		return errors.New("hooks.victorialogs sets fields while enabled is false")
 	}
 
@@ -395,18 +421,29 @@ func (r InspectReport) HasHook(name string) bool {
 	return false
 }
 
-// HasDropIn reports whether the report contains a drop-in file with name (with or without .toml).
+// HasDropIn reports whether the report contains a drop-in file matching name, with or without a .toml suffix.
 func (r InspectReport) HasDropIn(name string) bool {
-	alt := name
-	if !strings.HasSuffix(strings.ToLower(alt), ".toml") {
-		alt += ".toml"
-	}
+	wantBase, hasExt := stripTOMLExt(name)
 	for _, di := range r.DropIns {
-		if di.Name == name || di.Name == alt {
+		if di.Name == name {
+			return true
+		}
+		diBase, diHasExt := stripTOMLExt(di.Name)
+		if !hasExt && diHasExt && diBase == wantBase {
+			return true
+		}
+		if hasExt && diHasExt && diBase == wantBase && strings.EqualFold(di.Name[len(diBase):], name[len(wantBase):]) {
 			return true
 		}
 	}
 	return false
+}
+
+func stripTOMLExt(name string) (string, bool) {
+	if len(name) >= 5 && strings.EqualFold(name[len(name)-5:], ".toml") {
+		return name[:len(name)-5], true
+	}
+	return name, false
 }
 
 func isDropInFilename(name, goos string) bool {
@@ -416,16 +453,21 @@ func isDropInFilename(name, goos string) bool {
 	return strings.HasSuffix(name, ".toml")
 }
 
-func proxmoxHasFields(p ProxmoxHookConfig) bool {
+func proxmoxHasFields(p ProxmoxHookConfig, md *toml.MetaData) bool {
 	return p.ConfigDB != "" ||
 		p.BackupDir != "" ||
 		p.RetentionDays != nil ||
 		p.DumpVMConfigs ||
 		p.SQLiteBinary != "" ||
-		p.QMBinary != ""
+		p.QMBinary != "" ||
+		isDefined(md, "hooks", "proxmox", "config_db") ||
+		isDefined(md, "hooks", "proxmox", "backup_dir") ||
+		isDefined(md, "hooks", "proxmox", "dump_vm_configs") ||
+		isDefined(md, "hooks", "proxmox", "sqlite_binary") ||
+		isDefined(md, "hooks", "proxmox", "qm_binary")
 }
 
-func opnsenseHasFields(o OPNsenseHookConfig) bool {
+func opnsenseHasFields(o OPNsenseHookConfig, md *toml.MetaData) bool {
 	return o.Host != "" ||
 		o.KeyFile != "" ||
 		o.SecretFile != "" ||
@@ -434,26 +476,47 @@ func opnsenseHasFields(o OPNsenseHookConfig) bool {
 		o.RetentionDays != nil ||
 		o.CACertFile != "" ||
 		o.InsecureTLS ||
-		o.Timeout.Duration != 0
+		o.Timeout.Duration != 0 ||
+		isDefined(md, "hooks", "opnsense", "host") ||
+		isDefined(md, "hooks", "opnsense", "key_file") ||
+		isDefined(md, "hooks", "opnsense", "secret_file") ||
+		isDefined(md, "hooks", "opnsense", "backup_dir") ||
+		isDefined(md, "hooks", "opnsense", "file_prefix") ||
+		isDefined(md, "hooks", "opnsense", "ca_cert_file") ||
+		isDefined(md, "hooks", "opnsense", "insecure_tls") ||
+		isDefined(md, "hooks", "opnsense", "timeout")
 }
 
-func vmetricsHasFields(v VMetricsHookConfig) bool {
+func vmetricsHasFields(v VMetricsHookConfig, md *toml.MetaData) bool {
 	return v.Endpoint != "" ||
 		v.PodmanContainer != "" ||
 		v.PodmanBinary != "" ||
 		v.CACertFile != "" ||
 		v.InsecureTLS ||
-		v.Timeout.Duration != 0
+		v.Timeout.Duration != 0 ||
+		isDefined(md, "hooks", "victoriametrics", "endpoint") ||
+		isDefined(md, "hooks", "victoriametrics", "podman_container") ||
+		isDefined(md, "hooks", "victoriametrics", "podman_binary") ||
+		isDefined(md, "hooks", "victoriametrics", "ca_cert_file") ||
+		isDefined(md, "hooks", "victoriametrics", "insecure_tls") ||
+		isDefined(md, "hooks", "victoriametrics", "timeout")
 }
 
-func vlogsHasFields(v VLogsHookConfig) bool {
+func vlogsHasFields(v VLogsHookConfig, md *toml.MetaData) bool {
 	return v.Endpoint != "" ||
 		v.PodmanPod != "" ||
 		v.HelperImage != "" ||
 		v.PodmanBinary != "" ||
 		v.CACertFile != "" ||
 		v.InsecureTLS ||
-		v.Timeout.Duration != 0
+		v.Timeout.Duration != 0 ||
+		isDefined(md, "hooks", "victorialogs", "endpoint") ||
+		isDefined(md, "hooks", "victorialogs", "podman_pod") ||
+		isDefined(md, "hooks", "victorialogs", "helper_image") ||
+		isDefined(md, "hooks", "victorialogs", "podman_binary") ||
+		isDefined(md, "hooks", "victorialogs", "ca_cert_file") ||
+		isDefined(md, "hooks", "victorialogs", "insecure_tls") ||
+		isDefined(md, "hooks", "victorialogs", "timeout")
 }
 
 func cleanTargetPath(p string) string {

@@ -5,9 +5,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -62,6 +65,18 @@ func (m *recordingMetrics) find(name string) []metricSample {
 	return out
 }
 
+func (m *recordingMetrics) findOp(name, op string) []metricSample {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []metricSample
+	for _, s := range m.samples {
+		if s.name == name && s.labels["operation"] == op {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 type scriptedRunner struct {
 	mu     sync.Mutex
 	events []string
@@ -85,6 +100,18 @@ func (r *scriptedRunner) snapshotEvents() []string {
 	return append([]string(nil), r.events...)
 }
 
+type scriptedLocker struct {
+	acquireFn func(ctx context.Context, name string, timeout time.Duration, exclusive bool) (lock.ReleaseFunc, error)
+}
+
+func (l *scriptedLocker) Acquire(ctx context.Context, name string, timeout time.Duration) (lock.ReleaseFunc, error) {
+	return l.acquireFn(ctx, name, timeout, true)
+}
+
+func (l *scriptedLocker) AcquireShared(ctx context.Context, name string, timeout time.Duration) (lock.ReleaseFunc, error) {
+	return l.acquireFn(ctx, name, timeout, false)
+}
+
 type failingCloseShipper struct {
 	closeErr error
 }
@@ -99,6 +126,13 @@ type failingWriteCloser struct {
 
 func (f failingWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
 func (f failingWriteCloser) Close() error                { return f.closeErr }
+
+func writeExecutableScript(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+		t.Fatalf("write script %q: %v", path, err)
+	}
+}
 
 func newTestConfig(t *testing.T) (*config.Config, string) {
 	t.Helper()
@@ -148,6 +182,94 @@ command = "fake-post"
 		t.Fatalf("parse test config: %v", err)
 	}
 	return cfg, dir
+}
+
+func TestNewServiceNilConfigDoesNotPanic(t *testing.T) {
+	svc := NewService(Dependencies{})
+	if svc == nil || svc.cfg == nil {
+		t.Fatalf("expected non-nil Service and Config when Dependencies.Config is nil")
+	}
+}
+
+func TestNonZeroExitCodeNormalization(t *testing.T) {
+	tests := []struct {
+		in   int
+		want int
+	}{
+		{in: 0, want: 1},
+		{in: 1, want: 1},
+		{in: 3, want: 3},
+		{in: ExitCodeLockTimeout, want: ExitCodeLockTimeout},
+	}
+	for _, tc := range tests {
+		if got := nonZero(tc.in); got != tc.want {
+			t.Errorf("nonZero(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestPostHookCleanupBudget(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  config.HooksConfig
+		want time.Duration
+	}{
+		{
+			name: "empty hooks use 5 minute baseline floor",
+			cfg:  config.HooksConfig{},
+			want: 5 * time.Minute,
+		},
+		{
+			name: "single default custom post hook gets default plus slack",
+			cfg: config.HooksConfig{
+				Post: []config.CustomHookConfig{{Name: "p1", Command: "true"}},
+			},
+			want: 6 * time.Minute,
+		},
+		{
+			name: "custom post timeout over 5 minutes is honored",
+			cfg: config.HooksConfig{
+				Post: []config.CustomHookConfig{
+					{Name: "p1", Command: "true", Timeout: config.Duration{Duration: 8 * time.Minute}},
+				},
+			},
+			want: 9 * time.Minute,
+		},
+		{
+			name: "custom post plus VM and VL timeouts sum with slack",
+			cfg: config.HooksConfig{
+				Post: []config.CustomHookConfig{
+					{Name: "p1", Command: "true", Timeout: config.Duration{Duration: 4 * time.Minute}},
+				},
+				VictoriaMetrics: config.VMetricsHookConfig{
+					Enabled: true,
+					Timeout: config.Duration{Duration: 2 * time.Minute},
+				},
+				VictoriaLogs: config.VLogsHookConfig{
+					Enabled: true,
+					Timeout: config.Duration{Duration: 3 * time.Minute},
+				},
+			},
+			want: 10 * time.Minute,
+		},
+		{
+			name: "huge timeouts saturate at 30 minute cap without overflow",
+			cfg: config.HooksConfig{
+				Post: []config.CustomHookConfig{
+					{Name: "huge1", Command: "true", Timeout: config.Duration{Duration: time.Duration(math.MaxInt64)}},
+					{Name: "huge2", Command: "true", Timeout: config.Duration{Duration: time.Hour}},
+				},
+			},
+			want: 30 * time.Minute,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := postHookCleanupBudget(tc.cfg); got != tc.want {
+				t.Fatalf("postHookCleanupBudget() = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestBackupHappyPathAndProfiles(t *testing.T) {
@@ -287,7 +409,7 @@ func TestBackupAutoUpdateVersionExportAndPostHookOnFailure(t *testing.T) {
 }
 
 func TestBackupAutoUpdateFailBackupAndCancel(t *testing.T) {
-	t.Run("AutoUpdateFailBackup normalizes zero exit code before pushing metric", func(t *testing.T) {
+	t.Run("AutoUpdateFailBackup stops before hooks and backup on non-zero exit", func(t *testing.T) {
 		cfg, _ := newTestConfig(t)
 		cfg.Repository.AutoUpdate = true
 		cfg.Repository.AutoUpdateFailBackup = true
@@ -295,22 +417,54 @@ func TestBackupAutoUpdateFailBackupAndCancel(t *testing.T) {
 		sr := &scriptedRunner{
 			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
 				if spec.Name == "fake-restic" && spec.Args[0] == "self-update" {
-					return 0, errors.New("network unreachable")
+					return 2, errors.New("exit status 2")
 				}
 				return 0, nil
 			},
 		}
 		svc := NewService(Dependencies{Config: cfg, Metrics: metrics, Runner: sr})
 		code, err := svc.Backup(context.Background(), "")
-		if code != 1 || err == nil {
-			t.Fatalf("expected failure code 1, got code=%d err=%v", code, err)
+		if code != 2 || err == nil {
+			t.Fatalf("expected failure code 2, got code=%d err=%v", code, err)
 		}
 		if got := sr.snapshotEvents(); len(got) != 1 || got[0] != "fake-restic self-update" {
 			t.Fatalf("expected stop after self-update, got %v", got)
 		}
 		samples := metrics.find("restic_self_update_status")
-		if len(samples) != 1 || samples[0].value != 1 {
-			t.Fatalf("expected normalized restic_self_update_status=1, got %+v", samples)
+		if len(samples) != 1 || samples[0].value != 2 {
+			t.Fatalf("expected restic_self_update_status=2, got %+v", samples)
+		}
+	})
+
+	t.Run("AutoUpdateFailBackup false continues to backup after self-update error", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		cfg.Repository.AutoUpdate = true
+		cfg.Repository.AutoUpdateFailBackup = false
+		metrics := &recordingMetrics{}
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				if spec.Name == "fake-restic" && len(spec.Args) > 0 {
+					switch spec.Args[0] {
+					case "self-update":
+						return 2, errors.New("exit status 2")
+					case "version":
+						_, _ = spec.Stdout.Write([]byte("restic 0.17.3\n"))
+					}
+				}
+				return 0, nil
+			},
+		}
+		svc := NewService(Dependencies{Config: cfg, Metrics: metrics, Runner: sr})
+		code, err := svc.Backup(context.Background(), "")
+		if code != 0 || err != nil {
+			t.Fatalf("expected backup to succeed after non-fatal self-update failure, got code=%d err=%v", code, err)
+		}
+		want := []string{"fake-restic self-update", "fake-restic version", "fake-pre", "fake-restic backup", "fake-post"}
+		if strings.Join(sr.snapshotEvents(), "|") != strings.Join(want, "|") {
+			t.Fatalf("unexpected call order: got %v want %v", sr.snapshotEvents(), want)
+		}
+		if samples := metrics.find("restic_self_update_status"); len(samples) != 1 || samples[0].value != 2 {
+			t.Fatalf("expected restic_self_update_status=2, got %+v", samples)
 		}
 	})
 
@@ -336,6 +490,323 @@ func TestBackupAutoUpdateFailBackupAndCancel(t *testing.T) {
 		}
 		if got := sr.snapshotEvents(); len(got) != 1 || got[0] != "fake-restic self-update" {
 			t.Fatalf("expected no commands after canceled self-update, got %v", got)
+		}
+	})
+}
+
+func TestBackupCancellationAndScopedPostHooks(t *testing.T) {
+	t.Run("pre-canceled ctx with AutoUpdate false skips pre and post hooks", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		cfg.Repository.AutoUpdate = false
+
+		// Use a permissive locker so the test exercises Backup's internal ctx.Err() guard directly.
+		permissiveLocker := &scriptedLocker{
+			acquireFn: func(_ context.Context, _ string, _ time.Duration, _ bool) (lock.ReleaseFunc, error) {
+				return func() error { return nil }, nil
+			},
+		}
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, _ runner.CommandSpec) (int, error) {
+				return 0, nil
+			},
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		svc := NewService(Dependencies{Config: cfg, Locker: permissiveLocker, Runner: sr})
+		code, err := svc.Backup(ctx, "")
+		if code != 1 || !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected code=1 context.Canceled, got code=%d err=%v", code, err)
+		}
+		if got := sr.snapshotEvents(); len(got) != 0 {
+			t.Fatalf("expected zero commands on pre-canceled ctx, got %v", got)
+		}
+	})
+
+	t.Run("cancel during Version skips pre and post hooks", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		cfg.Repository.AutoUpdate = false
+		ctx, cancel := context.WithCancel(context.Background())
+
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				if spec.Name == "fake-restic" && spec.Args[0] == "version" {
+					cancel()
+					return 1, context.Canceled
+				}
+				return 0, nil
+			},
+		}
+		svc := NewService(Dependencies{Config: cfg, Runner: sr})
+		code, err := svc.Backup(ctx, "")
+		if code != 1 || !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected code=1 context.Canceled, got code=%d err=%v", code, err)
+		}
+		if got := sr.snapshotEvents(); len(got) != 1 || got[0] != "fake-restic version" {
+			t.Fatalf("expected only version command before cancel, got %v", got)
+		}
+	})
+
+	t.Run("partial RunPre failure cleans up only completed SQLite hook and skips VM and custom Post", func(t *testing.T) {
+		cfg, dir := newTestConfig(t)
+		cfg.Repository.AutoUpdate = false
+		cfg.Hooks.Pre = nil
+
+		now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+		oldTime := now.AddDate(0, 0, -20)
+
+		db1Src := filepath.Join(dir, "db1.sqlite")
+		db2Src := filepath.Join(dir, "db2.sqlite")
+		if err := os.WriteFile(db1Src, []byte("db1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(db2Src, []byte("db2"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		db1Dir := filepath.Join(dir, "db1-bak")
+		db2Dir := filepath.Join(dir, "db2-bak")
+		if err := os.MkdirAll(db1Dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(db2Dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		db1Old := filepath.Join(db1Dir, "db1_old.db")
+		db2Old := filepath.Join(db2Dir, "db2_old.db")
+		if err := os.WriteFile(db1Old, []byte("old1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(db2Old, []byte("old2"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(db1Old, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(db2Old, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg.Hooks.SQLite = []config.SQLiteHookConfig{
+			{
+				Name:          "db1",
+				SourceDB:      db1Src,
+				BackupDir:     db1Dir,
+				FilePrefix:    "db1_",
+				FileSuffix:    ".db",
+				RetentionDays: config.IntPtr(7),
+				SQLiteBinary:  "fake-sqlite",
+			},
+			{
+				Name:          "db2",
+				SourceDB:      db2Src,
+				BackupDir:     db2Dir,
+				FilePrefix:    "db2_",
+				FileSuffix:    ".db",
+				RetentionDays: config.IntPtr(7),
+				SQLiteBinary:  "fake-sqlite",
+			},
+		}
+		cfg.Hooks.VictoriaMetrics = config.VMetricsHookConfig{
+			Enabled:         true,
+			PodmanContainer: "vm",
+			PodmanBinary:    "fake-podman",
+		}
+		cfg.Hooks.Post = []config.CustomHookConfig{
+			{Name: "post1", Command: "fake-post"},
+		}
+
+		sqliteCalls := 0
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				if spec.Name == "fake-restic" && spec.Args[0] == "version" {
+					_, _ = spec.Stdout.Write([]byte("restic 0.17.3\n"))
+					return 0, nil
+				}
+				if spec.Name == "fake-sqlite" {
+					sqliteCalls++
+					if sqliteCalls == 1 {
+						// Populate the reserved temp file with a valid 16-byte SQLite header.
+						last := spec.Args[len(spec.Args)-1]
+						trimmed := strings.TrimPrefix(last, ".backup '")
+						tmpPath := strings.TrimSuffix(trimmed, "'")
+						if wErr := os.WriteFile(tmpPath, []byte("SQLite format 3\x00"), 0o600); wErr != nil {
+							return 1, wErr
+						}
+						return 0, nil
+					}
+					return 1, errors.New("db2 locked")
+				}
+				return 0, nil
+			},
+		}
+
+		svc := NewService(Dependencies{
+			Config: cfg,
+			Runner: sr,
+			Now:    func() time.Time { return now },
+		})
+
+		code, err := svc.Backup(context.Background(), "")
+		if code != 1 || err == nil || !strings.Contains(err.Error(), "db2 locked") {
+			t.Fatalf("expected db2 pre-hook error, got code=%d err=%v", code, err)
+		}
+		// SQLite #1 old backup must be pruned by scoped RunPostTracked.
+		if _, statErr := os.Stat(db1Old); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected db1 old backup to be pruned, statErr=%v", statErr)
+		}
+		// SQLite #2 did not complete, so its old backup must remain untouched.
+		if _, statErr := os.Stat(db2Old); statErr != nil {
+			t.Fatalf("expected db2 old backup to remain untouched, statErr=%v", statErr)
+		}
+		for _, ev := range sr.snapshotEvents() {
+			if strings.HasPrefix(ev, "fake-podman") || strings.HasPrefix(ev, "fake-post") {
+				t.Fatalf("expected VM and custom post hooks to be skipped, got events %v", sr.snapshotEvents())
+			}
+		}
+	})
+
+	t.Run("first pre-hook failing before any started skips RunPost", func(t *testing.T) {
+		cfg, dir := newTestConfig(t)
+		cfg.Repository.AutoUpdate = false
+		cfg.Hooks.Pre = nil
+		cfg.Hooks.SQLite = []config.SQLiteHookConfig{
+			{
+				Name:         "db1",
+				SourceDB:     filepath.Join(dir, "missing.sqlite"),
+				BackupDir:    filepath.Join(dir, "bak"),
+				FilePrefix:   "db1_",
+				FileSuffix:   ".db",
+				SQLiteBinary: "fake-sqlite",
+			},
+		}
+
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				if spec.Name == "fake-restic" && spec.Args[0] == "version" {
+					_, _ = spec.Stdout.Write([]byte("restic 0.17.3\n"))
+				}
+				return 0, nil
+			},
+		}
+		svc := NewService(Dependencies{Config: cfg, Runner: sr})
+		code, err := svc.Backup(context.Background(), "")
+		if code != 1 || err == nil {
+			t.Fatalf("expected SQLite pre-hook error, got code=%d err=%v", code, err)
+		}
+		for _, ev := range sr.snapshotEvents() {
+			if strings.HasPrefix(ev, "fake-post") {
+				t.Fatalf("expected post-hook skipped when no pre-hook started, got %v", sr.snapshotEvents())
+			}
+		}
+	})
+
+	t.Run("post-only hooks execute when no pre-hooks are configured", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		cfg.Repository.AutoUpdate = false
+		cfg.Hooks.Pre = nil
+
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				if spec.Name == "fake-restic" && spec.Args[0] == "version" {
+					_, _ = spec.Stdout.Write([]byte("restic 0.17.3\n"))
+				}
+				return 0, nil
+			},
+		}
+		svc := NewService(Dependencies{Config: cfg, Runner: sr})
+		code, err := svc.Backup(context.Background(), "")
+		if code != 0 || err != nil {
+			t.Fatalf("backup failed: code=%d err=%v", code, err)
+		}
+		want := []string{"fake-restic version", "fake-restic backup", "fake-post"}
+		if strings.Join(sr.snapshotEvents(), "|") != strings.Join(want, "|") {
+			t.Fatalf("expected post-only hook to run, got %v want %v", sr.snapshotEvents(), want)
+		}
+	})
+
+	t.Run("all targets missing skips backup and post_chown but runs post-hooks", func(t *testing.T) {
+		cfg, dir := newTestConfig(t)
+		cfg.Repository.AutoUpdate = false
+		cfg.Backup.Targets = []string{filepath.Join(dir, "missing-only")}
+		cfg.Backup.PostChown = config.ChownConfig{
+			Enabled: true,
+			Path:    dir,
+			UID:     config.IntPtr(1000),
+			GID:     config.IntPtr(1000),
+		}
+
+		chownCalled := false
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				if spec.Name == "fake-restic" && spec.Args[0] == "version" {
+					_, _ = spec.Stdout.Write([]byte("restic 0.17.3\n"))
+				}
+				return 0, nil
+			},
+		}
+		svc := NewService(Dependencies{
+			Config: cfg,
+			Runner: sr,
+			Chown: func(_ context.Context, _ config.ChownConfig, _ io.Writer) error {
+				chownCalled = true
+				return nil
+			},
+		})
+		code, err := svc.Backup(context.Background(), "")
+		if code != 1 || err == nil || !strings.Contains(err.Error(), "no backup targets exist") {
+			t.Fatalf("expected 'no backup targets exist' error, got code=%d err=%v", code, err)
+		}
+		want := []string{"fake-restic version", "fake-pre", "fake-post"}
+		if strings.Join(sr.snapshotEvents(), "|") != strings.Join(want, "|") {
+			t.Fatalf("expected restic backup skipped and post-hooks run, got %v want %v", sr.snapshotEvents(), want)
+		}
+		if chownCalled {
+			t.Fatalf("expected post_chown skipped when backup never ran")
+		}
+	})
+
+	t.Run("mid-backup cancel gives RunPost a non-canceled context honoring custom post timeout", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		cfg.Repository.AutoUpdate = false
+		cfg.Hooks.Post = []config.CustomHookConfig{
+			{Name: "long-post", Command: "fake-post", Timeout: config.Duration{Duration: 8 * time.Minute}},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var postCtxErr error
+		var postRemaining time.Duration
+
+		sr := &scriptedRunner{
+			fn: func(cmdCtx context.Context, spec runner.CommandSpec) (int, error) {
+				if spec.Name == "fake-restic" && len(spec.Args) > 0 {
+					switch spec.Args[0] {
+					case "version":
+						_, _ = spec.Stdout.Write([]byte("restic 0.17.3\n"))
+					case "backup":
+						cancel()
+						return 1, context.Canceled
+					}
+				}
+				if spec.Name == "fake-post" {
+					postCtxErr = cmdCtx.Err()
+					if dl, ok := cmdCtx.Deadline(); ok {
+						postRemaining = time.Until(dl)
+					}
+				}
+				return 0, nil
+			},
+		}
+
+		svc := NewService(Dependencies{Config: cfg, Runner: sr})
+		code, err := svc.Backup(ctx, "")
+		if code != 1 || !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected backup context.Canceled exit 1, got code=%d err=%v", code, err)
+		}
+		if postCtxErr != nil {
+			t.Fatalf("expected non-canceled context in post-hook, got %v", postCtxErr)
+		}
+		if postRemaining < 7*time.Minute || postRemaining > 9*time.Minute {
+			t.Fatalf("expected post-hook deadline near 8m (not truncated to 5m), got %v", postRemaining)
 		}
 	})
 }
@@ -474,84 +945,168 @@ func TestBackupCompletesThenErrorsOnMissingOrEmptyTargets(t *testing.T) {
 	}
 }
 
-func TestSelfUpdateSuccessAndFailureNormalization(t *testing.T) {
-	cfg, _ := newTestConfig(t)
-	metrics := &recordingMetrics{}
-
-	sr := &scriptedRunner{
-		fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
-			if spec.Args[0] == "self-update" {
+func TestSelfUpdateSuccessFailureAndVersionWarning(t *testing.T) {
+	t.Run("success exports updated version", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		metrics := &recordingMetrics{}
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				if spec.Args[0] == "version" {
+					_, _ = spec.Stdout.Write([]byte("restic 0.18.0\n"))
+				}
 				return 0, nil
-			}
-			if spec.Args[0] == "version" {
-				_, _ = spec.Stdout.Write([]byte("restic 0.18.0\n"))
-				return 0, nil
-			}
-			return 0, nil
-		},
-	}
+			},
+		}
 
-	svc := NewService(Dependencies{Config: cfg, Metrics: metrics, Runner: sr})
-	if code, err := svc.SelfUpdate(context.Background()); code != 0 || err != nil {
-		t.Fatalf("SelfUpdate failed: code=%d err=%v", code, err)
-	}
-	if got := metrics.find("restic_version_info"); len(got) != 1 || got[0].labels["version"] != "0.18.0" {
-		t.Fatalf("expected version metric 0.18.0, got %+v", got)
-	}
-
-	// Failure with zero exit code normalizes metric to 1.
-	metrics2 := &recordingMetrics{}
-	sr2 := &scriptedRunner{
-		fn: func(_ context.Context, _ runner.CommandSpec) (int, error) {
-			return 0, errors.New("checksum mismatch")
-		},
-	}
-	svc2 := NewService(Dependencies{Config: cfg, Metrics: metrics2, Runner: sr2})
-	code, err := svc2.SelfUpdate(context.Background())
-	if code != 1 || err == nil {
-		t.Fatalf("expected code=1 error, got code=%d err=%v", code, err)
-	}
-	if got := metrics2.find("restic_self_update_status"); len(got) != 1 || got[0].value != 1 {
-		t.Fatalf("expected normalized restic_self_update_status=1, got %+v", got)
-	}
-}
-
-func TestForgetRunsChownEvenWhenResticForgetFails(t *testing.T) {
-	cfg, dir := newTestConfig(t)
-	cfg.Maintenance.Chown = config.ChownConfig{
-		Enabled: true,
-		Path:    dir,
-		UID:     config.IntPtr(1000),
-		GID:     config.IntPtr(1000),
-	}
-
-	chownCalled := false
-	sr := &scriptedRunner{
-		fn: func(_ context.Context, _ runner.CommandSpec) (int, error) {
-			return 2, errors.New("prune failed")
-		},
-	}
-	svc := NewService(Dependencies{
-		Config: cfg,
-		Runner: sr,
-		Chown: func(_ context.Context, _ config.ChownConfig, out io.Writer) error {
-			chownCalled = true
-			_, _ = io.WriteString(out, "[chown] ran after failed forget\n")
-			return nil
-		},
+		svc := NewService(Dependencies{Config: cfg, Metrics: metrics, Runner: sr})
+		if code, err := svc.SelfUpdate(context.Background()); code != 0 || err != nil {
+			t.Fatalf("SelfUpdate failed: code=%d err=%v", code, err)
+		}
+		if got := metrics.find("restic_version_info"); len(got) != 1 || got[0].labels["version"] != "0.18.0" {
+			t.Fatalf("expected version metric 0.18.0, got %+v", got)
+		}
 	})
 
-	code, err := svc.Forget(context.Background())
-	if code != 2 || err == nil {
-		t.Fatalf("expected exit 2 error, got code=%d err=%v", code, err)
-	}
-	if !chownCalled {
-		t.Fatalf("expected chown to run after failed restic forget")
-	}
-	forgetLog, rErr := os.ReadFile(filepath.Join(cfg.Runtime.LogDir, "forget_stdout.log"))
-	if rErr != nil || !strings.Contains(string(forgetLog), "[chown] ran after failed forget") {
-		t.Fatalf("expected chown output inside forget log, err=%v log=%q", rErr, string(forgetLog))
-	}
+	t.Run("non-zero self-update exit propagates code and metric", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		metrics := &recordingMetrics{}
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, _ runner.CommandSpec) (int, error) {
+				return 2, errors.New("checksum mismatch")
+			},
+		}
+		svc := NewService(Dependencies{Config: cfg, Metrics: metrics, Runner: sr})
+		code, err := svc.SelfUpdate(context.Background())
+		if code != 2 || err == nil {
+			t.Fatalf("expected code=2 error, got code=%d err=%v", code, err)
+		}
+		if got := metrics.find("restic_self_update_status"); len(got) != 1 || got[0].value != 2 {
+			t.Fatalf("expected restic_self_update_status=2, got %+v", got)
+		}
+	})
+
+	t.Run("post-update version error logs WARNING to stderr", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		metrics := &recordingMetrics{}
+		var errBuf bytes.Buffer
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				if spec.Args[0] == "version" {
+					return 1, errors.New("version command unavailable")
+				}
+				return 0, nil
+			},
+		}
+		svc := NewService(Dependencies{
+			Config:     cfg,
+			Metrics:    metrics,
+			Runner:     sr,
+			ConsoleErr: &errBuf,
+		})
+		code, err := svc.SelfUpdate(context.Background())
+		if code != 0 || err != nil {
+			t.Fatalf("expected SelfUpdate to succeed despite version warning, got code=%d err=%v", code, err)
+		}
+		if !strings.Contains(errBuf.String(), "WARNING: query restic version failed") {
+			t.Fatalf("expected WARNING on stderr, got %q", errBuf.String())
+		}
+		if got := metrics.find("restic_version_info"); len(got) != 0 {
+			t.Fatalf("expected no restic_version_info on version error, got %+v", got)
+		}
+	})
+}
+
+func TestForgetChownOutcomesAndCancel(t *testing.T) {
+	t.Run("runs chown even when restic forget fails", func(t *testing.T) {
+		cfg, dir := newTestConfig(t)
+		cfg.Maintenance.Chown = config.ChownConfig{
+			Enabled: true,
+			Path:    dir,
+			UID:     config.IntPtr(1000),
+			GID:     config.IntPtr(1000),
+		}
+
+		chownCalled := false
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, _ runner.CommandSpec) (int, error) {
+				return 2, errors.New("prune failed")
+			},
+		}
+		svc := NewService(Dependencies{
+			Config: cfg,
+			Runner: sr,
+			Chown: func(_ context.Context, _ config.ChownConfig, out io.Writer) error {
+				chownCalled = true
+				_, _ = io.WriteString(out, "[chown] ran after failed forget\n")
+				return nil
+			},
+		})
+
+		code, err := svc.Forget(context.Background())
+		if code != 2 || err == nil {
+			t.Fatalf("expected exit 2 error, got code=%d err=%v", code, err)
+		}
+		if !chownCalled {
+			t.Fatalf("expected chown to run after failed restic forget")
+		}
+		forgetLog, rErr := os.ReadFile(filepath.Join(cfg.Runtime.LogDir, "forget_stdout.log"))
+		if rErr != nil || !strings.Contains(string(forgetLog), "[chown] ran after failed forget") {
+			t.Fatalf("expected chown output inside forget log, err=%v log=%q", rErr, string(forgetLog))
+		}
+	})
+
+	t.Run("chown failure returns exit 1 wrapping errMaintenanceChown", func(t *testing.T) {
+		cfg, dir := newTestConfig(t)
+		cfg.Maintenance.Chown = config.ChownConfig{
+			Enabled: true,
+			Path:    dir,
+			UID:     config.IntPtr(1000),
+		}
+		sr := &scriptedRunner{fn: func(_ context.Context, _ runner.CommandSpec) (int, error) { return 0, nil }}
+		svc := NewService(Dependencies{
+			Config: cfg,
+			Runner: sr,
+			Chown: func(_ context.Context, _ config.ChownConfig, _ io.Writer) error {
+				return errors.New("eperm")
+			},
+		})
+		code, err := svc.Forget(context.Background())
+		if code != 1 || !errors.Is(err, errMaintenanceChown) {
+			t.Fatalf("expected exit 1 wrapping errMaintenanceChown, got code=%d err=%v", code, err)
+		}
+	})
+
+	t.Run("canceled context during forget skips chown", func(t *testing.T) {
+		cfg, dir := newTestConfig(t)
+		cfg.Maintenance.Chown = config.ChownConfig{
+			Enabled: true,
+			Path:    dir,
+			UID:     config.IntPtr(1000),
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		chownCalled := false
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, _ runner.CommandSpec) (int, error) {
+				cancel()
+				return 1, context.Canceled
+			},
+		}
+		svc := NewService(Dependencies{
+			Config: cfg,
+			Runner: sr,
+			Chown: func(_ context.Context, _ config.ChownConfig, _ io.Writer) error {
+				chownCalled = true
+				return nil
+			},
+		})
+		code, err := svc.Forget(ctx)
+		if code != 1 || !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled exit 1, got code=%d err=%v", code, err)
+		}
+		if chownCalled {
+			t.Fatalf("expected chown skipped when context canceled")
+		}
+	})
 }
 
 func TestRepoMaintenanceLockExclusionAndSharing(t *testing.T) {
@@ -574,7 +1129,11 @@ func TestRepoMaintenanceLockExclusionAndSharing(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = rel() }()
+		defer func() {
+			if err := rel(); err != nil {
+				t.Errorf("release repo maintenance lock: %v", err)
+			}
+		}()
 
 		svc := NewService(Dependencies{
 			Config: cfg,
@@ -598,7 +1157,11 @@ func TestRepoMaintenanceLockExclusionAndSharing(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = rel() }()
+		defer func() {
+			if err := rel(); err != nil {
+				t.Errorf("release shared repo maintenance lock: %v", err)
+			}
+		}()
 
 		svc := NewService(Dependencies{
 			Config: cfg,
@@ -612,161 +1175,71 @@ func TestRepoMaintenanceLockExclusionAndSharing(t *testing.T) {
 	})
 
 	t.Run("backup and forget are mutually exclusive", func(t *testing.T) {
-		cfg2, _ := newTestConfig(t)
-		cfg2.Repository.AutoUpdate = false
-		cfg2.Hooks.Pre = nil
-		cfg2.Hooks.Post = nil
-		cfg2.Runtime.LockTimeout.Duration = 60 * time.Millisecond
-		locker2 := lock.NewFileLocker(cfg2.Runtime.LockDir)
-		locker2.PollInterval = 10 * time.Millisecond
+		assertBlocks := func(t *testing.T, triggerArg string, holder func(*Service) (int, error), blocked func(*Service) (int, error)) {
+			t.Helper()
+			cfg2, _ := newTestConfig(t)
+			cfg2.Repository.AutoUpdate = false
+			cfg2.Hooks.Pre = nil
+			cfg2.Hooks.Post = nil
+			cfg2.Runtime.LockTimeout.Duration = 60 * time.Millisecond
+			locker2 := lock.NewFileLocker(cfg2.Runtime.LockDir)
+			locker2.PollInterval = 10 * time.Millisecond
 
-		// Active Backup blocks Forget.
-		backupEntered := make(chan struct{})
-		releaseBackup := make(chan struct{})
-		srBackup := &scriptedRunner{
-			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
-				if spec.Name == "fake-restic" && len(spec.Args) > 0 && spec.Args[0] == "backup" {
-					close(backupEntered)
-					<-releaseBackup
-				}
-				return 0, nil
-			},
-		}
-		svc1 := NewService(Dependencies{Config: cfg2, Locker: locker2, Runner: srBackup})
+			entered := make(chan struct{})
+			releaseCh := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseHolder := func() { releaseOnce.Do(func() { close(releaseCh) }) }
 
-		var wg sync.WaitGroup
-		var backupCode int
-		var backupErr error
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			backupCode, backupErr = svc1.Backup(context.Background(), "")
-		}()
-
-		select {
-		case <-backupEntered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("backup did not start")
-		}
-		if code, err := svc1.Forget(context.Background()); code != ExitCodeLockTimeout || !errors.Is(err, lock.ErrTimeout) {
-			close(releaseBackup)
-			wg.Wait()
-			t.Fatalf("expected Forget lock timeout while Backup runs, got code=%d err=%v", code, err)
-		}
-		close(releaseBackup)
-		wg.Wait()
-		if backupCode != 0 || backupErr != nil {
-			t.Fatalf("backup failed: code=%d err=%v", backupCode, backupErr)
-		}
-
-		// Active Forget blocks Backup.
-		forgetEntered := make(chan struct{})
-		releaseForget := make(chan struct{})
-		srForget := &scriptedRunner{
-			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
-				if spec.Name == "fake-restic" && len(spec.Args) > 0 && spec.Args[0] == "forget" {
-					close(forgetEntered)
-					<-releaseForget
-				}
-				return 0, nil
-			},
-		}
-		svc2 := NewService(Dependencies{Config: cfg2, Locker: locker2, Runner: srForget})
-
-		var forgetCode int
-		var forgetErr error
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			forgetCode, forgetErr = svc2.Forget(context.Background())
-		}()
-
-		select {
-		case <-forgetEntered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("forget did not start")
-		}
-		if code, err := svc2.Backup(context.Background(), ""); code != ExitCodeLockTimeout || !errors.Is(err, lock.ErrTimeout) {
-			close(releaseForget)
-			wg.Wait()
-			t.Fatalf("expected Backup lock timeout while Forget runs, got code=%d err=%v", code, err)
-		}
-		close(releaseForget)
-		wg.Wait()
-		if forgetCode != 0 || forgetErr != nil {
-			t.Fatalf("forget failed: code=%d err=%v", forgetCode, forgetErr)
-		}
-	})
-
-	t.Run("backup and check share repo_maintenance concurrently", func(t *testing.T) {
-		cfg2, _ := newTestConfig(t)
-		cfg2.Repository.AutoUpdate = false
-		cfg2.Hooks.Pre = nil
-		cfg2.Hooks.Post = nil
-		cfg2.Runtime.LockTimeout.Duration = 2 * time.Second
-		locker2 := lock.NewFileLocker(cfg2.Runtime.LockDir)
-		locker2.PollInterval = 10 * time.Millisecond
-
-		backupEntered := make(chan struct{})
-		checkEntered := make(chan struct{})
-		releaseBoth := make(chan struct{})
-
-		sr := &scriptedRunner{
-			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
-				if spec.Name == "fake-restic" && len(spec.Args) > 0 {
-					switch spec.Args[0] {
-					case "backup":
-						close(backupEntered)
-						<-releaseBoth
-					case "check":
-						close(checkEntered)
-						<-releaseBoth
+			sr := &scriptedRunner{
+				fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+					if spec.Name == "fake-restic" && len(spec.Args) > 0 && spec.Args[0] == triggerArg {
+						close(entered)
+						<-releaseCh
 					}
-				}
-				return 0, nil
-			},
+					return 0, nil
+				},
+			}
+			svc := NewService(Dependencies{Config: cfg2, Locker: locker2, Runner: sr})
+
+			var wg sync.WaitGroup
+			var holderCode int
+			var holderErr error
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				holderCode, holderErr = holder(svc)
+			}()
+			defer func() {
+				releaseHolder()
+				wg.Wait()
+			}()
+
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s did not enter", triggerArg)
+			}
+			if code, err := blocked(svc); code != ExitCodeLockTimeout || !errors.Is(err, lock.ErrTimeout) {
+				t.Fatalf("expected lock timeout while %s runs, got code=%d err=%v", triggerArg, code, err)
+			}
+			releaseHolder()
+			wg.Wait()
+			if holderCode != 0 || holderErr != nil {
+				t.Fatalf("%s failed: code=%d err=%v", triggerArg, holderCode, holderErr)
+			}
 		}
 
-		var outBuf, errBuf bytes.Buffer
-		svc := NewService(Dependencies{
-			Config:     cfg2,
-			Locker:     locker2,
-			Runner:     sr,
-			ConsoleOut: &outBuf,
-			ConsoleErr: &errBuf,
-		})
-
-		var wg sync.WaitGroup
-		var backupErr, checkErr error
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			_, backupErr = svc.Backup(context.Background(), "")
-		}()
-		go func() {
-			defer wg.Done()
-			_, checkErr = svc.Check(context.Background(), 1, 7, nil)
-		}()
-
-		select {
-		case <-backupEntered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("backup did not enter concurrently")
-		}
-		select {
-		case <-checkEntered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("check did not enter concurrently with backup")
-		}
-		close(releaseBoth)
-		wg.Wait()
-
-		if backupErr != nil || checkErr != nil {
-			t.Fatalf("concurrent backup/check failed: backupErr=%v checkErr=%v", backupErr, checkErr)
-		}
+		assertBlocks(t, "backup",
+			func(s *Service) (int, error) { return s.Backup(context.Background(), "") },
+			func(s *Service) (int, error) { return s.Forget(context.Background()) },
+		)
+		assertBlocks(t, "forget",
+			func(s *Service) (int, error) { return s.Forget(context.Background()) },
+			func(s *Service) (int, error) { return s.Backup(context.Background(), "") },
+		)
 	})
 
-	t.Run("backup and mirror share repo_maintenance concurrently", func(t *testing.T) {
+	t.Run("backup, check, and mirror share repo_maintenance concurrently", func(t *testing.T) {
 		cfg2, _ := newTestConfig(t)
 		cfg2.Repository.AutoUpdate = false
 		cfg2.Hooks.Pre = nil
@@ -777,18 +1250,24 @@ func TestRepoMaintenanceLockExclusionAndSharing(t *testing.T) {
 		locker2.PollInterval = 10 * time.Millisecond
 
 		backupEntered := make(chan struct{})
+		checkEntered := make(chan struct{})
 		mirrorEntered := make(chan struct{})
-		releaseBoth := make(chan struct{})
+		releaseAllCh := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseAll := func() { releaseOnce.Do(func() { close(releaseAllCh) }) }
 
 		sr := &scriptedRunner{
 			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
-				if spec.Name == "fake-restic" && len(spec.Args) > 0 && spec.Args[0] == "backup" {
+				switch {
+				case spec.Name == "fake-restic" && len(spec.Args) > 0 && spec.Args[0] == "backup":
 					close(backupEntered)
-					<-releaseBoth
-				}
-				if spec.Name == "fake-rclone" {
+					<-releaseAllCh
+				case spec.Name == "fake-restic" && len(spec.Args) > 0 && spec.Args[0] == "check":
+					close(checkEntered)
+					<-releaseAllCh
+				case spec.Name == "fake-rclone":
 					close(mirrorEntered)
-					<-releaseBoth
+					<-releaseAllCh
 				}
 				return 0, nil
 			},
@@ -804,72 +1283,12 @@ func TestRepoMaintenanceLockExclusionAndSharing(t *testing.T) {
 		})
 
 		var wg sync.WaitGroup
-		var backupErr, mirrorErr error
-		wg.Add(2)
+		var backupErr, checkErr, mirrorErr error
+		wg.Add(3)
 		go func() {
 			defer wg.Done()
 			_, backupErr = svc.Backup(context.Background(), "")
 		}()
-		go func() {
-			defer wg.Done()
-			_, mirrorErr = svc.Mirror(context.Background(), "cloud")
-		}()
-
-		select {
-		case <-backupEntered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("backup did not enter concurrently")
-		}
-		select {
-		case <-mirrorEntered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("mirror did not enter concurrently with backup")
-		}
-		close(releaseBoth)
-		wg.Wait()
-
-		if backupErr != nil || mirrorErr != nil {
-			t.Fatalf("concurrent backup/mirror failed: backupErr=%v mirrorErr=%v", backupErr, mirrorErr)
-		}
-	})
-
-	t.Run("check and mirror share repo_maintenance concurrently", func(t *testing.T) {
-		cfg2, _ := newTestConfig(t)
-		cfg2.Runtime.LockTimeout.Duration = 2 * time.Second
-		cfg2.Mirrors = cfg.Mirrors
-		locker2 := lock.NewFileLocker(cfg2.Runtime.LockDir)
-		locker2.PollInterval = 10 * time.Millisecond
-
-		checkEntered := make(chan struct{})
-		mirrorEntered := make(chan struct{})
-		releaseBoth := make(chan struct{})
-
-		sr := &scriptedRunner{
-			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
-				if spec.Name == "fake-restic" && spec.Args[0] == "check" {
-					close(checkEntered)
-					<-releaseBoth
-				}
-				if spec.Name == "fake-rclone" {
-					close(mirrorEntered)
-					<-releaseBoth
-				}
-				return 0, nil
-			},
-		}
-
-		var outBuf, errBuf bytes.Buffer
-		svc := NewService(Dependencies{
-			Config:     cfg2,
-			Locker:     locker2,
-			Runner:     sr,
-			ConsoleOut: &outBuf,
-			ConsoleErr: &errBuf,
-		})
-
-		var wg sync.WaitGroup
-		var checkErr, mirrorErr error
-		wg.Add(2)
 		go func() {
 			defer wg.Done()
 			_, checkErr = svc.Check(context.Background(), 1, 7, nil)
@@ -878,22 +1297,156 @@ func TestRepoMaintenanceLockExclusionAndSharing(t *testing.T) {
 			defer wg.Done()
 			_, mirrorErr = svc.Mirror(context.Background(), "cloud")
 		}()
+		defer func() {
+			releaseAll()
+			wg.Wait()
+		}()
 
-		select {
-		case <-checkEntered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("check did not enter concurrently")
+		for name, ch := range map[string]chan struct{}{
+			"backup": backupEntered,
+			"check":  checkEntered,
+			"mirror": mirrorEntered,
+		} {
+			select {
+			case <-ch:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s did not enter concurrently with peers", name)
+			}
 		}
-		select {
-		case <-mirrorEntered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("mirror did not enter concurrently with check")
-		}
-		close(releaseBoth)
+
+		releaseAll()
 		wg.Wait()
+		if backupErr != nil || checkErr != nil || mirrorErr != nil {
+			t.Fatalf("concurrent operations failed: backup=%v check=%v mirror=%v", backupErr, checkErr, mirrorErr)
+		}
+	})
+}
 
-		if checkErr != nil || mirrorErr != nil {
-			t.Fatalf("concurrent check/mirror failed: checkErr=%v mirrorErr=%v", checkErr, mirrorErr)
+func TestAcquireLocksSharedDeadline(t *testing.T) {
+	t.Run("subsequent lock receives remaining budget from shared deadline", func(t *testing.T) {
+		now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+		var observed []time.Duration
+		locker := &scriptedLocker{
+			acquireFn: func(_ context.Context, name string, timeout time.Duration, _ bool) (lock.ReleaseFunc, error) {
+				observed = append(observed, timeout)
+				if name == "first" {
+					now = now.Add(60 * time.Millisecond)
+				}
+				return func() error { return nil }, nil
+			},
+		}
+		svc := NewService(Dependencies{
+			Locker: locker,
+			Now:    func() time.Time { return now },
+		})
+
+		rels, err := svc.acquireLocks(context.Background(), []lockSpec{
+			{name: "first", exclusive: true},
+			{name: "second", exclusive: false},
+		}, 100*time.Millisecond)
+		if err != nil {
+			t.Fatalf("acquireLocks failed: %v", err)
+		}
+		for _, rel := range rels {
+			if err := rel(); err != nil {
+				t.Fatalf("release lock: %v", err)
+			}
+		}
+		if len(observed) != 2 || observed[0] != 100*time.Millisecond || observed[1] != 40*time.Millisecond {
+			t.Fatalf("expected lock timeouts [100ms, 40ms], got %v", observed)
+		}
+	})
+
+	t.Run("expired shared deadline skips second lock and rolls back first", func(t *testing.T) {
+		now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+		firstReleased := false
+		secondCalled := false
+		locker := &scriptedLocker{
+			acquireFn: func(_ context.Context, name string, _ time.Duration, _ bool) (lock.ReleaseFunc, error) {
+				if name == "first" {
+					now = now.Add(120 * time.Millisecond)
+					return func() error {
+						firstReleased = true
+						return nil
+					}, nil
+				}
+				secondCalled = true
+				return func() error { return nil }, nil
+			},
+		}
+		svc := NewService(Dependencies{
+			Locker: locker,
+			Now:    func() time.Time { return now },
+		})
+
+		_, err := svc.acquireLocks(context.Background(), []lockSpec{
+			{name: "first", exclusive: true},
+			{name: "second", exclusive: false},
+		}, 100*time.Millisecond)
+		if !errors.Is(err, lock.ErrTimeout) {
+			t.Fatalf("expected lock.ErrTimeout, got %v", err)
+		}
+		if secondCalled {
+			t.Fatalf("expected second lock not to be called after deadline expired")
+		}
+		if !firstReleased {
+			t.Fatalf("expected first lock rolled back when deadline expired before second lock")
+		}
+	})
+
+	t.Run("real FileLocker shares single deadline across two locks", func(t *testing.T) {
+		lockDir := t.TempDir()
+		locker := lock.NewFileLocker(lockDir)
+		locker.PollInterval = 10 * time.Millisecond
+
+		relFirst, err := locker.Acquire(context.Background(), "first", time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		relSecond, err := locker.Acquire(context.Background(), "second", time.Second)
+		if err != nil {
+			if relErr := relFirst(); relErr != nil {
+				t.Errorf("release first lock: %v", relErr)
+			}
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := relSecond(); err != nil {
+				t.Errorf("release second lock: %v", err)
+			}
+		}()
+
+		// Release the first lock before the deadline while the second stays held.
+		firstDone := make(chan struct{})
+		go func() {
+			defer close(firstDone)
+			time.Sleep(100 * time.Millisecond)
+			if err := relFirst(); err != nil {
+				t.Errorf("release first lock: %v", err)
+			}
+		}()
+		defer func() { <-firstDone }()
+
+		svc := NewService(Dependencies{Locker: locker})
+		start := time.Now()
+		_, err = svc.acquireLocks(context.Background(), []lockSpec{
+			{name: "first", exclusive: true},
+			{name: "second", exclusive: true},
+		}, 250*time.Millisecond)
+		elapsed := time.Since(start)
+		if !errors.Is(err, lock.ErrTimeout) {
+			t.Fatalf("expected lock.ErrTimeout, got %v", err)
+		}
+		if elapsed >= 450*time.Millisecond {
+			t.Fatalf("expected shared deadline near 250ms (well under 2*250ms), elapsed=%v", elapsed)
+		}
+		// Verify the first lock was rolled back and can be acquired immediately.
+		checkRel, err := locker.Acquire(context.Background(), "first", 0)
+		if err != nil {
+			t.Fatalf("expected first lock to be released after second timed out, got %v", err)
+		}
+		if err := checkRel(); err != nil {
+			t.Fatalf("release first lock: %v", err)
 		}
 	})
 }
@@ -923,7 +1476,11 @@ func TestLockTimeoutDoesNotTruncateExistingLogs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = release() }()
+	defer func() {
+		if err := release(); err != nil {
+			t.Errorf("release forget lock: %v", err)
+		}
+	}()
 
 	var consoleErr bytes.Buffer
 	svc := NewService(Dependencies{
@@ -957,6 +1514,8 @@ func TestLockTimeoutDoesNotTruncateExistingLogs(t *testing.T) {
 }
 
 func TestDefaultShardAndCheckShards(t *testing.T) {
+	utcMinus8 := time.FixedZone("UTC-8", -8*3600)
+
 	tests := []struct {
 		name        string
 		now         time.Time
@@ -964,16 +1523,28 @@ func TestDefaultShardAndCheckShards(t *testing.T) {
 		want        int
 	}{
 		{
-			name:        "subsetCount 7 uses ISO weekday Friday=5",
+			name:        "subsetCount 7 uses ISO weekday Friday=5 in UTC",
 			now:         time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC),
 			subsetCount: 7,
 			want:        5,
 		},
 		{
-			name:        "subsetCount 7 uses ISO weekday Sunday=7",
+			name:        "subsetCount 7 uses ISO weekday Sunday=7 in UTC",
 			now:         time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC),
 			subsetCount: 7,
 			want:        7,
+		},
+		{
+			name:        "subsetCount 7 normalizes UTC-8 17:00 Friday to Saturday UTC=6",
+			now:         time.Date(2026, 11, 27, 17, 0, 0, 0, utcMinus8),
+			subsetCount: 7,
+			want:        6,
+		},
+		{
+			name:        "subsetCount 5 normalizes UTC-8 17:00 to next UTC day",
+			now:         time.Date(1970, 1, 1, 17, 0, 0, 0, utcMinus8), // 1970-01-02 01:00 UTC -> day 1
+			subsetCount: 5,
+			want:        2,
 		},
 		{
 			name:        "subsetCount 1 always returns 1",
@@ -988,10 +1559,22 @@ func TestDefaultShardAndCheckShards(t *testing.T) {
 			want:        3, // 12 % 5 + 1
 		},
 		{
-			name:        "negative unix day stays in 1..subsetCount",
+			name:        "pre-1970 negative timestamp uses floor division (-1s is day -1)",
+			now:         time.Unix(-1, 0).UTC(),
+			subsetCount: 5,
+			want:        5, // floor(-1 / 86400) = -1 -> (-1 mod 5)+1 = 5
+		},
+		{
+			name:        "pre-1970 exact day boundary (-86400s is day -1)",
 			now:         time.Unix(-86400, 0).UTC(),
 			subsetCount: 5,
-			want:        5, // (-1 mod 5) = 4 -> 5
+			want:        5,
+		},
+		{
+			name:        "pre-1970 previous day (-86401s is day -2)",
+			now:         time.Unix(-86401, 0).UTC(),
+			subsetCount: 5,
+			want:        4, // floor(-86401 / 86400) = -2 -> (-2 mod 5)+1 = 4
 		},
 	}
 
@@ -1003,7 +1586,6 @@ func TestDefaultShardAndCheckShards(t *testing.T) {
 		})
 	}
 
-	// Non-7 subset_count in Check uses rotating shard.
 	cfg, _ := newTestConfig(t)
 	cfg.Maintenance.Check.SubsetCount = 5
 	var checkArgs []string
@@ -1018,6 +1600,22 @@ func TestDefaultShardAndCheckShards(t *testing.T) {
 		Runner: sr,
 		Now:    func() time.Time { return time.Unix(12*86400, 0).UTC() },
 	})
+
+	// Check validation errors.
+	cfgZero := *cfg
+	cfgZero.Maintenance.Check.SubsetCount = 0
+	svcZero := NewService(Dependencies{Config: &cfgZero, Runner: sr})
+	if code, err := svcZero.Check(context.Background(), 1, 0, nil); code != 1 || err == nil {
+		t.Fatalf("expected error for subsetCount < 1, got code=%d err=%v", code, err)
+	}
+	if code, err := svc.Check(context.Background(), 6, 5, nil); code != 1 || err == nil {
+		t.Fatalf("expected error for subsetNum > subsetCount, got code=%d err=%v", code, err)
+	}
+	if code, err := svcZero.CheckShards(context.Background(), []int{1}, 0, nil); code != 1 || err == nil {
+		t.Fatalf("expected error for CheckShards subsetCount < 1, got code=%d err=%v", code, err)
+	}
+
+	// Non-7 subset_count in Check uses rotating shard.
 	if code, err := svc.Check(context.Background(), 0, 0, nil); code != 0 || err != nil {
 		t.Fatalf("Check with subsetCount=5 failed: code=%d err=%v", code, err)
 	}
@@ -1025,7 +1623,16 @@ func TestDefaultShardAndCheckShards(t *testing.T) {
 		t.Fatalf("expected --read-data-subset 3/5, got %v", checkArgs)
 	}
 
-	// CheckShards validates all shards upfront BEFORE running shard 1.
+	// Empty shards delegates to default shard.
+	checkArgs = nil
+	if code, err := svc.CheckShards(context.Background(), nil, 0, nil); code != 0 || err != nil {
+		t.Fatalf("CheckShards with empty shards failed: code=%d err=%v", code, err)
+	}
+	if !strings.Contains(strings.Join(checkArgs, " "), "--read-data-subset 3/5") {
+		t.Fatalf("expected empty CheckShards to delegate to 3/5, got %v", checkArgs)
+	}
+
+	// CheckShards validates all shards and rejects duplicates upfront BEFORE running shard 1.
 	ran := 0
 	sr2 := &scriptedRunner{
 		fn: func(_ context.Context, _ runner.CommandSpec) (int, error) {
@@ -1035,10 +1642,34 @@ func TestDefaultShardAndCheckShards(t *testing.T) {
 	}
 	svc2 := NewService(Dependencies{Config: cfg, Runner: sr2})
 	if code, err := svc2.CheckShards(context.Background(), []int{1, 9}, 5, nil); code != 1 || err == nil {
-		t.Fatalf("expected upfront validation error, got code=%d err=%v", code, err)
+		t.Fatalf("expected upfront out-of-range validation error, got code=%d err=%v", code, err)
+	}
+	if code, err := svc2.CheckShards(context.Background(), []int{1, 1}, 5, nil); code != 1 || err == nil || !strings.Contains(err.Error(), "duplicate shard 1") {
+		t.Fatalf("expected upfront duplicate shard error, got code=%d err=%v", code, err)
 	}
 	if ran != 0 {
-		t.Fatalf("expected zero checks run when a later shard is invalid, ran=%d", ran)
+		t.Fatalf("expected zero checks run on invalid/duplicate shards, ran=%d", ran)
+	}
+
+	// Shard 1 failure still runs shard 2 and preserves firstCode.
+	var ranSubsets []string
+	srFailFirst := &scriptedRunner{
+		fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+			joined := strings.Join(spec.Args, " ")
+			ranSubsets = append(ranSubsets, joined)
+			if strings.Contains(joined, "1/5") {
+				return 2, errors.New("shard 1 corrupt")
+			}
+			return 0, nil
+		},
+	}
+	svcFailFirst := NewService(Dependencies{Config: cfg, Runner: srFailFirst})
+	code, err := svcFailFirst.CheckShards(context.Background(), []int{1, 2}, 5, nil)
+	if code != 2 || err == nil || !strings.Contains(err.Error(), "shard 1 corrupt") {
+		t.Fatalf("expected firstCode=2 and shard 1 error, got code=%d err=%v", code, err)
+	}
+	if len(ranSubsets) != 2 || !strings.Contains(ranSubsets[1], "2/5") {
+		t.Fatalf("expected shard 2 to still run after shard 1 failed, got %v", ranSubsets)
 	}
 
 	// CheckShards breaks immediately on context cancellation.
@@ -1052,7 +1683,7 @@ func TestDefaultShardAndCheckShards(t *testing.T) {
 		},
 	}
 	svc3 := NewService(Dependencies{Config: cfg, Runner: sr3})
-	code, err := svc3.CheckShards(ctx, []int{1, 2, 3}, 5, nil)
+	code, err = svc3.CheckShards(ctx, []int{1, 2, 3}, 5, nil)
 	if code != 1 || !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled after shard 1, got code=%d err=%v", code, err)
 	}
@@ -1070,6 +1701,16 @@ func TestMirrorNamedDisabledParallelAndSecretPerms(t *testing.T) {
 	}
 	if err := os.WriteFile(badConf, []byte("[bad]\ntype = s3\n"), 0o644); err != nil {
 		t.Fatal(err)
+	}
+
+	// Zero enabled mirrors returns (0, nil) without running any command.
+	srEmpty := &scriptedRunner{fn: func(_ context.Context, _ runner.CommandSpec) (int, error) { return 0, nil }}
+	svcEmpty := NewService(Dependencies{Config: cfg, Runner: srEmpty})
+	if code, err := svcEmpty.Mirror(context.Background(), ""); code != 0 || err != nil {
+		t.Fatalf("expected (0, nil) with 0 enabled mirrors, got code=%d err=%v", code, err)
+	}
+	if got := srEmpty.snapshotEvents(); len(got) != 0 {
+		t.Fatalf("expected no runner calls with 0 enabled mirrors, got %v", got)
 	}
 
 	cfg.Mirrors = map[string]config.MirrorConfig{
@@ -1135,7 +1776,34 @@ func TestMirrorNamedDisabledParallelAndSecretPerms(t *testing.T) {
 		t.Fatalf("parallel mirrors failed: code=%d err=%v", code, err)
 	}
 
-	// Test insecure rclone config file permission check on Unix.
+	// Parallel partial failure: m1 fails with exit 2 while m2 succeeds, and both complete.
+	var mu sync.Mutex
+	var completed []string
+	srPartial := &scriptedRunner{
+		fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+			joined := strings.Join(spec.Args, " ")
+			mu.Lock()
+			if strings.Contains(joined, "cloud:a") {
+				completed = append(completed, "m1")
+				mu.Unlock()
+				return 2, errors.New("m1 transfer failed")
+			}
+			completed = append(completed, "m2")
+			mu.Unlock()
+			return 0, nil
+		},
+	}
+	svcPartial := NewService(Dependencies{Config: cfg, Runner: srPartial})
+	code, err := svcPartial.Mirror(context.Background(), "")
+	if code != 2 || err == nil || !strings.Contains(err.Error(), "m1 transfer failed") {
+		t.Fatalf("expected parallel partial failure code=2, got code=%d err=%v", code, err)
+	}
+	sort.Strings(completed)
+	if strings.Join(completed, ",") != "m1,m2" {
+		t.Fatalf("expected both mirrors to complete on partial failure, got %v", completed)
+	}
+
+	// Test insecure rclone config file permission check on Unix, and AllowInsecureSecretPerms bypass.
 	if runtime.GOOS != "windows" {
 		m := cfg.Mirrors["badperm"]
 		m.Enabled = true
@@ -1144,22 +1812,18 @@ func TestMirrorNamedDisabledParallelAndSecretPerms(t *testing.T) {
 		if code != 1 || err == nil || !strings.Contains(err.Error(), "insecure permissions") {
 			t.Fatalf("expected insecure permissions error for badperm mirror, got code=%d err=%v", code, err)
 		}
-	}
 
-	// Non-zero exit code with nil error normalized.
-	srNonZero := &scriptedRunner{
-		fn: func(_ context.Context, _ runner.CommandSpec) (int, error) {
-			return 2, nil
-		},
-	}
-	svcNonZero := NewService(Dependencies{Config: cfg, Runner: srNonZero})
-	if code, err := svcNonZero.Mirror(context.Background(), "m1"); code != 2 || err == nil {
-		t.Fatalf("expected normalized code=2 err, got code=%d err=%v", code, err)
+		cfgInsecure := *cfg
+		cfgInsecure.Repository.AllowInsecureSecretPerms = true
+		svcInsecure := NewService(Dependencies{Config: &cfgInsecure, Runner: sr})
+		if code, err := svcInsecure.Mirror(context.Background(), "badperm"); code != 0 || err != nil {
+			t.Fatalf("expected AllowInsecureSecretPerms=true to permit 0644 rclone config, got code=%d err=%v", code, err)
+		}
 	}
 }
 
-func TestDailyOrderingExclusiveLockAndAbortConditions(t *testing.T) {
-	t.Run("happy path ordering with concurrent output", func(t *testing.T) {
+func TestDailyOrderingTelemetryAndFailureHandling(t *testing.T) {
+	t.Run("happy path ordering, exact task set, and daily telemetry", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("chown ordering test is Unix-specific")
 		}
@@ -1219,9 +1883,11 @@ func TestDailyOrderingExclusiveLockAndAbortConditions(t *testing.T) {
 			},
 		}
 
+		metrics := &recordingMetrics{}
 		var out, errBuf bytes.Buffer
 		svc := NewService(Dependencies{
 			Config:     cfg,
+			Metrics:    metrics,
 			Runner:     sr,
 			Now:        func() time.Time { return time.Date(2026, 11, 27, 2, 47, 0, 0, time.UTC) },
 			ConsoleOut: &out,
@@ -1238,32 +1904,162 @@ func TestDailyOrderingExclusiveLockAndAbortConditions(t *testing.T) {
 		if logOrder[0] != "restic:backup" || logOrder[1] != "restic:forget" {
 			t.Fatalf("expected backup then forget first, got %v", logOrder)
 		}
+		parallelTasks := append([]string(nil), logOrder[2:]...)
+		sort.Strings(parallelTasks)
+		wantParallel := []string{"mirror", "mirror", "restic:check"}
+		if strings.Join(parallelTasks, "|") != strings.Join(wantParallel, "|") {
+			t.Fatalf("unexpected parallel tasks: got %v want %v", parallelTasks, wantParallel)
+		}
 		forgetLog, err := os.ReadFile(filepath.Join(cfg.Runtime.LogDir, "forget_stdout.log"))
 		if err != nil || !strings.Contains(string(forgetLog), "[chown] updated ownership") {
 			t.Fatalf("expected chown output inside forget log, err=%v log=%q", err, string(forgetLog))
 		}
+		if starts := metrics.findOp("restic_start", dailyLock); len(starts) != 1 {
+			t.Fatalf("expected 1 daily restic_start metric, got %+v", starts)
+		}
+		if ends := metrics.findOp("restic_end", dailyLock); len(ends) != 1 {
+			t.Fatalf("expected 1 daily restic_end metric, got %+v", ends)
+		}
+		if statuses := metrics.findOp("restic_status", dailyLock); len(statuses) != 1 || statuses[0].value != 0 {
+			t.Fatalf("expected daily restic_status=0, got %+v", statuses)
+		}
 	})
 
-	t.Run("daily lock prevents overlap", func(t *testing.T) {
+	t.Run("daily telemetry resets to 0 on subsequent successful run after lock timeout", func(t *testing.T) {
 		cfg, _ := newTestConfig(t)
+		cfg.Repository.AutoUpdate = false
+		cfg.Hooks.Pre = nil
+		cfg.Hooks.Post = nil
 		cfg.Runtime.LockTimeout.Duration = 40 * time.Millisecond
 		locker := lock.NewFileLocker(cfg.Runtime.LockDir)
 		locker.PollInterval = 10 * time.Millisecond
+		metrics := &recordingMetrics{}
 
 		rel, err := locker.Acquire(context.Background(), dailyLock, time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = rel() }()
 
 		svc := NewService(Dependencies{
-			Config: cfg,
-			Locker: locker,
-			Runner: &scriptedRunner{fn: func(_ context.Context, _ runner.CommandSpec) (int, error) { return 0, nil }},
+			Config:  cfg,
+			Locker:  locker,
+			Metrics: metrics,
+			Runner:  &scriptedRunner{fn: func(_ context.Context, _ runner.CommandSpec) (int, error) { return 0, nil }},
+		})
+		if code, err := svc.Daily(context.Background()); code != ExitCodeLockTimeout || !errors.Is(err, lock.ErrTimeout) {
+			if relErr := rel(); relErr != nil {
+				t.Errorf("release daily lock: %v", relErr)
+			}
+			t.Fatalf("expected ExitCodeLockTimeout on daily overlap, got code=%d err=%v", code, err)
+		}
+		if err := rel(); err != nil {
+			t.Fatal(err)
+		}
+		if code, err := svc.Daily(context.Background()); code != 0 || err != nil {
+			t.Fatalf("expected second Daily to succeed, got code=%d err=%v", code, err)
+		}
+
+		statuses := metrics.findOp("restic_status", dailyLock)
+		if len(statuses) != 2 || statuses[0].value != float64(ExitCodeLockTimeout) || statuses[1].value != 0 {
+			t.Fatalf("expected daily restic_status sequence [6, 0], got %+v", statuses)
+		}
+	})
+
+	t.Run("daily lock release failure reports non-zero exit and daily restic_status=1", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		cfg.Backup.Targets = nil
+		metrics := &recordingMetrics{}
+		fileLocker := lock.NewFileLocker(cfg.Runtime.LockDir)
+		locker := &scriptedLocker{
+			acquireFn: func(ctx context.Context, name string, timeout time.Duration, exclusive bool) (lock.ReleaseFunc, error) {
+				if name == dailyLock {
+					return func() error { return errors.New("daily unlock io error") }, nil
+				}
+				if exclusive {
+					return fileLocker.Acquire(ctx, name, timeout)
+				}
+				return fileLocker.AcquireShared(ctx, name, timeout)
+			},
+		}
+		svc := NewService(Dependencies{
+			Config:  cfg,
+			Locker:  locker,
+			Metrics: metrics,
+			Runner:  &scriptedRunner{fn: func(_ context.Context, _ runner.CommandSpec) (int, error) { return 0, nil }},
 		})
 		code, err := svc.Daily(context.Background())
-		if code != ExitCodeLockTimeout || !errors.Is(err, lock.ErrTimeout) {
-			t.Fatalf("expected ExitCodeLockTimeout on daily overlap, got code=%d err=%v", code, err)
+		if code != 1 || err == nil || !strings.Contains(err.Error(), "daily unlock io error") {
+			t.Fatalf("expected daily lock release error exit 1, got code=%d err=%v", code, err)
+		}
+		if statuses := metrics.findOp("restic_status", dailyLock); len(statuses) != 1 || statuses[0].value != 1 {
+			t.Fatalf("expected daily restic_status=1 after lock release failure, got %+v", statuses)
+		}
+	})
+
+	t.Run("after non-cancel backup failure, forget, check, and mirrors still run", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		cfg.Repository.AutoUpdate = false
+		cfg.Hooks.Pre = nil
+		cfg.Hooks.Post = nil
+		cfg.Mirrors = map[string]config.MirrorConfig{
+			"cloud": {Enabled: true, Type: "rclone", Binary: "fake-rclone", Source: "a", Destination: "b"},
+		}
+
+		metrics := &recordingMetrics{}
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				if spec.Name == "fake-restic" && len(spec.Args) > 0 && spec.Args[0] == "backup" {
+					return 3, errors.New("partial backup warning")
+				}
+				return 0, nil
+			},
+		}
+		svc := NewService(Dependencies{Config: cfg, Metrics: metrics, Runner: sr})
+		code, err := svc.Daily(context.Background())
+		if code != 3 || err == nil || !strings.Contains(err.Error(), "partial backup warning") {
+			t.Fatalf("expected backup exit 3 and error, got code=%d err=%v", code, err)
+		}
+		events := sr.snapshotEvents()
+		joined := strings.Join(events, "|")
+		for _, want := range []string{"fake-restic backup", "fake-restic forget", "fake-restic check", "fake-rclone"} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("expected %q to still run after backup failure, got %v", want, events)
+			}
+		}
+		if statuses := metrics.findOp("restic_status", dailyLock); len(statuses) != 1 || statuses[0].value != 3 {
+			t.Fatalf("expected daily restic_status=3, got %+v", statuses)
+		}
+	})
+
+	t.Run("after forget restic error, check and mirrors still run", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		cfg.Backup.Targets = nil
+		cfg.Mirrors = map[string]config.MirrorConfig{
+			"cloud": {Enabled: true, Type: "rclone", Binary: "fake-rclone", Source: "a", Destination: "b"},
+		}
+		metrics := &recordingMetrics{}
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				if spec.Name == "fake-restic" && len(spec.Args) > 0 && spec.Args[0] == "forget" {
+					return 2, errors.New("prune index error")
+				}
+				return 0, nil
+			},
+		}
+		svc := NewService(Dependencies{Config: cfg, Metrics: metrics, Runner: sr})
+		code, err := svc.Daily(context.Background())
+		if code != 2 || err == nil || !strings.Contains(err.Error(), "prune index error") {
+			t.Fatalf("expected forget exit 2 and error, got code=%d err=%v", code, err)
+		}
+		events := sr.snapshotEvents()
+		joined := strings.Join(events, "|")
+		for _, want := range []string{"fake-restic forget", "fake-restic check", "fake-rclone"} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("expected %q to still run after forget restic error, got %v", want, events)
+			}
+		}
+		if statuses := metrics.findOp("restic_status", dailyLock); len(statuses) != 1 || statuses[0].value != 2 {
+			t.Fatalf("expected daily restic_status=2, got %+v", statuses)
 		}
 	})
 
@@ -1281,7 +2077,11 @@ func TestDailyOrderingExclusiveLockAndAbortConditions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = rel() }()
+		defer func() {
+			if err := rel(); err != nil {
+				t.Errorf("release shared repo maintenance lock: %v", err)
+			}
+		}()
 
 		sr := &scriptedRunner{
 			fn: func(_ context.Context, _ runner.CommandSpec) (int, error) {
@@ -1390,7 +2190,7 @@ func TestDailyOrderingExclusiveLockAndAbortConditions(t *testing.T) {
 	})
 }
 
-func TestExportMetricsMaxAgeAndCancel(t *testing.T) {
+func TestExportMetricsBoundariesOverflowAndErrors(t *testing.T) {
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 
 	t.Run("default max age skips stale host and maxAge=0 keeps all hosts", func(t *testing.T) {
@@ -1437,6 +2237,115 @@ func TestExportMetricsMaxAgeAndCancel(t *testing.T) {
 		}
 	})
 
+	t.Run("empty repo exports zero lock count and no snapshot metrics", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		metrics := &recordingMetrics{}
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				if strings.Contains(strings.Join(spec.Args, " "), "snapshots") {
+					_, _ = spec.Stdout.Write([]byte("[]"))
+				}
+				return 0, nil
+			},
+		}
+		svc := NewService(Dependencies{Config: cfg, Metrics: metrics, Runner: sr, Now: func() time.Time { return now }})
+		if code, err := svc.ExportMetrics(context.Background()); code != 0 || err != nil {
+			t.Fatalf("ExportMetrics on empty repo failed: code=%d err=%v", code, err)
+		}
+		if got := metrics.find("restic_last_snap"); len(got) != 0 {
+			t.Fatalf("expected no restic_last_snap samples, got %+v", got)
+		}
+		if got := metrics.find("restic_lock_count"); len(got) != 1 || got[0].value != 0 {
+			t.Fatalf("expected restic_lock_count=0, got %+v", got)
+		}
+	})
+
+	t.Run("huge maxAgeDays clamps without int64 overflow", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		cfg.Maintenance.MetricsExport.MaxSnapshotAgeDays = config.IntPtr(999999)
+		metrics := &recordingMetrics{}
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				if strings.Contains(strings.Join(spec.Args, " "), "snapshots") {
+					_, _ = spec.Stdout.Write([]byte(`[{"hostname":"host-a","time":"2026-11-27T01:00:00Z"}]`))
+				}
+				return 0, nil
+			},
+		}
+		svc := NewService(Dependencies{Config: cfg, Metrics: metrics, Runner: sr, Now: func() time.Time { return now }})
+		if code, err := svc.ExportMetrics(context.Background()); code != 0 || err != nil {
+			t.Fatalf("ExportMetrics failed with huge maxAgeDays: code=%d err=%v", code, err)
+		}
+		if got := metrics.find("restic_last_snap"); len(got) != 1 || got[0].labels["host"] != "host-a" {
+			t.Fatalf("expected host-a exported without cutoff overflow, got %+v", got)
+		}
+	})
+
+	t.Run("push error on host 1 still pushes host 2 and lock count", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				joined := strings.Join(spec.Args, " ")
+				switch {
+				case strings.Contains(joined, "snapshots"):
+					_, _ = spec.Stdout.Write([]byte(`[
+						{"hostname":"host-a","time":"2026-11-27T01:00:00Z"},
+						{"hostname":"host-b","time":"2026-11-27T02:00:00Z"}
+					]`))
+				case strings.Contains(joined, "list locks"):
+					_, _ = spec.Stdout.Write([]byte("aa11\n"))
+				}
+				return 0, nil
+			},
+		}
+		metrics := &recordingMetrics{
+			pushFn: func(_ context.Context, name string, _ float64, labels map[string]string) error {
+				if name == "restic_last_snap" && labels["host"] == "host-a" {
+					return errors.New("push host-a failed")
+				}
+				return nil
+			},
+		}
+		svc := NewService(Dependencies{Config: cfg, Metrics: metrics, Runner: sr, Now: func() time.Time { return now }})
+		code, err := svc.ExportMetrics(context.Background())
+		if code != 1 || err == nil || !strings.Contains(err.Error(), "push host-a failed") {
+			t.Fatalf("expected push error for host-a, got code=%d err=%v", code, err)
+		}
+		if snaps := metrics.find("restic_last_snap"); len(snaps) != 2 {
+			t.Fatalf("expected both host-a and host-b attempted, got %+v", snaps)
+		}
+		if locks := metrics.find("restic_lock_count"); len(locks) != 1 || locks[0].value != 1 {
+			t.Fatalf("expected restic_lock_count=1 still pushed, got %+v", locks)
+		}
+	})
+
+	t.Run("ListSnapshotsJSON and ListLockIDs errors propagate", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		srSnapErr := &scriptedRunner{
+			fn: func(_ context.Context, _ runner.CommandSpec) (int, error) {
+				return 1, errors.New("snapshots failed")
+			},
+		}
+		svcSnapErr := NewService(Dependencies{Config: cfg, Runner: srSnapErr, Now: func() time.Time { return now }})
+		if code, err := svcSnapErr.ExportMetrics(context.Background()); code != 1 || err == nil || !strings.Contains(err.Error(), "snapshots failed") {
+			t.Fatalf("expected ListSnapshotsJSON error, got code=%d err=%v", code, err)
+		}
+
+		srLockErr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				if strings.Contains(strings.Join(spec.Args, " "), "snapshots") {
+					_, _ = spec.Stdout.Write([]byte("[]"))
+					return 0, nil
+				}
+				return 1, errors.New("list locks failed")
+			},
+		}
+		svcLockErr := NewService(Dependencies{Config: cfg, Runner: srLockErr, Now: func() time.Time { return now }})
+		if code, err := svcLockErr.ExportMetrics(context.Background()); code != 1 || err == nil || !strings.Contains(err.Error(), "list locks failed") {
+			t.Fatalf("expected ListLockIDs error, got code=%d err=%v", code, err)
+		}
+	})
+
 	t.Run("cancel inside host push loop stops immediately", func(t *testing.T) {
 		cfg, _ := newTestConfig(t)
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1472,8 +2381,86 @@ func TestExportMetricsMaxAgeAndCancel(t *testing.T) {
 	})
 }
 
-func TestUnlockStaleVanishedLockContinuesAndExitNonZero(t *testing.T) {
+func TestUnlockStaleBoundariesAndErrors(t *testing.T) {
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+
+	t.Run("no stale locks skips unlock and reports zero unlocked", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		metrics := &recordingMetrics{}
+		var outBuf bytes.Buffer
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				joined := strings.Join(spec.Args, " ")
+				switch {
+				case strings.Contains(joined, "list locks"):
+					_, _ = spec.Stdout.Write([]byte("aaaa1111\n"))
+				case strings.Contains(joined, "cat lock -- aaaa1111"):
+					_, _ = spec.Stdout.Write([]byte(`{"time":"2026-11-27T11:30:00Z","exclusive":false,"hostname":"fresh-host"}`))
+				}
+				return 0, nil
+			},
+		}
+		svc := NewService(Dependencies{
+			Config:     cfg,
+			Metrics:    metrics,
+			Runner:     sr,
+			Now:        func() time.Time { return now },
+			ConsoleOut: &outBuf,
+		})
+		code, err := svc.UnlockStale(context.Background())
+		if code != 0 || err != nil {
+			t.Fatalf("expected (0, nil) with no stale locks, got code=%d err=%v", code, err)
+		}
+		if !strings.Contains(outBuf.String(), "Inspect lock aaaa1111 from fresh-host") || !strings.Contains(outBuf.String(), "No stale locks") {
+			t.Fatalf("unexpected stdout: %q", outBuf.String())
+		}
+		if unlocked := metrics.find("restic_stale_locks_unlocked"); len(unlocked) != 1 || unlocked[0].value != 0 {
+			t.Fatalf("expected restic_stale_locks_unlocked=0, got %+v", unlocked)
+		}
+		for _, ev := range sr.snapshotEvents() {
+			if strings.Contains(ev, "unlock") {
+				t.Fatalf("expected no unlock command when no locks are stale, got %v", sr.snapshotEvents())
+			}
+		}
+	})
+
+	t.Run("ExitNonZeroOnUnlock false returns 0 after unlocking stale lock", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		cfg.Maintenance.StaleLocks.ExitNonZeroOnUnlock = false
+		metrics := &recordingMetrics{}
+		var outBuf bytes.Buffer
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				joined := strings.Join(spec.Args, " ")
+				switch {
+				case strings.Contains(joined, "list locks"):
+					_, _ = spec.Stdout.Write([]byte("bbbb2222\n"))
+				case strings.Contains(joined, "cat lock -- bbbb2222"):
+					_, _ = spec.Stdout.Write([]byte(`{"time":"2026-11-27T06:00:00Z","exclusive":true,"hostname":"stale-host"}`))
+				case strings.Contains(joined, "unlock"):
+					_, _ = spec.Stdout.Write([]byte("successfully removed 1 locks\n"))
+				}
+				return 0, nil
+			},
+		}
+		svc := NewService(Dependencies{
+			Config:     cfg,
+			Metrics:    metrics,
+			Runner:     sr,
+			Now:        func() time.Time { return now },
+			ConsoleOut: &outBuf,
+		})
+		code, err := svc.UnlockStale(context.Background())
+		if code != 0 || err != nil {
+			t.Fatalf("expected (0, nil) with ExitNonZeroOnUnlock=false, got code=%d err=%v", code, err)
+		}
+		if !strings.Contains(outBuf.String(), "Found stale lock bbbb2222 from stale-host") {
+			t.Fatalf("expected Found stale lock line, got %q", outBuf.String())
+		}
+		if unlocked := metrics.find("restic_stale_locks_unlocked"); len(unlocked) != 1 || unlocked[0].value != 1 {
+			t.Fatalf("expected restic_stale_locks_unlocked=1, got %+v", unlocked)
+		}
+	})
 
 	t.Run("vanished lock logs warning and remaining stale lock unlocks", func(t *testing.T) {
 		cfg, _ := newTestConfig(t)
@@ -1517,6 +2504,59 @@ func TestUnlockStaleVanishedLockContinuesAndExitNonZero(t *testing.T) {
 		}
 	})
 
+	t.Run("restic unlock error returns non-zero without pushing unlocked count", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		metrics := &recordingMetrics{}
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				joined := strings.Join(spec.Args, " ")
+				switch {
+				case strings.Contains(joined, "list locks"):
+					_, _ = spec.Stdout.Write([]byte("bbbb2222\n"))
+				case strings.Contains(joined, "cat lock -- bbbb2222"):
+					_, _ = spec.Stdout.Write([]byte(`{"time":"2026-11-27T06:00:00Z","exclusive":true,"hostname":"stale-host"}`))
+				case strings.Contains(joined, "unlock"):
+					return 2, errors.New("unlock denied")
+				}
+				return 0, nil
+			},
+		}
+		svc := NewService(Dependencies{Config: cfg, Metrics: metrics, Runner: sr, Now: func() time.Time { return now }})
+		code, err := svc.UnlockStale(context.Background())
+		if code != 2 || err == nil || !strings.Contains(err.Error(), "unlock denied") {
+			t.Fatalf("expected unlock exit 2 error, got code=%d err=%v", code, err)
+		}
+		if unlocked := metrics.find("restic_stale_locks_unlocked"); len(unlocked) != 0 {
+			t.Fatalf("expected no restic_stale_locks_unlocked metric on unlock failure, got %+v", unlocked)
+		}
+	})
+
+	t.Run("context cancel mid-inspection stops before remaining locks and unlock", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				joined := strings.Join(spec.Args, " ")
+				switch {
+				case strings.Contains(joined, "list locks"):
+					_, _ = spec.Stdout.Write([]byte("aaaa1111\nbbbb2222\n"))
+				case strings.Contains(joined, "cat lock -- aaaa1111"):
+					cancel()
+					return 1, context.Canceled
+				}
+				return 0, nil
+			},
+		}
+		svc := NewService(Dependencies{Config: cfg, Runner: sr, Now: func() time.Time { return now }})
+		code, err := svc.UnlockStale(ctx)
+		if code != 1 || !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled exit 1, got code=%d err=%v", code, err)
+		}
+		if events := sr.snapshotEvents(); len(events) != 2 {
+			t.Fatalf("expected stop after first lock inspection, got %v", events)
+		}
+	})
+
 	t.Run("all locks failing to inspect returns error", func(t *testing.T) {
 		cfg, _ := newTestConfig(t)
 		sr := &scriptedRunner{
@@ -1534,75 +2574,322 @@ func TestUnlockStaleVanishedLockContinuesAndExitNonZero(t *testing.T) {
 			t.Fatalf("expected error when all lock inspections fail, got code=%d err=%v", code, err)
 		}
 	})
+
+	t.Run("ListLockIDs error propagates", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, _ runner.CommandSpec) (int, error) {
+				return 1, errors.New("list locks failed")
+			},
+		}
+		svc := NewService(Dependencies{Config: cfg, Runner: sr, Now: func() time.Time { return now }})
+		if code, err := svc.UnlockStale(context.Background()); code != 1 || err == nil || !strings.Contains(err.Error(), "list locks failed") {
+			t.Fatalf("expected list locks error, got code=%d err=%v", code, err)
+		}
+	})
 }
 
-func TestResticPassthrough(t *testing.T) {
-	cfg, _ := newTestConfig(t)
-	var gotArgs []string
-	var gotStdin string
-	sr := &scriptedRunner{
-		fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
-			gotArgs = append([]string(nil), spec.Args...)
-			if spec.Stdin != nil {
-				b, _ := io.ReadAll(spec.Stdin)
-				gotStdin = string(b)
-			}
-			_, _ = spec.Stdout.Write([]byte("ok-out"))
-			return 0, nil
-		},
+func TestResticPassthroughRealExecRunner(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell stub test is Unix-specific")
 	}
 
-	svc := NewService(Dependencies{Config: cfg, Runner: sr})
+	cfg, dir := newTestConfig(t)
+	stubPath := filepath.Join(dir, "stub-restic.sh")
+	writeExecutableScript(t, stubPath, `#!/bin/sh
+printf 'REPO=%s\n' "$RESTIC_REPOSITORY"
+printf 'PASSFILE=%s\n' "$RESTIC_PASSWORD_FILE"
+printf 'ARGS=%s\n' "$*"
+printf 'STDIN='
+cat
+printf '\n'
+printf 'stderr-marker\n' >&2
+if [ "$1" = "fail-exit-3" ]; then
+  exit 3
+fi
+`)
+	cfg.Repository.ResticBinary = stubPath
+
+	svc := NewService(Dependencies{
+		Config: cfg,
+		Runner: runner.ExecRunner{},
+	})
+
 	var out, errBuf bytes.Buffer
-	code, err := svc.ResticPassthrough(context.Background(), []string{"snapshots", "--compact"}, strings.NewReader("in-data"), &out, &errBuf)
+	code, err := svc.ResticPassthrough(context.Background(), []string{"snapshots", "--compact"}, strings.NewReader("in-payload"), &out, &errBuf)
 	if code != 0 || err != nil {
-		t.Fatalf("ResticPassthrough failed: code=%d err=%v", code, err)
+		t.Fatalf("ResticPassthrough failed: code=%d err=%v stderr=%q", code, err, errBuf.String())
 	}
-	if strings.Join(gotArgs, " ") != "snapshots --compact" || gotStdin != "in-data" || out.String() != "ok-out" {
-		t.Fatalf("unexpected passthrough results: args=%v stdin=%q out=%q", gotArgs, gotStdin, out.String())
+	gotOut := out.String()
+	for _, want := range []string{
+		"REPO=" + cfg.Repository.URI,
+		"PASSFILE=" + cfg.Repository.PasswordFile,
+		"ARGS=snapshots --compact",
+		"STDIN=in-payload",
+	} {
+		if !strings.Contains(gotOut, want) {
+			t.Fatalf("expected %q in stdout, got %q", want, gotOut)
+		}
+	}
+	if strings.Contains(gotOut, "secret-pass") {
+		t.Fatalf("password secret must not leak into argv or stdout: %q", gotOut)
+	}
+	if !strings.Contains(errBuf.String(), "stderr-marker") {
+		t.Fatalf("expected stderr streaming, got %q", errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code, err = svc.ResticPassthrough(context.Background(), []string{"fail-exit-3"}, nil, &out, &errBuf)
+	if code != 3 || err == nil {
+		t.Fatalf("expected exit 3 error propagation, got code=%d err=%v", code, err)
 	}
 }
 
-func TestRunWrappedStreamCloseErrorAndMetricsTimeout(t *testing.T) {
-	cfg, _ := newTestConfig(t)
-	cfg.Telemetry.Metrics.Timeout.Duration = 3 * time.Second
+func TestRunWrappedStreamCloseLockReleaseAndMetricsTimeout(t *testing.T) {
+	t.Run("stream close error and metrics timeout", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		cfg.Telemetry.Metrics.Timeout.Duration = 3 * time.Second
 
-	metrics := &recordingMetrics{}
-	var consoleErr bytes.Buffer
-	sr := &scriptedRunner{
-		fn: func(_ context.Context, _ runner.CommandSpec) (int, error) {
-			return 0, nil
+		metrics := &recordingMetrics{}
+		var consoleErr bytes.Buffer
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, _ runner.CommandSpec) (int, error) {
+				return 0, nil
+			},
+		}
+
+		svc := NewService(Dependencies{
+			Config:     cfg,
+			Metrics:    metrics,
+			Logs:       failingCloseShipper{closeErr: errors.New("flush failed")},
+			Runner:     sr,
+			ConsoleErr: &consoleErr,
+			NewStreams: func(logDir, operation string, ship telemetry.LogShipper, consoleOut, consoleErr io.Writer) (*runner.StreamOutputs, error) {
+				return runner.NewStreamOutputs(logDir, operation, ship, consoleOut, consoleErr)
+			},
+		})
+
+		code, err := svc.Forget(context.Background())
+		if code != 1 || err == nil || !strings.Contains(err.Error(), "flush failed") {
+			t.Fatalf("expected stream close error to propagate when op succeeded, got code=%d err=%v", code, err)
+		}
+		if !strings.Contains(consoleErr.String(), "[logs] close forget failed") {
+			t.Fatalf("expected consoleErr log close report, got %q", consoleErr.String())
+		}
+		statuses := metrics.find("restic_status")
+		if len(statuses) != 1 || statuses[0].value != 1 {
+			t.Fatalf("expected restic_status=1 after stream close error, got %+v", statuses)
+		}
+		if ends := metrics.find("restic_end"); len(ends) != 1 {
+			t.Fatalf("expected restic_end sample after stream close error, got %+v", ends)
+		}
+		metrics.mu.Lock()
+		defer metrics.mu.Unlock()
+		if len(metrics.deadlines) == 0 || metrics.deadlines[0] > 3500*time.Millisecond || metrics.deadlines[0] < 2*time.Second {
+			t.Fatalf("expected pushMetricBestEffort deadline near 3s, got %v", metrics.deadlines)
+		}
+	})
+
+	t.Run("lock release failure updates exit code and restic_status metric", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		metrics := &recordingMetrics{}
+		var consoleErr bytes.Buffer
+		locker := &scriptedLocker{
+			acquireFn: func(_ context.Context, name string, _ time.Duration, _ bool) (lock.ReleaseFunc, error) {
+				if name == "forget" {
+					return func() error { return errors.New("flock unlock failed") }, nil
+				}
+				return func() error { return nil }, nil
+			},
+		}
+		svc := NewService(Dependencies{
+			Config:     cfg,
+			Locker:     locker,
+			Metrics:    metrics,
+			Runner:     &scriptedRunner{fn: func(_ context.Context, _ runner.CommandSpec) (int, error) { return 0, nil }},
+			ConsoleErr: &consoleErr,
+		})
+		code, err := svc.Forget(context.Background())
+		if code != 1 || err == nil || !strings.Contains(err.Error(), "flock unlock failed") {
+			t.Fatalf("expected lock release failure exit 1, got code=%d err=%v", code, err)
+		}
+		if statuses := metrics.findOp("restic_status", "forget"); len(statuses) != 1 || statuses[0].value != 1 {
+			t.Fatalf("expected restic_status=1 after lock release failure, got %+v", statuses)
+		}
+	})
+}
+
+func TestServiceRealExecRunnerEndToEnd(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell end-to-end test is Unix-specific")
+	}
+
+	cfg, dir := newTestConfig(t)
+	cfg.Repository.AutoUpdate = false
+
+	traceFile := filepath.Join(dir, "trace.log")
+	resticStub := filepath.Join(dir, "restic-stub.sh")
+	writeExecutableScript(t, resticStub, `#!/bin/sh
+printf 'restic:%s\n' "$1" >> "`+traceFile+`"
+if [ "$1" = "version" ]; then
+  printf 'restic 0.17.3 compiled with go1.23.3 on linux/amd64\n'
+  exit 0
+fi
+printf 'restic ran %s repo=%s\n' "$*" "$RESTIC_REPOSITORY"
+`)
+
+	rcloneStub := filepath.Join(dir, "rclone-stub.sh")
+	writeExecutableScript(t, rcloneStub, `#!/bin/sh
+printf 'rclone:%s\n' "$1" >> "`+traceFile+`"
+printf 'rclone synced %s\n' "$*"
+`)
+
+	preHookScript := filepath.Join(dir, "pre-hook.sh")
+	writeExecutableScript(t, preHookScript, `#!/bin/sh
+printf 'hook:pre\n' >> "`+traceFile+`"
+printf 'pre-hook ran\n'
+`)
+
+	postHookScript := filepath.Join(dir, "post-hook.sh")
+	writeExecutableScript(t, postHookScript, `#!/bin/sh
+printf 'hook:post\n' >> "`+traceFile+`"
+printf 'post-hook ran\n'
+`)
+
+	repoDir := filepath.Join(dir, "repo-tree")
+	if err := os.MkdirAll(filepath.Join(repoDir, "data"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "data", "pack1"), []byte("pack"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg.Repository.ResticBinary = resticStub
+	cfg.Hooks.Pre = []config.CustomHookConfig{{Name: "pre", Command: preHookScript}}
+	cfg.Hooks.Post = []config.CustomHookConfig{{Name: "post", Command: postHookScript}}
+	cfg.Backup.PostChown = config.ChownConfig{
+		Enabled: true,
+		Path:    repoDir,
+		UID:     config.IntPtr(os.Getuid()),
+		GID:     config.IntPtr(os.Getgid()),
+	}
+	cfg.Maintenance.Chown = cfg.Backup.PostChown
+	cfg.Mirrors = map[string]config.MirrorConfig{
+		"offsite": {
+			Enabled:     true,
+			Type:        "rclone",
+			Binary:      rcloneStub,
+			Source:      "local:repo",
+			Destination: "offsite:repo",
 		},
 	}
+
+	// Include a real SQLite DB hook when sqlite3 is installed.
+	sqliteBackupDir := filepath.Join(dir, "sqlite-bak")
+	hasSQLite := false
+	if sqliteBin, err := exec.LookPath("sqlite3"); err == nil {
+		hasSQLite = true
+		sourceDB := filepath.Join(dir, "app.db")
+		cmd := exec.Command(sqliteBin, sourceDB, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t(v) VALUES('ok');")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("create test sqlite db: %v (%s)", err, string(out))
+		}
+		cfg.Hooks.SQLite = []config.SQLiteHookConfig{
+			{
+				Name:          "app",
+				SourceDB:      sourceDB,
+				BackupDir:     sqliteBackupDir,
+				FilePrefix:    "app_",
+				FileSuffix:    ".db",
+				RetentionDays: config.IntPtr(7),
+				SQLiteBinary:  sqliteBin,
+			},
+		}
+	}
+
+	locker := lock.NewFileLocker(cfg.Runtime.LockDir)
+	metrics := &recordingMetrics{}
+	var consoleOut, consoleErr bytes.Buffer
 
 	svc := NewService(Dependencies{
 		Config:     cfg,
+		Locker:     locker,
 		Metrics:    metrics,
-		Logs:       failingCloseShipper{closeErr: errors.New("flush failed")},
-		Runner:     sr,
+		Runner:     runner.ExecRunner{},
+		Chown:      ChownRecursive,
+		NewStreams: runner.NewStreamOutputs,
+		ConsoleOut: &consoleOut,
 		ConsoleErr: &consoleErr,
-		NewStreams: func(logDir, operation string, ship telemetry.LogShipper, consoleOut, consoleErr io.Writer) (*runner.StreamOutputs, error) {
-			return runner.NewStreamOutputs(logDir, operation, ship, consoleOut, consoleErr)
-		},
 	})
 
-	code, err := svc.Forget(context.Background())
-	if code != 1 || err == nil || !strings.Contains(err.Error(), "flush failed") {
-		t.Fatalf("expected stream close error to propagate when op succeeded, got code=%d err=%v", code, err)
+	if code, err := svc.Backup(context.Background(), ""); code != 0 || err != nil {
+		t.Fatalf("real Backup failed: code=%d err=%v stderr=%q", code, err, consoleErr.String())
 	}
-	if !strings.Contains(consoleErr.String(), "[logs] close forget failed") {
-		t.Fatalf("expected consoleErr log close report, got %q", consoleErr.String())
+	if code, err := svc.Forget(context.Background()); code != 0 || err != nil {
+		t.Fatalf("real Forget failed: code=%d err=%v stderr=%q", code, err, consoleErr.String())
 	}
-	statuses := metrics.find("restic_status")
-	if len(statuses) != 1 || statuses[0].value != 1 {
-		t.Fatalf("expected restic_status=1 after stream close error, got %+v", statuses)
+	if code, err := svc.Check(context.Background(), 1, 7, nil); code != 0 || err != nil {
+		t.Fatalf("real Check failed: code=%d err=%v stderr=%q", code, err, consoleErr.String())
 	}
-	if ends := metrics.find("restic_end"); len(ends) != 1 {
-		t.Fatalf("expected restic_end sample after stream close error, got %+v", ends)
+
+	// Clear trace and run full Daily end-to-end.
+	if err := os.WriteFile(traceFile, nil, 0o644); err != nil {
+		t.Fatal(err)
 	}
-	metrics.mu.Lock()
-	defer metrics.mu.Unlock()
-	if len(metrics.deadlines) == 0 || metrics.deadlines[0] > 3500*time.Millisecond || metrics.deadlines[0] < 2*time.Second {
-		t.Fatalf("expected pushMetricBestEffort deadline near 3s, got %v", metrics.deadlines)
+	if code, err := svc.Daily(context.Background()); code != 0 || err != nil {
+		t.Fatalf("real Daily failed: code=%d err=%v stderr=%q", code, err, consoleErr.String())
+	}
+
+	traceBytes, err := os.ReadFile(traceFile)
+	if err != nil {
+		t.Fatalf("read trace: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(traceBytes)), "\n")
+	if len(lines) != 7 {
+		t.Fatalf("expected 7 traced commands in Daily, got %v", lines)
+	}
+	// First 5 steps are strictly ordered: version, pre-hook, backup, post-hook, forget.
+	wantPrefix := []string{"restic:version", "hook:pre", "restic:backup", "hook:post", "restic:forget"}
+	if strings.Join(lines[:5], "|") != strings.Join(wantPrefix, "|") {
+		t.Fatalf("unexpected Daily sequential prefix: got %v want %v", lines[:5], wantPrefix)
+	}
+	tail := append([]string(nil), lines[5:]...)
+	sort.Strings(tail)
+	if strings.Join(tail, "|") != "rclone:sync|restic:check" {
+		t.Fatalf("unexpected Daily parallel tail: got %v", tail)
+	}
+
+	// Verify real log files contain real subprocess and chown output.
+	backupLog, err := os.ReadFile(filepath.Join(cfg.Runtime.LogDir, "backup_stdout.log"))
+	if err != nil || !strings.Contains(string(backupLog), "pre-hook ran") || !strings.Contains(string(backupLog), "[chown] updated ownership") {
+		t.Fatalf("unexpected backup_stdout.log: err=%v content=%q", err, string(backupLog))
+	}
+	forgetLog, err := os.ReadFile(filepath.Join(cfg.Runtime.LogDir, "forget_stdout.log"))
+	if err != nil || !strings.Contains(string(forgetLog), "[chown] updated ownership") {
+		t.Fatalf("unexpected forget_stdout.log: err=%v content=%q", err, string(forgetLog))
+	}
+
+	if hasSQLite {
+		entries, err := os.ReadDir(sqliteBackupDir)
+		if err != nil || len(entries) == 0 {
+			t.Fatalf("expected real SQLite backup file in %q, err=%v entries=%v", sqliteBackupDir, err, entries)
+		}
+	}
+
+	// Verify daily telemetry was emitted with status=0.
+	if statuses := metrics.findOp("restic_status", dailyLock); len(statuses) != 1 || statuses[0].value != 0 {
+		t.Fatalf("expected daily restic_status=0, got %+v", statuses)
+	}
+
+	// Verify locks were cleanly released.
+	for _, name := range []string{dailyLock, repoMaintenanceLock, "backup", "forget"} {
+		rel, err := locker.Acquire(context.Background(), name, 0)
+		if err != nil {
+			t.Fatalf("lock %q was not released after Daily: %v", name, err)
+		}
+		if err := rel(); err != nil {
+			t.Fatalf("release lock %q: %v", name, err)
+		}
 	}
 }

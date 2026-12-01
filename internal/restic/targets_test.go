@@ -1,20 +1,12 @@
 package restic
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 )
-
-func TestTargetIssueError(t *testing.T) {
-	issue := TargetIssue{Target: "/missing", Reason: "does not exist"}
-	if got, want := issue.Error(), `target "/missing": does not exist`; got != want {
-		t.Fatalf("got %q want %q", got, want)
-	}
-}
 
 func TestInspectTargets(t *testing.T) {
 	dir := t.TempDir()
@@ -71,6 +63,10 @@ func TestInspectTargets(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	globBrokenLink := filepath.Join(dir, "glob_broken")
+	if err := os.Symlink(filepath.Join(dir, "missing_glob_target"), globBrokenLink); err != nil {
+		t.Fatal(err)
+	}
 
 	missingPath := filepath.Join(dir, "does_not_exist")
 	unmatchedGlob := filepath.Join(dir, "nope_*")
@@ -111,6 +107,10 @@ func TestInspectTargets(t *testing.T) {
 
 	issueByTarget := make(map[string][]string)
 	for _, iss := range issues {
+		msg := iss.Error()
+		if !strings.Contains(msg, iss.Target) || !strings.Contains(msg, iss.Reason) {
+			t.Fatalf("TargetIssue.Error() = %q, want target %q and reason %q", msg, iss.Target, iss.Reason)
+		}
 		issueByTarget[iss.Target] = append(issueByTarget[iss.Target], iss.Reason)
 	}
 
@@ -129,6 +129,9 @@ func TestInspectTargets(t *testing.T) {
 	if got := issueByTarget[brokenSymlink]; len(got) != 1 || got[0] != "does not exist" {
 		t.Fatalf("expected broken symlink does not exist issue, got %v", got)
 	}
+	if got := issueByTarget[globBrokenLink]; len(got) != 1 || got[0] != "does not exist" {
+		t.Fatalf("expected glob broken symlink does not exist issue, got %v", got)
+	}
 	if got := issueByTarget[missingPath]; len(got) != 1 || got[0] != "does not exist" {
 		t.Fatalf("expected missing path issue, got %v", got)
 	}
@@ -138,37 +141,7 @@ func TestInspectTargets(t *testing.T) {
 	if got := issueByTarget[invalidGlob]; len(got) != 1 || !strings.HasPrefix(got[0], "invalid glob:") {
 		t.Fatalf("expected invalid glob issue, got %v", got)
 	}
-	if len(issues) != 8 {
-		t.Fatalf("expected 8 issues total, got %d: %+v", len(issues), issues)
-	}
-}
-
-func TestIsDirEmpty(t *testing.T) {
-	dir := t.TempDir()
-
-	emptyDir := filepath.Join(dir, "empty")
-	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	empty, err := isDirEmpty(emptyDir)
-	if err != nil || !empty {
-		t.Fatalf("expected empty=true, err=nil; got empty=%v err=%v", empty, err)
-	}
-
-	nonEmptyDir := filepath.Join(dir, "nonempty")
-	if err := os.MkdirAll(nonEmptyDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(nonEmptyDir, "a"), []byte("1"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	empty, err = isDirEmpty(nonEmptyDir)
-	if err != nil || empty {
-		t.Fatalf("expected empty=false, err=nil; got empty=%v err=%v", empty, err)
-	}
-
-	_, err = isDirEmpty(filepath.Join(dir, "missing"))
-	if !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected os.ErrNotExist, got %v", err)
+	if len(issues) != 9 {
+		t.Fatalf("expected 9 issues total, got %d: %+v", len(issues), issues)
 	}
 }

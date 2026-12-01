@@ -1,4 +1,4 @@
-# Container and database services host configuration for restic-ops.
+# Configuration for a container and database host.
 # Enable optional hooks below to snapshot SQLite, VictoriaMetrics, and VictoriaLogs.
 
 [repository]
@@ -76,7 +76,7 @@ excludes = [
   "**/VirtualBox VMs/**",
 ]
 
-# Uncomment and edit for each host-specific SQLite database:
+# Uncomment this block for each SQLite database. Edit the paths for your host.
 # [[hooks.sqlite]]
 # name = "vaultwarden"
 # source_db = "/opt/quadlet_data/vw/data/db.sqlite3"

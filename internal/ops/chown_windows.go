@@ -15,5 +15,5 @@ func ChownRecursive(_ context.Context, cfg config.ChownConfig, _ io.Writer) erro
 	if !cfg.Enabled {
 		return nil
 	}
-	return errors.New("recursive chown is not supported on Windows")
+	return errors.New("Windows does not support recursive chown")
 }

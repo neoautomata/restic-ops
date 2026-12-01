@@ -69,12 +69,10 @@ func ChownRecursive(ctx context.Context, cfg config.ChownConfig, stdout io.Write
 		count, err = chownDirTree(ctx, cleaned, info, uid, gid)
 	}
 	if err != nil {
-		return errors.Join(fmt.Errorf("recursive chown %q failed", cleaned), err)
+		return fmt.Errorf("recursive chown %q failed: %w", cleaned, err)
 	}
 
-	if stdout != nil {
-		_, _ = fmt.Fprintf(stdout, "[chown] updated ownership on %d entries under %s (uid=%d gid=%d)\n", count, cleaned, uid, gid)
-	}
+	writeLogLine(stdout, "[chown] updated ownership on %d entries under %s (uid=%d gid=%d)\n", count, cleaned, uid, gid)
 	return nil
 }
 
@@ -84,6 +82,7 @@ func chownSingleFile(cleaned string, expected os.FileInfo, uid, gid int) (int, e
 		return 0, fmt.Errorf("open parent directory for %q: %w", cleaned, err)
 	}
 	defer func() {
+		// Closing a read-only parent directory root after lchown is best-effort cleanup.
 		_ = parentRoot.Close()
 	}()
 
@@ -107,6 +106,7 @@ func chownDirTree(ctx context.Context, cleaned string, expected os.FileInfo, uid
 		return 0, fmt.Errorf("open chown root %q: %w", cleaned, err)
 	}
 	defer func() {
+		// Closing a read-only directory root after traversal is best-effort cleanup.
 		_ = root.Close()
 	}()
 

@@ -252,3 +252,82 @@ func TestChownRecursiveContextCanceled(t *testing.T) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
+
+type countdownCancelContext struct {
+	context.Context
+	remaining int
+}
+
+func (c *countdownCancelContext) Err() error {
+	if c.remaining > 0 {
+		c.remaining--
+		return nil
+	}
+	return context.Canceled
+}
+
+func TestChownRecursiveMidWalkCancelAndUnreadableSubdir(t *testing.T) {
+	t.Run("mid-walk cancellation stops traversal cleanly", func(t *testing.T) {
+		dir := evalTempDir(t)
+		repoDir := filepath.Join(dir, "repo")
+		if err := os.MkdirAll(filepath.Join(repoDir, "a"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"a/1.dat", "a/2.dat", "a/3.dat"} {
+			if err := os.WriteFile(filepath.Join(repoDir, name), []byte("data"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Allow the pre-walk check and the first two entries, then cancel mid-walk.
+		ctx := &countdownCancelContext{Context: context.Background(), remaining: 3}
+		var out bytes.Buffer
+		err := ChownRecursive(ctx, config.ChownConfig{
+			Enabled: true,
+			Path:    repoDir,
+			UID:     config.IntPtr(os.Getuid()),
+			GID:     config.IntPtr(os.Getgid()),
+		}, &out)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled during walk, got %v", err)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("expected no completion log after mid-walk cancellation, got %q", out.String())
+		}
+	})
+
+	t.Run("unreadable subdirectory returns permission error cleanly", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses directory read permission checks")
+		}
+		dir := evalTempDir(t)
+		repoDir := filepath.Join(dir, "repo")
+		blocked := filepath.Join(repoDir, "blocked")
+		if err := os.MkdirAll(blocked, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(blocked, "secret"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(blocked, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			// Restore directory permissions so t.TempDir cleanup can remove the tree.
+			_ = os.Chmod(blocked, 0o755)
+		})
+
+		err := ChownRecursive(context.Background(), config.ChownConfig{
+			Enabled: true,
+			Path:    repoDir,
+			UID:     config.IntPtr(os.Getuid()),
+			GID:     config.IntPtr(os.Getgid()),
+		}, nil)
+		if err == nil {
+			t.Fatalf("expected permission error for unreadable subdirectory")
+		}
+		if !errors.Is(err, os.ErrPermission) && !errors.Is(err, syscall.EACCES) {
+			t.Fatalf("expected permission error, got %v", err)
+		}
+	})
+}

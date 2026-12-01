@@ -44,11 +44,7 @@ func (m *Manager) runOPNsensePre(ctx context.Context, cfg config.OPNsenseHookCon
 	if err != nil {
 		return fmt.Errorf("create OPNsense HTTP client: %w", err)
 	}
-	// Copy the client so redirect enforcement does not mutate a shared factory client.
-	httpClient := *baseClient
-	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return errors.New("OPNsense hook rejects HTTP redirects")
-	}
+	httpClient := noRedirectHTTPClient(baseClient, "OPNsense")
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
@@ -61,10 +57,12 @@ func (m *Manager) runOPNsensePre(ctx context.Context, cfg config.OPNsenseHookCon
 		return fmt.Errorf("download OPNsense config: %w", err)
 	}
 	defer func() {
+		// Closing the response body after reading is best-effort cleanup.
 		_ = resp.Body.Close()
 	}()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Error body reading is best-effort for diagnostic context.
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 		return fmt.Errorf("OPNsense API returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
@@ -91,7 +89,7 @@ func (m *Manager) runOPNsensePre(ctx context.Context, cfg config.OPNsenseHookCon
 		return fmt.Errorf("save OPNsense config %q: %w", dest, err)
 	}
 
-	_, _ = fmt.Fprintf(stdout, "[hook:opnsense] saved %s\n", dest)
+	writeLogLine(stdout, "[hook:opnsense] saved %s\n", dest)
 	return nil
 }
 
@@ -126,13 +124,16 @@ func buildOPNsenseURL(host string) (string, error) {
 		if u.Host == "" || u.Hostname() == "" {
 			return "", errors.New("OPNsense host must include a hostname")
 		}
-		if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		if u.Path != "" && u.Path != "/" {
+			return "", errors.New("OPNsense host must not include a path")
+		}
+		if u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(trimmed, "?#") {
 			return "", errors.New("OPNsense host must not include userinfo, query, or fragment")
 		}
 	} else {
 		rawURL = "https://" + trimmed
 		u, err := url.Parse(rawURL)
-		if err != nil || u.Host == "" || u.Hostname() == "" || u.Path != "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		if err != nil || u.Host == "" || u.Hostname() == "" || (u.Path != "" && u.Path != "/") || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(trimmed, "?#") {
 			return "", fmt.Errorf("OPNsense host %q is not a valid hostname or https URL", trimmed)
 		}
 	}
@@ -157,6 +158,8 @@ func validateXMLDocument(data []byte) error {
 			return fmt.Errorf("invalid OPNsense XML: %w", err)
 		}
 		switch t := tok.(type) {
+		case xml.Directive:
+			return errors.New("OPNsense XML response must not contain XML directives")
 		case xml.StartElement:
 			if depth == 0 {
 				rootCount++
@@ -164,7 +167,7 @@ func validateXMLDocument(data []byte) error {
 					return errors.New("OPNsense XML response contains multiple root elements")
 				}
 				if !strings.EqualFold(t.Name.Local, "opnsense") {
-					return fmt.Errorf("OPNsense XML root element is %q, want opnsense", t.Name.Local)
+					return fmt.Errorf("OPNsense XML root element is %q instead of opnsense", t.Name.Local)
 				}
 			}
 			depth++

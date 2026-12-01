@@ -49,7 +49,7 @@ type StaleLock struct {
 	Age  time.Duration
 }
 
-// ParseLatestSnapshots decodes flat or grouped restic snapshot JSON and selects the newest snapshot per host.
+// ParseLatestSnapshots decodes flat or grouped snapshot JSON from restic and selects the newest snapshot per host.
 // Hosts older than maxAge go to skipped when maxAge is positive.
 func ParseLatestSnapshots(raw []byte, now time.Time, maxAge time.Duration) (kept []HostSnapshot, skipped []HostSnapshot, err error) {
 	trimmed := bytes.TrimSpace(raw)
@@ -94,9 +94,9 @@ func ParseLatestSnapshots(raw []byte, now time.Time, maxAge time.Duration) (kept
 				if err := json.Unmarshal(trimmedSnap, &s); err != nil {
 					return nil, nil, fmt.Errorf("parse restic snapshots JSON: %w", err)
 				}
-				host := s.Hostname
+				host := strings.TrimSpace(s.Hostname)
 				if host == "" && entry.GroupKey != nil {
-					host = entry.GroupKey.Hostname
+					host = strings.TrimSpace(entry.GroupKey.Hostname)
 				}
 				if host == "" {
 					return nil, nil, fmt.Errorf("parse restic snapshots JSON: group %d snapshot %d has no hostname", i, j)
@@ -108,13 +108,14 @@ func ParseLatestSnapshots(raw []byte, now time.Time, maxAge time.Duration) (kept
 			}
 			continue
 		}
-		if entry.Hostname == "" {
+		host := strings.TrimSpace(entry.Hostname)
+		if host == "" {
 			return nil, nil, fmt.Errorf("parse restic snapshots JSON: entry %d has no hostname", i)
 		}
 		if entry.Time.IsZero() {
 			return nil, nil, fmt.Errorf("parse restic snapshots JSON: entry %d has no timestamp", i)
 		}
-		record(entry.Hostname, entry.Time)
+		record(host, entry.Time)
 	}
 
 	hosts := make([]string, 0, len(latestByHost))
@@ -145,9 +146,16 @@ func ParseLockIDs(raw []byte) ([]string, error) {
 	}
 
 	if trimmed[0] == '[' {
-		var ids []string
-		if err := json.Unmarshal(trimmed, &ids); err != nil {
-			return nil, fmt.Errorf("parse lock ID JSON array: %w", err)
+		var rawIDs []*string
+		if err := json.Unmarshal(trimmed, &rawIDs); err != nil {
+			return nil, fmt.Errorf("parse JSON array of lock IDs: %w", err)
+		}
+		ids := make([]string, 0, len(rawIDs))
+		for i, ptr := range rawIDs {
+			if ptr == nil {
+				return nil, fmt.Errorf("parse JSON array of lock IDs: entry %d is null", i)
+			}
+			ids = append(ids, *ptr)
 		}
 		return validateLockIDs(ids)
 	}
@@ -162,7 +170,7 @@ func ParseLockIDs(raw []byte) ([]string, error) {
 		if strings.HasPrefix(line, `"`) {
 			var s string
 			if err := json.Unmarshal([]byte(line), &s); err != nil {
-				return nil, fmt.Errorf("parse lock ID JSON line %q: %w", line, err)
+				return nil, fmt.Errorf("parse JSON line for lock ID %q: %w", line, err)
 			}
 			line = strings.TrimSpace(s)
 		}

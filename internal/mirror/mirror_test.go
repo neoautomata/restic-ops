@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +28,18 @@ func (s *stubRunner) Run(_ context.Context, spec runner.CommandSpec) (int, error
 		return 0, nil
 	}
 	return s.fn(idx, spec)
+}
+
+func writeExecutableScript(t *testing.T, dir, name, body string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return p
 }
 
 func TestBuildMirrorArgs(t *testing.T) {
@@ -95,6 +110,9 @@ func TestDefaultSleep(t *testing.T) {
 	if err := DefaultSleep(context.Background(), 0); err != nil {
 		t.Fatalf("zero delay with active context failed: %v", err)
 	}
+	if err := DefaultSleep(context.Background(), -5*time.Millisecond); err != nil {
+		t.Fatalf("negative delay with active context failed: %v", err)
+	}
 	if err := DefaultSleep(context.Background(), time.Millisecond); err != nil {
 		t.Fatalf("short delay failed: %v", err)
 	}
@@ -116,40 +134,114 @@ func TestDefaultSleep(t *testing.T) {
 }
 
 func TestRunValidationAndNilWriters(t *testing.T) {
-	if code, err := Run(context.Background(), nil, config.MirrorConfig{Type: "rclone"}, nil, nil, nil); code != 1 || err == nil {
+	if code, err := Run(context.Background(), nil, config.MirrorConfig{
+		Type:        "rclone",
+		Binary:      "rclone",
+		Source:      "a",
+		Destination: "b",
+	}, nil, nil, nil); code != 1 || err == nil {
 		t.Fatalf("expected error on nil runner, got code=%d err=%v", code, err)
 	}
-	if code, err := Run(context.Background(), &stubRunner{}, config.MirrorConfig{Type: "unknown"}, nil, nil, nil); code != 1 || err == nil {
-		t.Fatalf("expected error on unsupported type, got code=%d err=%v", code, err)
+
+	validationTests := []struct {
+		name    string
+		cfg     config.MirrorConfig
+		wantSub string
+	}{
+		{
+			name:    "empty binary",
+			cfg:     config.MirrorConfig{Type: "rclone", Binary: "", Source: "a", Destination: "b"},
+			wantSub: "binary",
+		},
+		{
+			name:    "whitespace binary",
+			cfg:     config.MirrorConfig{Type: "mc", Binary: "   ", Source: "a", Destination: "b"},
+			wantSub: "binary",
+		},
+		{
+			name:    "empty source",
+			cfg:     config.MirrorConfig{Type: "rclone", Binary: "rclone", Source: "", Destination: "b"},
+			wantSub: "source",
+		},
+		{
+			name:    "whitespace source",
+			cfg:     config.MirrorConfig{Type: "mc", Binary: "mc", Source: "\t", Destination: "b"},
+			wantSub: "source",
+		},
+		{
+			name:    "empty destination",
+			cfg:     config.MirrorConfig{Type: "rclone", Binary: "rclone", Source: "a", Destination: ""},
+			wantSub: "destination",
+		},
+		{
+			name:    "whitespace destination",
+			cfg:     config.MirrorConfig{Type: "mc", Binary: "mc", Source: "a", Destination: " \n "},
+			wantSub: "destination",
+		},
+		{
+			name:    "unsupported type",
+			cfg:     config.MirrorConfig{Type: "unknown", Binary: "bin", Source: "a", Destination: "b"},
+			wantSub: "unsupported mirror type",
+		},
+		{
+			name: "rclone rejects contradictory ca_cert_file and insecure_tls",
+			cfg: config.MirrorConfig{
+				Type:        "rclone",
+				Binary:      "rclone",
+				Source:      "a",
+				Destination: "b",
+				CACertFile:  "/etc/ssl/ca.pem",
+				InsecureTLS: true,
+			},
+			wantSub: "insecure_tls",
+		},
+		{
+			name: "rclone rejects padded ca_cert_file with insecure_tls",
+			cfg: config.MirrorConfig{
+				Type:        "rclone",
+				Binary:      "rclone",
+				Source:      "a",
+				Destination: "b",
+				CACertFile:  "  /etc/ssl/ca.pem  ",
+				InsecureTLS: true,
+			},
+			wantSub: "ca_cert_file",
+		},
+		{
+			name: "mc rejects ca_cert_file",
+			cfg: config.MirrorConfig{
+				Type:        "mc",
+				Binary:      "mc",
+				Source:      "a",
+				Destination: "b",
+				CACertFile:  "/etc/ssl/ca.pem",
+			},
+			wantSub: "ca_cert_file",
+		},
+		{
+			name: "mc rejects config_file",
+			cfg: config.MirrorConfig{
+				Type:        "mc",
+				Binary:      "mc",
+				Source:      "a",
+				Destination: "b",
+				ConfigFile:  "/etc/restic/mc.conf",
+			},
+			wantSub: "config_file",
+		},
 	}
 
-	// mc mirror must fail closed if ca_cert_file or config_file is set.
-	srRejectCA := &stubRunner{}
-	if code, err := Run(context.Background(), srRejectCA, config.MirrorConfig{
-		Type:        "mc",
-		Binary:      "mc",
-		Source:      "a",
-		Destination: "b",
-		CACertFile:  "/etc/ssl/ca.pem",
-	}, nil, nil, nil); code != 1 || err == nil || !strings.Contains(err.Error(), "ca_cert_file") {
-		t.Fatalf("expected mc ca_cert_file rejection, got code=%d err=%v", code, err)
-	}
-	if len(srRejectCA.calls) != 0 {
-		t.Fatalf("mc runner must not execute when ca_cert_file is set, got %d calls", len(srRejectCA.calls))
-	}
-
-	srRejectCfg := &stubRunner{}
-	if code, err := Run(context.Background(), srRejectCfg, config.MirrorConfig{
-		Type:        "mc",
-		Binary:      "mc",
-		Source:      "a",
-		Destination: "b",
-		ConfigFile:  "/etc/restic/mc.conf",
-	}, nil, nil, nil); code != 1 || err == nil || !strings.Contains(err.Error(), "config_file") {
-		t.Fatalf("expected mc config_file rejection, got code=%d err=%v", code, err)
-	}
-	if len(srRejectCfg.calls) != 0 {
-		t.Fatalf("mc runner must not execute when config_file is set, got %d calls", len(srRejectCfg.calls))
+	for _, tc := range validationTests {
+		t.Run(tc.name, func(t *testing.T) {
+			sr := &stubRunner{}
+			code, err := Run(context.Background(), sr, tc.cfg, nil, nil, nil)
+			if code != 1 || err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("got code=%d err=%v, want code=1 error containing %q", code, err, tc.wantSub)
+			}
+			if len(sr.calls) != 0 {
+				t.Fatalf("runner must not execute on validation failure, got %d calls", len(sr.calls))
+			}
+		})
 	}
 
 	// Nil stdout/stderr must default to io.Discard without panicking.
@@ -177,6 +269,19 @@ func TestRunRcloneSyncAndCleanup(t *testing.T) {
 		Destination: "cloud:restic",
 		Cleanup:     true,
 	}
+
+	t.Run("cleanup false runs sync only", func(t *testing.T) {
+		cfg := baseCfg
+		cfg.Cleanup = false
+		sr := &stubRunner{}
+		code, err := Run(context.Background(), sr, cfg, nil, &bytes.Buffer{}, &bytes.Buffer{})
+		if code != 0 || err != nil {
+			t.Fatalf("expected success, got code=%d err=%v", code, err)
+		}
+		if len(sr.calls) != 1 || sr.calls[0].Args[0] != "sync" {
+			t.Fatalf("expected single sync call, got calls=%+v", sr.calls)
+		}
+	})
 
 	t.Run("sync failure skips destructive cleanup", func(t *testing.T) {
 		sr := &stubRunner{
@@ -291,10 +396,10 @@ func TestRunMCRetries(t *testing.T) {
 		Source:      "local/restic",
 		Destination: "offsite/restic",
 		MaxAttempts: 5,
-		RetryDelay:  config.Duration{Duration: time.Second},
+		RetryDelay:  config.Duration{Duration: 3 * time.Second},
 	}
 
-	t.Run("succeeds on third attempt", func(t *testing.T) {
+	t.Run("succeeds on third attempt and propagates RetryDelay", func(t *testing.T) {
 		sr := &stubRunner{
 			fn: func(call int, _ runner.CommandSpec) (int, error) {
 				if call < 2 {
@@ -303,21 +408,22 @@ func TestRunMCRetries(t *testing.T) {
 				return 0, nil
 			},
 		}
-		sleeps := 0
-		noSleep := func(_ context.Context, _ time.Duration) error {
-			sleeps++
+		var delays []time.Duration
+		recordSleep := func(_ context.Context, d time.Duration) error {
+			delays = append(delays, d)
 			return nil
 		}
-		code, err := Run(context.Background(), sr, baseCfg, noSleep, &bytes.Buffer{}, &bytes.Buffer{})
+		code, err := Run(context.Background(), sr, baseCfg, recordSleep, &bytes.Buffer{}, &bytes.Buffer{})
 		if code != 0 || err != nil {
 			t.Fatalf("expected success on 3rd attempt, got code=%d err=%v", code, err)
 		}
-		if len(sr.calls) != 3 || sleeps != 2 {
-			t.Fatalf("expected 3 calls and 2 sleeps, got calls=%d sleeps=%d", len(sr.calls), sleeps)
+		wantDelays := []time.Duration{3 * time.Second, 3 * time.Second}
+		if len(sr.calls) != 3 || !reflect.DeepEqual(delays, wantDelays) {
+			t.Fatalf("got calls=%d delays=%v, want calls=3 delays=%v", len(sr.calls), delays, wantDelays)
 		}
 	})
 
-	t.Run("exhausts retries and synthesizes error on non-zero nil err", func(t *testing.T) {
+	t.Run("exhausts retries and propagates exact RetryDelay", func(t *testing.T) {
 		sr := &stubRunner{
 			fn: func(_ int, _ runner.CommandSpec) (int, error) {
 				return 7, nil
@@ -325,13 +431,19 @@ func TestRunMCRetries(t *testing.T) {
 		}
 		cfg := baseCfg
 		cfg.MaxAttempts = 2
-		noSleep := func(_ context.Context, _ time.Duration) error { return nil }
-		code, err := Run(context.Background(), sr, cfg, noSleep, nil, nil)
+		cfg.RetryDelay = config.Duration{Duration: 1500 * time.Millisecond}
+		var delays []time.Duration
+		recordSleep := func(_ context.Context, d time.Duration) error {
+			delays = append(delays, d)
+			return nil
+		}
+		code, err := Run(context.Background(), sr, cfg, recordSleep, nil, nil)
 		if code != 7 || err == nil || !strings.Contains(err.Error(), "code 7") {
 			t.Fatalf("expected exit 7 and synthesized error, got code=%d err=%v", code, err)
 		}
-		if len(sr.calls) != 2 {
-			t.Fatalf("expected 2 attempts, got %d", len(sr.calls))
+		wantDelays := []time.Duration{1500 * time.Millisecond}
+		if len(sr.calls) != 2 || !reflect.DeepEqual(delays, wantDelays) {
+			t.Fatalf("got calls=%d delays=%v, want calls=2 delays=%v", len(sr.calls), delays, wantDelays)
 		}
 	})
 
@@ -384,6 +496,36 @@ func TestRunMCRetries(t *testing.T) {
 		}
 	})
 
+	t.Run("canceled during real non-zero DefaultSleep retry delay", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		sr := &stubRunner{
+			fn: func(_ int, _ runner.CommandSpec) (int, error) {
+				go func() {
+					time.Sleep(20 * time.Millisecond)
+					cancel()
+				}()
+				return 2, errors.New("transient failure")
+			},
+		}
+		cfg := baseCfg
+		cfg.MaxAttempts = 3
+		cfg.RetryDelay = config.Duration{Duration: 10 * time.Second}
+
+		start := time.Now()
+		code, err := Run(ctx, sr, cfg, nil, nil, nil)
+		elapsed := time.Since(start)
+		if code != 2 || !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected code 2 and context.Canceled, got code=%d err=%v", code, err)
+		}
+		if len(sr.calls) != 1 {
+			t.Fatalf("expected 1 call before cancel during sleep, got %d", len(sr.calls))
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("sleep cancellation took too long: %v", elapsed)
+		}
+	})
+
 	t.Run("canceled context checked before next retry even if custom sleep returns nil", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		sr := &stubRunner{
@@ -392,13 +534,121 @@ func TestRunMCRetries(t *testing.T) {
 				return 3, errors.New("failed")
 			},
 		}
-		ignoringSleep := func(_ context.Context, _ time.Duration) error { return nil }
+		var delays []time.Duration
+		ignoringSleep := func(_ context.Context, d time.Duration) error {
+			delays = append(delays, d)
+			return nil
+		}
 		code, err := Run(ctx, sr, baseCfg, ignoringSleep, nil, nil)
 		if code != 3 || !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected code 3 and context.Canceled, got code=%d err=%v", code, err)
 		}
-		if len(sr.calls) != 1 {
-			t.Fatalf("expected 1 call, got %d", len(sr.calls))
+		if len(sr.calls) != 1 || !reflect.DeepEqual(delays, []time.Duration{baseCfg.RetryDelay.Duration}) {
+			t.Fatalf("got calls=%d delays=%v", len(sr.calls), delays)
+		}
+	})
+}
+
+func TestRunExecRunnerIntegration(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell stub required")
+	}
+
+	t.Run("mc fails first attempt and succeeds second attempt with real subprocess", func(t *testing.T) {
+		dir := t.TempDir()
+		stateFile := filepath.Join(dir, "attempt")
+		script := writeExecutableScript(t, dir, "fake-mc.sh", `#!/bin/sh
+set -eu
+if [ ! -f "`+stateFile+`" ]; then
+  printf '1\n' > "`+stateFile+`"
+  printf 'mc stdout fail: %s\n' "$*"
+  printf 'mc stderr transient error\n' >&2
+  exit 2
+fi
+printf 'mc stdout ok: %s\n' "$*"
+printf 'mc stderr ok\n' >&2
+`)
+
+		var stdout, stderr bytes.Buffer
+		cfg := config.MirrorConfig{
+			Type:        "mc",
+			Binary:      script,
+			Source:      "local/repo",
+			Destination: "offsite/repo",
+			Remove:      true,
+			MaxAttempts: 3,
+			RetryDelay:  config.Duration{Duration: 5 * time.Millisecond},
+		}
+
+		code, err := Run(context.Background(), runner.ExecRunner{}, cfg, nil, &stdout, &stderr)
+		if code != 0 || err != nil {
+			t.Fatalf("expected success on retry, got code=%d err=%v stdout=%q stderr=%q", code, err, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "[mirror:mc] attempt 1 of 3") ||
+			!strings.Contains(stdout.String(), "[mirror:mc] attempt 2 of 3") ||
+			!strings.Contains(stdout.String(), "mc stdout ok: mirror --remove -- local/repo offsite/repo") {
+			t.Fatalf("unexpected stdout: %q", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "mc stderr transient error") || !strings.Contains(stderr.String(), "mc stderr ok") {
+			t.Fatalf("unexpected stderr: %q", stderr.String())
+		}
+	})
+
+	t.Run("rclone sync and cleanup stream stdout and stderr", func(t *testing.T) {
+		dir := t.TempDir()
+		script := writeExecutableScript(t, dir, "fake-rclone.sh", `#!/bin/sh
+set -eu
+printf 'rclone out: %s\n' "$*"
+printf 'rclone err: %s\n' "$1" >&2
+`)
+
+		var stdout, stderr bytes.Buffer
+		cfg := config.MirrorConfig{
+			Type:        "rclone",
+			Binary:      script,
+			Source:      "local:repo",
+			Destination: "cloud:repo",
+			Cleanup:     true,
+		}
+		code, err := Run(context.Background(), runner.ExecRunner{}, cfg, nil, &stdout, &stderr)
+		if code != 0 || err != nil {
+			t.Fatalf("expected rclone success, got code=%d err=%v", code, err)
+		}
+		if !strings.Contains(stdout.String(), "rclone out: sync -v -- local:repo cloud:repo") ||
+			!strings.Contains(stdout.String(), "rclone out: cleanup -v -- cloud:repo") {
+			t.Fatalf("unexpected stdout: %q", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "rclone err: sync") || !strings.Contains(stderr.String(), "rclone err: cleanup") {
+			t.Fatalf("unexpected stderr: %q", stderr.String())
+		}
+	})
+
+	t.Run("context cancellation stops real subprocess promptly", func(t *testing.T) {
+		dir := t.TempDir()
+		script := writeExecutableScript(t, dir, "slow-mirror.sh", `#!/bin/sh
+sleep 30
+`)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+
+		cfg := config.MirrorConfig{
+			Type:        "rclone",
+			Binary:      script,
+			Source:      "local:repo",
+			Destination: "cloud:repo",
+		}
+		start := time.Now()
+		code, err := Run(ctx, runner.ExecRunner{WaitDelay: time.Second}, cfg, nil, &bytes.Buffer{}, &bytes.Buffer{})
+		elapsed := time.Since(start)
+		if code == 0 || err == nil {
+			t.Fatalf("expected non-zero canceled error, got code=%d err=%v", code, err)
+		}
+		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			t.Fatalf("expected context deadline exceeded, got ctx.Err()=%v", ctx.Err())
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("subprocess cancellation took too long: %v", elapsed)
 		}
 	})
 }

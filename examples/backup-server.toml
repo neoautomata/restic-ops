@@ -1,5 +1,5 @@
-# Central backup server configuration for restic-ops (for example, TrueNAS).
-# Runs host backups, retention pruning, sharded checks, lock unlocks, and metrics export.
+# Configuration for a central backup server (for example, TrueNAS).
+# This host runs backups, retention pruning, sharded checks, stale-lock unlocks, and metrics export.
 # Enable optional NAS profiles, router hooks, ownership updates, and mirrors below.
 
 [repository]
@@ -126,7 +126,7 @@ keep_tags = ["indef"]
 [maintenance.check]
 subset_count = 7
 
-# Runs after forget and before check and offsite mirrors start.
+# Ownership updates run after forget and before check and offsite mirrors.
 [maintenance.chown]
 enabled = false
 path = "/mnt/nas/s3/restic"

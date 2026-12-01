@@ -1,6 +1,7 @@
 package restic
 
 import (
+	"math"
 	"reflect"
 	"testing"
 	"time"
@@ -9,6 +10,7 @@ import (
 func TestParseLatestSnapshots(t *testing.T) {
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	maxAge := 60 * 24 * time.Hour
+	exactCutoff := now.Add(-maxAge)
 
 	tests := []struct {
 		name        string
@@ -57,6 +59,32 @@ func TestParseLatestSnapshots(t *testing.T) {
 			},
 		},
 		{
+			name:   "grouped snapshot whitespace hostname falls back to group_key hostname",
+			maxAge: maxAge,
+			raw: `[
+				{
+					"group_key": {"hostname": "gamma"},
+					"snapshots": [{"hostname": "   ", "time": "2026-11-27T01:00:00Z"}]
+				}
+			]`,
+			wantKept: []HostSnapshot{
+				{Hostname: "gamma", Time: time.Date(2026, 11, 27, 1, 0, 0, 0, time.UTC)},
+			},
+		},
+		{
+			name:   "snapshot hostname overrides group_key hostname",
+			maxAge: maxAge,
+			raw: `[
+				{
+					"group_key": {"hostname": "group-host"},
+					"snapshots": [{"hostname": "snap-host", "time": "2026-11-27T01:00:00Z"}]
+				}
+			]`,
+			wantKept: []HostSnapshot{
+				{Hostname: "snap-host", Time: time.Date(2026, 11, 27, 1, 0, 0, 0, time.UTC)},
+			},
+		},
+		{
 			name:   "flat snapshot array",
 			maxAge: maxAge,
 			raw: `[
@@ -72,6 +100,46 @@ func TestParseLatestSnapshots(t *testing.T) {
 			},
 		},
 		{
+			name:   "exact cutoff kept and one nanosecond older skipped",
+			maxAge: maxAge,
+			raw: `[
+				{"hostname":"at-cutoff","time":"` + exactCutoff.Format(time.RFC3339Nano) + `"},
+				{"hostname":"before-cutoff","time":"` + exactCutoff.Add(-time.Nanosecond).Format(time.RFC3339Nano) + `"}
+			]`,
+			wantKept: []HostSnapshot{
+				{Hostname: "at-cutoff", Time: exactCutoff},
+			},
+			wantSkipped: []HostSnapshot{
+				{Hostname: "before-cutoff", Time: exactCutoff.Add(-time.Nanosecond)},
+			},
+		},
+		{
+			name:   "multiple hosts sorted alphabetically in kept and skipped",
+			maxAge: maxAge,
+			raw: `[
+				{"hostname":"zeta","time":"2026-11-27T02:00:00Z"},
+				{"hostname":"alpha","time":"2026-11-27T01:00:00Z"},
+				{"hostname":"old-z","time":"2026-07-01T00:00:00Z"},
+				{"hostname":"old-a","time":"2026-07-02T00:00:00Z"}
+			]`,
+			wantKept: []HostSnapshot{
+				{Hostname: "alpha", Time: time.Date(2026, 11, 27, 1, 0, 0, 0, time.UTC)},
+				{Hostname: "zeta", Time: time.Date(2026, 11, 27, 2, 0, 0, 0, time.UTC)},
+			},
+			wantSkipped: []HostSnapshot{
+				{Hostname: "old-a", Time: time.Date(2026, 7, 2, 0, 0, 0, 0, time.UTC)},
+				{Hostname: "old-z", Time: time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)},
+			},
+		},
+		{
+			name:   "future timestamp from clock skew is kept",
+			maxAge: maxAge,
+			raw:    `[{"hostname":"skewed","time":"2026-11-28T12:00:00Z"}]`,
+			wantKept: []HostSnapshot{
+				{Hostname: "skewed", Time: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)},
+			},
+		},
+		{
 			name:   "zero maxAge never expires snapshots",
 			maxAge: 0,
 			raw: `[
@@ -80,6 +148,14 @@ func TestParseLatestSnapshots(t *testing.T) {
 					"snapshots": [{"hostname": "ancient", "time": "2020-01-01T00:00:00Z"}]
 				}
 			]`,
+			wantKept: []HostSnapshot{
+				{Hostname: "ancient", Time: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)},
+			},
+		},
+		{
+			name:   "negative maxAge never expires snapshots",
+			maxAge: -24 * time.Hour,
+			raw:    `[{"hostname":"ancient","time":"2020-01-01T00:00:00Z"}]`,
 			wantKept: []HostSnapshot{
 				{Hostname: "ancient", Time: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)},
 			},
@@ -98,6 +174,36 @@ func TestParseLatestSnapshots(t *testing.T) {
 			name:   "empty array returns empty",
 			maxAge: maxAge,
 			raw:    "[]",
+		},
+		{
+			name:    "trailing JSON tokens after array fail",
+			maxAge:  maxAge,
+			raw:     `[] extra`,
+			wantErr: true,
+		},
+		{
+			name:    "trailing JSON tokens after populated array fail",
+			maxAge:  maxAge,
+			raw:     `[{"hostname":"alpha","time":"2026-11-27T02:00:00Z"}] extra`,
+			wantErr: true,
+		},
+		{
+			name:    "trailing JSON tokens after null fail",
+			maxAge:  maxAge,
+			raw:     `null extra`,
+			wantErr: true,
+		},
+		{
+			name:    "flat snapshot whitespace-only hostname fails",
+			maxAge:  maxAge,
+			raw:     `[{"hostname":"   ","time":"2026-11-27T02:00:00Z"}]`,
+			wantErr: true,
+		},
+		{
+			name:    "grouped snapshot whitespace-only hostnames fail",
+			maxAge:  maxAge,
+			raw:     `[{"group_key":{"hostname":" \t "},"snapshots":[{"hostname":"   ","time":"2026-11-27T02:00:00Z"}]}]`,
+			wantErr: true,
 		},
 		{
 			name:    "non-empty array with empty object fails",
@@ -218,12 +324,19 @@ func TestParseLockIDs(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "plain lines", raw: "abc123\nDEF456\n", want: []string{"abc123", "DEF456"}},
+		{name: "plain CRLF lines", raw: "abc123\r\nDEF456\r\n", want: []string{"abc123", "DEF456"}},
 		{name: "plain lines with blanks", raw: "\nabc123\n\n  def456  \n", want: []string{"abc123", "def456"}},
 		{name: "json array", raw: `["abc123","def456"]`, want: []string{"abc123", "def456"}},
 		{name: "empty json array", raw: `[]`, want: nil},
 		{name: "json lines", raw: "\"abc123\"\n\"def456\"\n", want: []string{"abc123", "def456"}},
+		{name: "json CRLF lines", raw: "\"abc123\"\r\n\"def456\"\r\n", want: []string{"abc123", "def456"}},
 		{name: "empty", raw: "   \n", want: nil},
 		{name: "null", raw: "null", want: nil},
+		{name: "trailing tokens after json array", raw: `["abc123"] extra`, wantErr: true},
+		{name: "trailing tokens after empty array", raw: `[] extra`, wantErr: true},
+		{name: "trailing tokens after json line", raw: "\"abc123\" extra\n", wantErr: true},
+		{name: "trailing tokens after null", raw: "null extra", wantErr: true},
+		{name: "null element in json array", raw: `["abc123", null]`, wantErr: true},
 		{name: "bad json array", raw: `["unterminated`, wantErr: true},
 		{name: "bad json line", raw: "\"unterminated\n", wantErr: true},
 		{name: "empty json array item", raw: `["abc123",""]`, wantErr: true},
@@ -269,8 +382,36 @@ func TestParseLockInfo(t *testing.T) {
 				PID:       1234,
 			},
 		},
+		{
+			name: "valid shared lock",
+			id:   "fedcba98",
+			raw:  `{"time":"2026-11-27T10:00:00Z","exclusive":false,"hostname":"host2","username":"backup","pid":42}`,
+			want: LockInfo{
+				ID:        "fedcba98",
+				Time:      ts,
+				Exclusive: false,
+				Hostname:  "host2",
+				Username:  "backup",
+				PID:       42,
+			},
+		},
+		{
+			name: "non-UTC timezone offset",
+			id:   "01234567",
+			raw:  `{"time":"2026-11-27T12:00:00+02:00","exclusive":true,"hostname":"host3","username":"ops","pid":99}`,
+			want: LockInfo{
+				ID:        "01234567",
+				Time:      ts,
+				Exclusive: true,
+				Hostname:  "host3",
+				Username:  "ops",
+				PID:       99,
+			},
+		},
 		{name: "empty payload", id: "abcdef12", raw: "   ", wantErr: true},
 		{name: "null payload", id: "abcdef12", raw: "null", wantErr: true},
+		{name: "trailing JSON tokens", id: "abcdef12", raw: `{"time":"2026-11-27T10:00:00Z"} extra`, wantErr: true},
+		{name: "trailing tokens after null", id: "abcdef12", raw: "null extra", wantErr: true},
 		{name: "empty object", id: "abcdef12", raw: "{}", wantErr: true},
 		{name: "missing time", id: "abcdef12", raw: `{"exclusive":true,"hostname":"host1"}`, wantErr: true},
 		{name: "zero time", id: "abcdef12", raw: `{"time":"0001-01-01T00:00:00Z","exclusive":false}`, wantErr: true},
@@ -283,7 +424,14 @@ func TestParseLockInfo(t *testing.T) {
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err=%v wantErr=%v", err, tc.wantErr)
 			}
-			if !tc.wantErr && !reflect.DeepEqual(got, tc.want) {
+			if tc.wantErr {
+				return
+			}
+			if !got.Time.Equal(tc.want.Time) {
+				t.Fatalf("time got %v want %v", got.Time, tc.want.Time)
+			}
+			got.Time = tc.want.Time
+			if !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("got %+v want %+v", got, tc.want)
 			}
 		})
@@ -299,11 +447,13 @@ func TestEvaluateStaleLocks(t *testing.T) {
 		{ID: "sh-stale", Exclusive: false, Time: now.Add(-8 * time.Hour)},
 		{ID: "zero-time", Exclusive: true},
 		{ID: "future", Exclusive: true, Time: now.Add(time.Hour)},
+		{ID: "extreme-past", Exclusive: true, Time: time.Date(1700, 1, 1, 0, 0, 0, 0, time.UTC)},
+		{ID: "extreme-future", Exclusive: true, Time: time.Date(2500, 1, 1, 0, 0, 0, 0, time.UTC)},
 	}
 
 	stale := EvaluateStaleLocks(locks, now, 4*time.Hour, 8*time.Hour)
-	if len(stale) != 2 {
-		t.Fatalf("expected 2 stale locks, got %+v", stale)
+	if len(stale) != 3 {
+		t.Fatalf("expected 3 stale locks, got %+v", stale)
 	}
 	if stale[0].Lock.ID != "ex-stale" || stale[0].Age != 4*time.Hour {
 		t.Fatalf("unexpected first stale lock: %+v", stale[0])
@@ -311,11 +461,14 @@ func TestEvaluateStaleLocks(t *testing.T) {
 	if stale[1].Lock.ID != "sh-stale" || stale[1].Age != 8*time.Hour {
 		t.Fatalf("unexpected second stale lock: %+v", stale[1])
 	}
+	if stale[2].Lock.ID != "extreme-past" || stale[2].Age != time.Duration(math.MaxInt64) {
+		t.Fatalf("unexpected third stale lock: %+v", stale[2])
+	}
 
 	if got := EvaluateStaleLocks(locks, now, 0, 8*time.Hour); len(got) != 1 || got[0].Lock.ID != "sh-stale" {
 		t.Fatalf("zero exclusiveMaxAge should skip exclusive locks, got %+v", got)
 	}
-	if got := EvaluateStaleLocks(locks, now, 4*time.Hour, -time.Minute); len(got) != 1 || got[0].Lock.ID != "ex-stale" {
+	if got := EvaluateStaleLocks(locks, now, 4*time.Hour, -time.Minute); len(got) != 2 || got[0].Lock.ID != "ex-stale" || got[1].Lock.ID != "extreme-past" {
 		t.Fatalf("negative sharedMaxAge should skip shared locks, got %+v", got)
 	}
 	if got := EvaluateStaleLocks(locks, now, 0, 0); len(got) != 0 {
@@ -329,6 +482,8 @@ func TestParseVersion(t *testing.T) {
 		want string
 	}{
 		{"restic 0.17.3 compiled with go1.23.3 on linux/amd64\n", "0.17.3"},
+		{"RESTIC 0.17.3\n", "0.17.3"},
+		{"Restic v0.18.1 compiled with go1.24\n", "v0.18.1"},
 		{"restic v0.17.3 compiled with go1.23.3\n", "v0.17.3"},
 		{"restic 0.18.0-dev\r\nextra line", "0.18.0-dev"},
 		{"0.16.4", "0.16.4"},

@@ -6,9 +6,11 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -50,12 +52,12 @@ func TestMergeEnv(t *testing.T) {
 			want:      []string{"AWS_REGION=us-east-1", "KEEP=1", "path=C:\\new"},
 		},
 		{
-			name:      "malformed base entries ignored",
+			name:      "malformed base entries and invalid override keys ignored",
 			base:      []string{"=C:=C:\\tmp", "NOEQUALS", "OK=1"},
 			unset:     []string{""},
-			overrides: map[string]string{"": "ignored"},
+			overrides: map[string]string{"": "ignored", "BAD=KEY": "v", "NULL\x00KEY": "v", "GOOD": "2"},
 			goos:      "windows",
-			want:      []string{"OK=1"},
+			want:      []string{"GOOD=2", "OK=1"},
 		},
 	}
 
@@ -120,6 +122,59 @@ func TestExecRunnerBasicsAndEnvUnset(t *testing.T) {
 	}
 }
 
+type firstLineWriter struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	lineCh  chan string
+	sent    bool
+	newline bool
+}
+
+func newFirstLineWriter() *firstLineWriter {
+	return &firstLineWriter{lineCh: make(chan string, 1)}
+}
+
+func (w *firstLineWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n, err := w.buf.Write(p)
+	if !w.sent {
+		if idx := bytes.IndexByte(w.buf.Bytes(), '\n'); idx >= 0 {
+			w.sent = true
+			w.newline = true
+			w.lineCh <- strings.TrimSpace(string(w.buf.Bytes()[:idx]))
+		}
+	}
+	return n, err
+}
+
+func (w *firstLineWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func assertProcessTerminated(t *testing.T, pid int) {
+	t.Helper()
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatalf("FindProcess(%d) failed: %v", pid, err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		sigErr := proc.Signal(syscall.Signal(0))
+		if errors.Is(sigErr, os.ErrProcessDone) || errors.Is(sigErr, syscall.ESRCH) {
+			return
+		}
+		if time.Now().After(deadline) {
+			// Kill leaked test grandchild before failing so the test leaves no orphan behind.
+			_ = proc.Kill()
+			t.Fatalf("grandchild pid %d still alive after Run returned (signal 0 err=%v)", pid, sigErr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestExecRunnerSignalCancellationAndWaitDelay(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX signal test is Unix-specific")
@@ -145,16 +200,16 @@ func TestExecRunnerSignalCancellationAndWaitDelay(t *testing.T) {
 
 	t.Run("WaitDelay terminates background child holding pipe", func(t *testing.T) {
 		r := ExecRunner{WaitDelay: 150 * time.Millisecond}
-		var out bytes.Buffer
+		out := newFirstLineWriter()
 		start := time.Now()
 		code, err := r.Run(context.Background(), CommandSpec{
 			Name:   "/bin/sh",
-			Args:   []string{"-c", "sleep 10 & printf ready; exit 0"},
-			Stdout: &out,
+			Args:   []string{"-c", "sleep 30 & echo $!; printf ready; exit 0"},
+			Stdout: out,
 		})
 		elapsed := time.Since(start)
-		if err == nil || code <= 0 {
-			t.Fatalf("expected WaitDelay error and positive code, got code=%d err=%v", code, err)
+		if !errors.Is(err, exec.ErrWaitDelay) || code <= 0 {
+			t.Fatalf("expected exec.ErrWaitDelay and positive code, got code=%d err=%v", code, err)
 		}
 		if elapsed > 2*time.Second {
 			t.Fatalf("Run hung past WaitDelay: %v", elapsed)
@@ -162,25 +217,89 @@ func TestExecRunnerSignalCancellationAndWaitDelay(t *testing.T) {
 		if !strings.Contains(out.String(), "ready") {
 			t.Fatalf("expected partial stdout before WaitDelay, got %q", out.String())
 		}
+		select {
+		case line := <-out.lineCh:
+			grandchildPID, pErr := strconv.Atoi(line)
+			if pErr != nil || grandchildPID <= 0 {
+				t.Fatalf("invalid grandchild PID %q: %v", line, pErr)
+			}
+			assertProcessTerminated(t, grandchildPID)
+		default:
+			t.Fatalf("missing grandchild PID in stdout %q", out.String())
+		}
 	})
 
-	t.Run("WaitDelay kills process ignoring SIGTERM", func(t *testing.T) {
+	t.Run("WaitDelay kills SIGTERM-ignoring process group and grandchild", func(t *testing.T) {
 		r := ExecRunner{WaitDelay: 150 * time.Millisecond}
-		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
+		out := newFirstLineWriter()
+		type runResult struct {
+			code int
+			err  error
+		}
+		done := make(chan runResult, 1)
 		start := time.Now()
-		code, err := r.Run(ctx, CommandSpec{
-			Name: "/bin/sh",
-			Args: []string{"-c", `trap "" TERM; while true; do sleep 1; done`},
-		})
+		go func() {
+			code, err := r.Run(ctx, CommandSpec{
+				Name:   "/bin/sh",
+				Args:   []string{"-c", `trap "" TERM; sleep 30 & echo $!; wait`},
+				Stdout: out,
+			})
+			done <- runResult{code: code, err: err}
+		}()
+
+		var grandchildPID int
+		select {
+		case line := <-out.lineCh:
+			var err error
+			grandchildPID, err = strconv.Atoi(line)
+			if err != nil || grandchildPID <= 0 {
+				cancel()
+				<-done
+				t.Fatalf("invalid grandchild PID %q: %v", line, err)
+			}
+		case <-time.After(2 * time.Second):
+			cancel()
+			<-done
+			t.Fatal("command did not emit grandchild PID before timeout")
+		}
+
+		// Confirm grandchild is alive before cancelling ctx.
+		proc, err := os.FindProcess(grandchildPID)
+		if err != nil {
+			cancel()
+			<-done
+			t.Fatalf("FindProcess(%d): %v", grandchildPID, err)
+		}
+		if sigErr := proc.Signal(syscall.Signal(0)); sigErr != nil {
+			cancel()
+			<-done
+			t.Fatalf("expected grandchild pid %d to be alive before cancel, got %v", grandchildPID, sigErr)
+		}
+
+		cancel()
+		var res runResult
+		select {
+		case res = <-done:
+		case <-time.After(3 * time.Second):
+			// Kill the leaked grandchild before failing the test.
+			_ = proc.Kill()
+			t.Fatal("Run hung past WaitDelay on SIGTERM-ignoring process group")
+		}
 		elapsed := time.Since(start)
-		if err == nil || code <= 0 {
-			t.Fatalf("expected forced termination error and positive code, got code=%d err=%v", code, err)
+		if res.err == nil {
+			t.Fatal("expected forced termination error")
+		}
+		wantCode := 128 + int(syscall.SIGKILL)
+		if res.code != wantCode {
+			t.Fatalf("got exit code %d, want %d (128+SIGKILL), err=%v", res.code, wantCode, res.err)
 		}
 		if elapsed > 2*time.Second {
-			t.Fatalf("Run hung past WaitDelay on SIGTERM-ignoring process: %v", elapsed)
+			t.Fatalf("Run exceeded WaitDelay on SIGTERM-ignoring process group: %v", elapsed)
 		}
+		assertProcessTerminated(t, grandchildPID)
 	})
 }
 
@@ -200,7 +319,9 @@ func TestNewSyncWriter(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _ = sw.Write([]byte("x\n"))
+			if n, err := sw.Write([]byte("x\n")); err != nil || n != 2 {
+				t.Errorf("syncWriter.Write got n=%d err=%v", n, err)
+			}
 		}()
 	}
 	wg.Wait()
@@ -264,10 +385,40 @@ func (s *mockShipper) Writer(operation, stream string) io.WriteCloser {
 	return w
 }
 
+type nilWriterShipper struct{}
+
+func (nilWriterShipper) Writer(string, string) io.WriteCloser { return nil }
+
+type shortWriter struct{}
+
+func (shortWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	return len(p) - 1, nil
+}
+
+func (shortWriter) Close() error { return nil }
+
+type shortShipper struct{}
+
+func (shortShipper) Writer(string, string) io.WriteCloser { return shortWriter{} }
+
 func TestNewStreamOutputsValidation(t *testing.T) {
 	dir := t.TempDir()
-	if _, err := NewStreamOutputs("", "backup", nil, nil, nil); err == nil {
-		t.Fatal("expected error for empty logDir")
+	for _, badDir := range []string{"", "   \t\n"} {
+		if _, err := NewStreamOutputs(badDir, "backup", nil, nil, nil); err == nil {
+			t.Fatalf("expected error for invalid logDir %q", badDir)
+		}
+	}
+
+	// Regular file path used as logDir must fail directory creation.
+	blockingFile := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(blockingFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewStreamOutputs(blockingFile, "backup", nil, nil, nil); err == nil {
+		t.Fatal("expected error when logDir is a regular file")
 	}
 
 	badOps := []string{
@@ -386,6 +537,67 @@ func TestStreamOutputsFaultIsolationShipperAndNilConsole(t *testing.T) {
 	if string(forgetOut) != "persisted\n" {
 		t.Fatalf("local log file missed data when shipper failed: %q", string(forgetOut))
 	}
+
+	// Shipper returning nil writers must succeed cleanly without panicking.
+	soNilShip, err := NewStreamOutputs(dir, "nilship", nilWriterShipper{}, nil, nil)
+	if err != nil {
+		t.Fatalf("NewStreamOutputs with nil shipper writers failed: %v", err)
+	}
+	if n, err := soNilShip.Stdout.Write([]byte("local-only\n")); err != nil || n != 11 {
+		t.Fatalf("Stdout.Write with nil shipper writer got n=%d err=%v", n, err)
+	}
+	if n, err := soNilShip.Stderr.Write([]byte("local-err\n")); err != nil || n != 10 {
+		t.Fatalf("Stderr.Write with nil shipper writer got n=%d err=%v", n, err)
+	}
+	if err := soNilShip.Close(); err != nil {
+		t.Fatalf("Close with nil shipper writer failed: %v", err)
+	}
+	nilShipOut, err := os.ReadFile(filepath.Join(dir, "nilship_stdout.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(nilShipOut) != "local-only\n" {
+		t.Fatalf("unexpected local stdout with nil shipper: %q", string(nilShipOut))
+	}
+
+	// Short write from a non-console sink must surface io.ErrShortWrite in Close.
+	soShort, err := NewStreamOutputs(dir, "shortwrite", shortShipper{}, nil, nil)
+	if err != nil {
+		t.Fatalf("NewStreamOutputs with short shipper failed: %v", err)
+	}
+	if n, err := soShort.Stdout.Write([]byte("abc\n")); err != nil || n != 4 {
+		t.Fatalf("Stdout.Write with short shipper got n=%d err=%v", n, err)
+	}
+	if err := soShort.Close(); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("expected io.ErrShortWrite from Close, got %v", err)
+	}
+
+	// Local log file write failure must surface in Close while still writing to console and shipper.
+	var cBuf bytes.Buffer
+	shipper4 := &mockShipper{}
+	soFileFail, err := NewStreamOutputs(dir, "filefail", shipper4, &cBuf, nil)
+	if err != nil {
+		t.Fatalf("NewStreamOutputs failed: %v", err)
+	}
+	logFile, ok := soFileFail.outFanOut.sinks[0].writer.(*os.File)
+	if !ok {
+		t.Fatalf("expected first stdout sink to be *os.File, got %T", soFileFail.outFanOut.sinks[0].writer)
+	}
+	if err := logFile.Close(); err != nil {
+		t.Fatalf("pre-close stdout log file: %v", err)
+	}
+	if n, err := soFileFail.Stdout.Write([]byte("still-routed\n")); err != nil || n != 13 {
+		t.Fatalf("Stdout.Write got n=%d err=%v", n, err)
+	}
+	if err := soFileFail.Close(); err == nil || !strings.Contains(err.Error(), "write stdout log file") {
+		t.Fatalf("expected Close to surface stdout log file write error, got %v", err)
+	}
+	if cBuf.String() != "still-routed\n" {
+		t.Fatalf("console lost data on log file failure: %q", cBuf.String())
+	}
+	if shipper4.writers["filefail:stdout"].buf.String() != "still-routed\n" {
+		t.Fatalf("shipper lost data on log file failure: %q", shipper4.writers["filefail:stdout"].buf.String())
+	}
 }
 
 func TestStreamOutputsConcurrentWrites(t *testing.T) {
@@ -403,11 +615,15 @@ func TestStreamOutputsConcurrentWrites(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			_, _ = so.Stdout.Write([]byte("out-line\n"))
+			if n, wErr := so.Stdout.Write([]byte("out-line\n")); wErr != nil || n != 9 {
+				t.Errorf("Stdout.Write got n=%d err=%v", n, wErr)
+			}
 		}()
 		go func() {
 			defer wg.Done()
-			_, _ = so.Stderr.Write([]byte("err-line\n"))
+			if n, wErr := so.Stderr.Write([]byte("err-line\n")); wErr != nil || n != 9 {
+				t.Errorf("Stderr.Write got n=%d err=%v", n, wErr)
+			}
 		}()
 	}
 	wg.Wait()
@@ -425,19 +641,80 @@ func TestStreamOutputsConcurrentWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	if strings.Count(string(outData), "out-line\n") != 10 {
-		t.Fatalf("expected 10 stdout lines, got %q", string(outData))
+		t.Fatalf("expected 10 stdout file lines, got %q", string(outData))
 	}
 	if strings.Count(string(errData), "err-line\n") != 10 {
-		t.Fatalf("expected 10 stderr lines, got %q", string(errData))
+		t.Fatalf("expected 10 stderr file lines, got %q", string(errData))
+	}
+	if strings.Count(cOut.String(), "out-line\n") != 10 {
+		t.Fatalf("expected 10 console stdout lines, got %q", cOut.String())
+	}
+	if strings.Count(cErr.String(), "err-line\n") != 10 {
+		t.Fatalf("expected 10 console stderr lines, got %q", cErr.String())
 	}
 	if strings.Count(shipper.writers["backup:stdout"].buf.String(), "out-line\n") != 10 {
 		t.Fatalf("expected 10 shipped stdout lines, got %q", shipper.writers["backup:stdout"].buf.String())
 	}
+	if strings.Count(shipper.writers["backup:stderr"].buf.String(), "err-line\n") != 10 {
+		t.Fatalf("expected 10 shipped stderr lines, got %q", shipper.writers["backup:stderr"].buf.String())
+	}
 }
 
-func TestNewStreamOutputsRejectsSymlinkLogs(t *testing.T) {
+func TestStreamOutputsConcurrentWriteAndClose(t *testing.T) {
+	dir := t.TempDir()
+	var cOut, cErr bytes.Buffer
+	shipper := &mockShipper{}
+
+	so, err := NewStreamOutputs(dir, "raceclose", shipper, &cOut, &cErr)
+	if err != nil {
+		t.Fatalf("NewStreamOutputs failed: %v", err)
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			for j := 0; j < 20; j++ {
+				// Writes racing with Close may succeed before Close or return a closed error after Close.
+				_, _ = so.Stdout.Write([]byte("out\n"))
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			for j := 0; j < 20; j++ {
+				// Writes racing with Close may succeed before Close or return a closed error after Close.
+				_, _ = so.Stderr.Write([]byte("err\n"))
+			}
+		}()
+	}
+
+	closeErrCh := make(chan error, 1)
+	go func() {
+		<-start
+		closeErrCh <- so.Close()
+	}()
+
+	close(start)
+	wg.Wait()
+
+	if err := <-closeErrCh; err != nil {
+		t.Fatalf("concurrent Close failed: %v", err)
+	}
+	if _, err := so.Stdout.Write([]byte("after-close\n")); err == nil {
+		t.Fatal("expected error writing to closed stdout stream")
+	}
+	if _, err := so.Stderr.Write([]byte("after-close\n")); err == nil {
+		t.Fatal("expected error writing to closed stderr stream")
+	}
+}
+
+func TestNewStreamOutputsRejectsSymlinkAndFIFOLogs(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("O_NOFOLLOW symbolic link test is Unix-specific")
+		t.Skip("O_NOFOLLOW and FIFO log tests are Unix-specific")
 	}
 
 	dir := t.TempDir()
@@ -458,7 +735,7 @@ func TestNewStreamOutputsRejectsSymlinkLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 	if string(data) != "keep-me\n" {
-		t.Fatalf("target file modified through stdout symlink: %q", string(data))
+		t.Fatalf("target file modified through stdout symbolic link: %q", string(data))
 	}
 	if err := os.Remove(outLink); err != nil {
 		t.Fatal(err)
@@ -476,6 +753,33 @@ func TestNewStreamOutputsRejectsSymlinkLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 	if string(data) != "keep-me\n" {
-		t.Fatalf("target file modified through stderr symlink: %q", string(data))
+		t.Fatalf("target file modified through stderr symbolic link: %q", string(data))
+	}
+
+	// Pre-created readerless FIFOs must fail immediately without hanging.
+	outFIFO := filepath.Join(dir, "fifo_stdout.log")
+	if out, err := exec.Command("mkfifo", outFIFO).CombinedOutput(); err != nil {
+		t.Fatalf("mkfifo stdout failed: %v (%s)", err, string(out))
+	}
+	start := time.Now()
+	_, err = NewStreamOutputs(dir, "fifo", nil, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("expected non-regular file rejection for stdout FIFO, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("NewStreamOutputs hung on stdout FIFO for %v", elapsed)
+	}
+
+	errFIFO := filepath.Join(dir, "fifo2_stderr.log")
+	if out, err := exec.Command("mkfifo", errFIFO).CombinedOutput(); err != nil {
+		t.Fatalf("mkfifo stderr failed: %v (%s)", err, string(out))
+	}
+	start = time.Now()
+	_, err = NewStreamOutputs(dir, "fifo2", nil, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("expected non-regular file rejection for stderr FIFO, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("NewStreamOutputs hung on stderr FIFO for %v", elapsed)
 	}
 }
