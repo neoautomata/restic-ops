@@ -315,6 +315,7 @@ restic-ops inspect \
 | `restic_end` | `job`, `operation` | Unix epoch seconds when the operation finished. |
 | `restic_status` | `job`, `operation` | Exit code (`0` for success, `6` for lock timeout, other non-zero for error). |
 | `restic_version_info` | `job`, `operation`, `version` | Always `1`, recording the active `restic` version string. |
+| `restic_ops_version_info` | `job`, `operation`, `version` | Always `1`, recording the active `restic-ops` version string. |
 | `restic_self_update_status` | `job`, `operation` | Exit code from `restic self-update`. |
 | `restic_last_snap` | `job`, `host`, `operation` | Latest snapshot Unix timestamp per active host. |
 | `restic_lock_count` | `job`, `operation` | Count of active locks in the `restic` repository. |

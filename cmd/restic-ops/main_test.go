@@ -279,7 +279,7 @@ func TestPureParsersAndSingleUseFlags(t *testing.T) {
 
 func TestCLIVersionHelpAndStrictSubcommandParsing(t *testing.T) {
 	var out, errBuf bytes.Buffer
-	if code := run([]string{"--version"}, nil, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "restic-ops") {
+	if code := run([]string{"--version"}, nil, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "restic-ops "+version+" ") {
 		t.Fatalf("--version failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
 

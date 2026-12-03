@@ -30,7 +30,7 @@ import (
 
 const resticMinUnlockAge = 30 * time.Minute
 
-var version = "dev"
+var version = "2026.12.03_0"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
@@ -1138,6 +1138,7 @@ func buildService(cfg *config.Config, quiet bool, stdout, stderr io.Writer) (*op
 
 	return ops.NewService(ops.Dependencies{
 		Config:     cfg,
+		Version:    version,
 		Metrics:    metricsClient,
 		Logs:       logShipper,
 		ConsoleOut: consoleOut,

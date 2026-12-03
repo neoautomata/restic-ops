@@ -2985,3 +2985,59 @@ printf 'post-hook ran\n'
 		}
 	}
 }
+
+func TestOpsVersionMetricExport(t *testing.T) {
+	t.Run("exports restic_ops_version_info for wrapped operations and daily", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		cfg.Maintenance.Check.SubsetCount = 7
+		metrics := &recordingMetrics{}
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				if spec.Name == "fake-restic" && len(spec.Args) > 0 && spec.Args[0] == "version" {
+					mustWrite(t, spec.Stdout, "restic 0.17.3 compiled with go1.24\n")
+				}
+				return 0, nil
+			},
+		}
+		svc := NewService(Dependencies{
+			Config:  cfg,
+			Version: "2026.12.03_0",
+			Metrics: metrics,
+			Runner:  sr,
+			Now:     func() time.Time { return time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC) },
+		})
+
+		code, err := svc.Daily(context.Background())
+		if code != 0 || err != nil {
+			t.Fatalf("Daily failed: code=%d err=%v", code, err)
+		}
+
+		for _, op := range []string{dailyLock, "backup", "forget", "check_4_of_7"} {
+			got := metrics.findOp("restic_ops_version_info", op)
+			if len(got) != 1 || got[0].value != 1 || got[0].labels["version"] != "2026.12.03_0" {
+				t.Fatalf("unexpected restic_ops_version_info for %s: %+v", op, got)
+			}
+		}
+	})
+
+	t.Run("omits restic_ops_version_info when version is blank", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		metrics := &recordingMetrics{}
+		svc := NewService(Dependencies{
+			Config:  cfg,
+			Version: "   ",
+			Metrics: metrics,
+			Runner: &scriptedRunner{
+				fn: func(context.Context, runner.CommandSpec) (int, error) { return 0, nil },
+			},
+		})
+
+		code, err := svc.Forget(context.Background())
+		if code != 0 || err != nil {
+			t.Fatalf("Forget failed: code=%d err=%v", code, err)
+		}
+		if got := metrics.find("restic_ops_version_info"); len(got) != 0 {
+			t.Fatalf("expected no restic_ops_version_info when version is blank, got %+v", got)
+		}
+	})
+}

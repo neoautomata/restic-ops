@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -51,6 +52,7 @@ type StreamFactory func(logDir, operation string, ship telemetry.LogShipper, con
 // Service coordinates backup, maintenance, mirror, and telemetry operations.
 type Service struct {
 	cfg          *config.Config
+	version      string
 	locker       lock.Locker
 	metrics      telemetry.MetricsClient
 	logs         telemetry.LogShipper
@@ -70,6 +72,7 @@ type Service struct {
 // Dependencies holds injectable dependencies for Service.
 type Dependencies struct {
 	Config       *config.Config
+	Version      string
 	Locker       lock.Locker
 	Metrics      telemetry.MetricsClient
 	Logs         telemetry.LogShipper
@@ -139,6 +142,7 @@ func NewService(d Dependencies) *Service {
 	}
 	return &Service{
 		cfg:          cfg,
+		version:      strings.TrimSpace(d.Version),
 		locker:       lk,
 		metrics:      mc,
 		logs:         ls,
@@ -174,6 +178,16 @@ func (s *Service) pushMetricBestEffort(name string, value float64, labels map[st
 	if err := s.metrics.Push(ctx, name, value, labels); err != nil {
 		writeLogLine(stderr, "[metrics] push %s failed: %v\n", name, err)
 	}
+}
+
+func (s *Service) pushOpsVersionBestEffort(operation string, stderr io.Writer) {
+	if s.version == "" {
+		return
+	}
+	s.pushMetricBestEffort("restic_ops_version_info", 1, map[string]string{
+		"operation": operation,
+		"version":   s.version,
+	}, stderr)
 }
 
 func (s *Service) acquireLocks(ctx context.Context, specs []lockSpec, timeout time.Duration) ([]lock.ReleaseFunc, error) {
@@ -302,6 +316,7 @@ func (s *Service) runWrappedWithLocks(
 		code, retErr = 1, waitErr
 	} else {
 		s.pushMetricBestEffort("restic_start", float64(s.now().Unix()), labels, streams.Stderr)
+		s.pushOpsVersionBestEffort(operation, streams.Stderr)
 
 		code, retErr = fn(ctx, streams.Stdout, streams.Stderr)
 		if retErr != nil {
@@ -748,6 +763,7 @@ func (s *Service) Daily(ctx context.Context) (code int, retErr error) {
 	ctx = context.WithValue(ctx, networkWaitedKey{}, true)
 
 	s.pushMetricBestEffort("restic_start", float64(s.now().Unix()), labels, s.consoleErr)
+	s.pushOpsVersionBestEffort(dailyLock, s.consoleErr)
 
 	var errs []error
 	firstCode := 0
