@@ -1272,6 +1272,10 @@ func TestVictoriaMetricsAndLogsHooksDirectHTTP(t *testing.T) {
 			case "/internal/partition/snapshot/create":
 				mustWriteBytes(t, w, []byte(`["/data/snap-1"]`))
 			case "/internal/partition/snapshot/list":
+				if r.Method != http.MethodPost {
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
 				mustWriteBytes(t, w, []byte(`["/data/snap-1", "", "   ", "/data/snap 2"]`))
 			case "/internal/partition/snapshot/delete":
 				w.WriteHeader(http.StatusOK)
@@ -1305,7 +1309,7 @@ func TestVictoriaMetricsAndLogsHooksDirectHTTP(t *testing.T) {
 		want := []string{
 			"POST /snapshot/create",
 			"POST /internal/partition/snapshot/create",
-			"GET /internal/partition/snapshot/list",
+			"POST /internal/partition/snapshot/list",
 			"POST /internal/partition/snapshot/delete?path=%2Fdata%2Fsnap-1",
 			"POST /internal/partition/snapshot/delete?path=%2Fdata%2Fsnap+2",
 			"POST /snapshot/delete_all",
@@ -1641,7 +1645,7 @@ esac
 		wantLines := []string{
 			"exec vmetrics-db wget -O - --post-data= -- http://127.0.0.1:8428/snapshot/create",
 			"run --rm --pod vmetrics alpine wget -O - --post-data= -- http://127.0.0.1:9428/internal/partition/snapshot/create",
-			"run --rm --pod vmetrics alpine wget -O - -- http://127.0.0.1:9428/internal/partition/snapshot/list",
+			"run --rm --pod vmetrics alpine wget -O - --post-data= -- http://127.0.0.1:9428/internal/partition/snapshot/list",
 			"run --rm --pod vmetrics alpine wget -O - --post-data= -- http://127.0.0.1:9428/internal/partition/snapshot/delete?path=snapA",
 			"run --rm --pod vmetrics alpine wget -O - --post-data= -- http://127.0.0.1:9428/internal/partition/snapshot/delete?path=snapB",
 			"exec vmetrics-db wget -O - --post-data= -- http://127.0.0.1:8428/snapshot/delete_all",
@@ -2381,4 +2385,135 @@ func TestCustomHooksTimeoutFailFastAndPostContinues(t *testing.T) {
 			t.Fatalf("timeout took too long: %v", time.Since(start))
 		}
 	})
+}
+
+func TestHookStreamWriter(t *testing.T) {
+	t.Run("lazy mode stays silent when nothing is written", func(t *testing.T) {
+		var buf bytes.Buffer
+		w := newHookStreamWriter(&buf, "=== begin ===\n", true)
+		n, err := w.Write(nil)
+		if err != nil || n != 0 {
+			t.Fatalf("empty write got (%d, %v), want (0, nil)", n, err)
+		}
+		w.Finish("=== end ===\n")
+		if buf.Len() != 0 {
+			t.Fatalf("expected empty buffer, got %q", buf.String())
+		}
+	})
+
+	t.Run("lazy mode emits header on first write and ensures newline before footer", func(t *testing.T) {
+		var buf bytes.Buffer
+		w := newHookStreamWriter(&buf, "=== begin ===\n", true)
+		n, err := w.Write([]byte("partial line"))
+		if err != nil || n != len("partial line") {
+			t.Fatalf("Write got (%d, %v), want (%d, nil)", n, err, len("partial line"))
+		}
+		w.Finish("=== end ===\n")
+		want := "=== begin ===\npartial line\n=== end ===\n"
+		if buf.String() != want {
+			t.Fatalf("got %q want %q", buf.String(), want)
+		}
+	})
+
+	t.Run("eager mode frames empty and trailing-newline bodies cleanly", func(t *testing.T) {
+		var emptyBuf bytes.Buffer
+		wEmpty := newHookStreamWriter(&emptyBuf, "=== begin ===\n", false)
+		wEmpty.WriteHeader()
+		wEmpty.Finish("=== end ===\n")
+		if want := "=== begin ===\n=== end ===\n"; emptyBuf.String() != want {
+			t.Fatalf("empty eager got %q want %q", emptyBuf.String(), want)
+		}
+
+		var bodyBuf bytes.Buffer
+		wBody := newHookStreamWriter(&bodyBuf, "=== begin ===\n", false)
+		wBody.WriteHeader()
+		mustWriteBytes(t, wBody, []byte("line 1\n"))
+		wBody.Finish("=== end ===\n")
+		if want := "=== begin ===\nline 1\n=== end ===\n"; bodyBuf.String() != want {
+			t.Fatalf("body eager got %q want %q", bodyBuf.String(), want)
+		}
+	})
+}
+
+func TestHookLogFraming(t *testing.T) {
+	fr := &fakeRunner{
+		fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+			joined := strings.Join(spec.Args, " ")
+			switch {
+			case strings.Contains(joined, "/internal/partition/snapshot/create"):
+				mustWriteBytes(t, spec.Stdout, []byte(`["/data/s1"]`))
+				return 0, nil
+			case strings.Contains(joined, "/internal/partition/snapshot/list"):
+				mustWriteBytes(t, spec.Stderr, []byte("wget: HTTP/1.1 500"))
+				return 1, errors.New("exit status 1")
+			case strings.Contains(joined, "/snapshot/create"):
+				mustWriteBytes(t, spec.Stderr, []byte("Connecting to 127.0.0.1:8428\n"))
+				mustWriteBytes(t, spec.Stdout, []byte(`{"status":"ok","snapshot":"s1"}`))
+				return 0, nil
+			case strings.Contains(joined, "/snapshot/delete_all"):
+				mustWriteBytes(t, spec.Stderr, []byte("Connecting to 127.0.0.1:8428\n"))
+				mustWriteBytes(t, spec.Stdout, []byte(`{"status":"ok"}`))
+				return 0, nil
+			default:
+				return 1, errors.New("unexpected args: " + joined)
+			}
+		},
+	}
+
+	mgr := NewManager(fr, time.Now, true, nil)
+	cfg := config.HooksConfig{
+		VictoriaMetrics: config.VMetricsHookConfig{
+			Enabled:         true,
+			Endpoint:        "http://127.0.0.1:8428",
+			PodmanContainer: "vmetrics-db",
+			PodmanBinary:    "podman",
+		},
+		VictoriaLogs: config.VLogsHookConfig{
+			Enabled:      true,
+			Endpoint:     "http://127.0.0.1:9428",
+			PodmanPod:    "vmetrics",
+			HelperImage:  "alpine",
+			PodmanBinary: "podman",
+		},
+	}
+
+	var outBuf, errBuf bytes.Buffer
+	if err := mgr.RunPre(context.Background(), cfg, &outBuf, &errBuf); err != nil {
+		t.Fatalf("RunPre failed: %v", err)
+	}
+	if err := mgr.RunPost(context.Background(), cfg, &outBuf, &errBuf); err == nil {
+		t.Fatalf("expected RunPost to fail on snapshot list")
+	}
+
+	gotOut := outBuf.String()
+	wantOutSnippets := []string{
+		"=== [hook:pre:victoriametrics] begin ===\n[hook:victoriametrics] creating snapshot via http://127.0.0.1:8428/snapshot/create\n=== [hook:pre:victoriametrics] end (ok) ===\n",
+		"=== [hook:pre:victorialogs] begin ===\n[hook:victorialogs] creating snapshot via http://127.0.0.1:9428/internal/partition/snapshot/create\n=== [hook:pre:victorialogs] end (ok) ===\n",
+		"=== [hook:post:victorialogs] begin ===\n[hook:victorialogs] listing snapshots via http://127.0.0.1:9428/internal/partition/snapshot/list\n=== [hook:post:victorialogs] end (failed) ===\n",
+		"=== [hook:post:victoriametrics] begin ===\n[hook:victoriametrics] deleting snapshots via http://127.0.0.1:8428/snapshot/delete_all\n=== [hook:post:victoriametrics] end (ok) ===\n",
+	}
+	for _, want := range wantOutSnippets {
+		if !strings.Contains(gotOut, want) {
+			t.Fatalf("stdout missing framed block:\nwant:\n%s\ngot:\n%s", want, gotOut)
+		}
+	}
+
+	gotErr := errBuf.String()
+	// Pre victorialogs wrote nothing to stderr, so stderr must not contain a block for it.
+	if strings.Contains(gotErr, "hook:pre:victorialogs") {
+		t.Fatalf("stderr must omit hooks with no stderr output, got:\n%s", gotErr)
+	}
+	wantErr := "" +
+		"=== [hook:pre:victoriametrics] stderr begin ===\n" +
+		"Connecting to 127.0.0.1:8428\n" +
+		"=== [hook:pre:victoriametrics] stderr end (ok) ===\n" +
+		"=== [hook:post:victorialogs] stderr begin ===\n" +
+		"wget: HTTP/1.1 500\n" +
+		"=== [hook:post:victorialogs] stderr end (failed) ===\n" +
+		"=== [hook:post:victoriametrics] stderr begin ===\n" +
+		"Connecting to 127.0.0.1:8428\n" +
+		"=== [hook:post:victoriametrics] stderr end (ok) ===\n"
+	if gotErr != wantErr {
+		t.Fatalf("stderr got:\n%s\nwant:\n%s", gotErr, wantErr)
+	}
 }

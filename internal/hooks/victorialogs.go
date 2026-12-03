@@ -75,7 +75,7 @@ func (m *Manager) runVLogsPost(ctx context.Context, cfg config.VLogsHookConfig, 
 	var rawList []byte
 	if cfg.PodmanPod != "" {
 		buf := limitedBuffer{limit: maxVLogsListBytes}
-		args := []string{"run", "--rm", "--pod", cfg.PodmanPod, cfg.HelperImage, "wget", "-O", "-", "--", listURL}
+		args := []string{"run", "--rm", "--pod", cfg.PodmanPod, cfg.HelperImage, "wget", "-O", "-", "--post-data=", "--", listURL}
 		code, err := m.runPodmanCommand(ctx, cfg.Timeout.Duration, cfg.PodmanBinary, args, &buf, stderr)
 		if err != nil {
 			return fmt.Errorf("podman run snapshot list failed (exit %d): %w", code, err)
@@ -86,7 +86,7 @@ func (m *Manager) runVLogsPost(ctx context.Context, cfg config.VLogsHookConfig, 
 		rawList = buf.buf.Bytes()
 	} else {
 		var err error
-		rawList, err = m.doHTTPRead(ctx, "VictoriaLogs", http.MethodGet, listURL, cfg.CACertFile, cfg.InsecureTLS, cfg.Timeout, maxVLogsListBytes)
+		rawList, err = m.doHTTPRead(ctx, "VictoriaLogs", http.MethodPost, listURL, cfg.CACertFile, cfg.InsecureTLS, cfg.Timeout, maxVLogsListBytes)
 		if err != nil {
 			return err
 		}

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -103,19 +104,29 @@ func (m *Manager) RunPreTracked(ctx context.Context, cfg config.HooksConfig, std
 	var state PreState
 
 	for _, s := range cfg.SQLite {
-		if err := m.runSQLiteBackup(ctx, s, stdout, stderr); err != nil {
-			return state, fmt.Errorf("sqlite pre-hook %q: %w", hookLabel(s.Name, s.SourceDB), err)
+		label := hookLabel(s.Name, s.SourceDB)
+		err := m.runHookScope("pre", "sqlite:"+label, stdout, stderr, func(out, errOut io.Writer) error {
+			return m.runSQLiteBackup(ctx, s, out, errOut)
+		})
+		if err != nil {
+			return state, fmt.Errorf("sqlite pre-hook %q: %w", label, err)
 		}
 		state.SQLiteCount++
 	}
 	if cfg.Proxmox.Enabled {
-		if err := m.runProxmoxPre(ctx, cfg.Proxmox, stdout, stderr); err != nil {
+		err := m.runHookScope("pre", "proxmox", stdout, stderr, func(out, errOut io.Writer) error {
+			return m.runProxmoxPre(ctx, cfg.Proxmox, out, errOut)
+		})
+		if err != nil {
 			return state, fmt.Errorf("proxmox pre-hook: %w", err)
 		}
 		state.ProxmoxSucceeded = true
 	}
 	if cfg.OPNsense.Enabled {
-		if err := m.runOPNsensePre(ctx, cfg.OPNsense, stdout); err != nil {
+		err := m.runHookScope("pre", "opnsense", stdout, stderr, func(out, _ io.Writer) error {
+			return m.runOPNsensePre(ctx, cfg.OPNsense, out)
+		})
+		if err != nil {
 			return state, fmt.Errorf("opnsense pre-hook: %w", err)
 		}
 		state.OPNsenseSucceeded = true
@@ -125,7 +136,10 @@ func (m *Manager) RunPreTracked(ctx context.Context, cfg config.HooksConfig, std
 			return state, fmt.Errorf("victoriametrics pre-hook: %w", err)
 		}
 		state.VictoriaMetricsStarted = true
-		if err := m.runVMetricsPre(ctx, cfg.VictoriaMetrics, stdout, stderr); err != nil {
+		err := m.runHookScope("pre", "victoriametrics", stdout, stderr, func(out, errOut io.Writer) error {
+			return m.runVMetricsPre(ctx, cfg.VictoriaMetrics, out, errOut)
+		})
+		if err != nil {
 			return state, fmt.Errorf("victoriametrics pre-hook: %w", err)
 		}
 	}
@@ -134,13 +148,20 @@ func (m *Manager) RunPreTracked(ctx context.Context, cfg config.HooksConfig, std
 			return state, fmt.Errorf("victorialogs pre-hook: %w", err)
 		}
 		state.VictoriaLogsStarted = true
-		if err := m.runVLogsPre(ctx, cfg.VictoriaLogs, stdout, stderr); err != nil {
+		err := m.runHookScope("pre", "victorialogs", stdout, stderr, func(out, errOut io.Writer) error {
+			return m.runVLogsPre(ctx, cfg.VictoriaLogs, out, errOut)
+		})
+		if err != nil {
 			return state, fmt.Errorf("victorialogs pre-hook: %w", err)
 		}
 	}
 	for _, h := range cfg.Pre {
 		state.CustomPreStarted = true
-		if err := m.runCustomHook(ctx, "pre", h, stdout, stderr); err != nil {
+		label := hookLabel(h.Name, h.Command)
+		err := m.runHookScope("pre", "custom:"+label, stdout, stderr, func(out, errOut io.Writer) error {
+			return m.runCustomHook(ctx, "pre", h, out, errOut)
+		})
+		if err != nil {
 			return state, err
 		}
 	}
@@ -163,28 +184,44 @@ func (m *Manager) RunPostTracked(ctx context.Context, cfg config.HooksConfig, st
 
 	if state.AllPreSucceeded || state.CustomPreStarted {
 		for _, h := range cfg.Post {
-			if err := m.runCustomHook(ctx, "post", h, stdout, stderr); err != nil {
+			label := hookLabel(h.Name, h.Command)
+			err := m.runHookScope("post", "custom:"+label, stdout, stderr, func(out, errOut io.Writer) error {
+				return m.runCustomHook(ctx, "post", h, out, errOut)
+			})
+			if err != nil {
 				errs = append(errs, err)
 			}
 		}
 	}
 	if cfg.VictoriaLogs.Enabled && state.VictoriaLogsStarted {
-		if err := m.runVLogsPost(ctx, cfg.VictoriaLogs, stdout, stderr); err != nil {
+		err := m.runHookScope("post", "victorialogs", stdout, stderr, func(out, errOut io.Writer) error {
+			return m.runVLogsPost(ctx, cfg.VictoriaLogs, out, errOut)
+		})
+		if err != nil {
 			errs = append(errs, fmt.Errorf("victorialogs post-hook: %w", err))
 		}
 	}
 	if cfg.VictoriaMetrics.Enabled && state.VictoriaMetricsStarted {
-		if err := m.runVMetricsPost(ctx, cfg.VictoriaMetrics, stdout, stderr); err != nil {
+		err := m.runHookScope("post", "victoriametrics", stdout, stderr, func(out, errOut io.Writer) error {
+			return m.runVMetricsPost(ctx, cfg.VictoriaMetrics, out, errOut)
+		})
+		if err != nil {
 			errs = append(errs, fmt.Errorf("victoriametrics post-hook: %w", err))
 		}
 	}
 	if cfg.OPNsense.Enabled && state.OPNsenseSucceeded {
-		if err := m.runOPNsensePost(cfg.OPNsense, stdout); err != nil {
+		err := m.runHookScope("post", "opnsense", stdout, stderr, func(out, _ io.Writer) error {
+			return m.runOPNsensePost(cfg.OPNsense, out)
+		})
+		if err != nil {
 			errs = append(errs, fmt.Errorf("opnsense post-hook: %w", err))
 		}
 	}
 	if cfg.Proxmox.Enabled && state.ProxmoxSucceeded {
-		if err := m.runProxmoxPost(cfg.Proxmox, stdout); err != nil {
+		err := m.runHookScope("post", "proxmox", stdout, stderr, func(out, _ io.Writer) error {
+			return m.runProxmoxPost(cfg.Proxmox, out)
+		})
+		if err != nil {
 			errs = append(errs, fmt.Errorf("proxmox post-hook: %w", err))
 		}
 	}
@@ -194,12 +231,106 @@ func (m *Manager) RunPostTracked(ctx context.Context, cfg config.HooksConfig, st
 	}
 	for i := 0; i < sqliteLimit; i++ {
 		s := cfg.SQLite[i]
-		if err := m.pruneSQLiteBackups(s, stdout); err != nil {
-			errs = append(errs, fmt.Errorf("sqlite post-hook %q: %w", hookLabel(s.Name, s.SourceDB), err))
+		label := hookLabel(s.Name, s.SourceDB)
+		err := m.runHookScope("post", "sqlite:"+label, stdout, stderr, func(out, _ io.Writer) error {
+			return m.pruneSQLiteBackups(s, out)
+		})
+		if err != nil {
+			errs = append(errs, fmt.Errorf("sqlite post-hook %q: %w", label, err))
 		}
 	}
 
 	return errors.Join(errs...)
+}
+
+func (m *Manager) runHookScope(phase, name string, stdout, stderr io.Writer, fn func(out, errOut io.Writer) error) error {
+	tag := fmt.Sprintf("hook:%s:%s", phase, name)
+	outScope := newHookStreamWriter(stdout, fmt.Sprintf("=== [%s] begin ===\n", tag), false)
+	errScope := newHookStreamWriter(stderr, fmt.Sprintf("=== [%s] stderr begin ===\n", tag), true)
+
+	outScope.WriteHeader()
+	err := fn(outScope, errScope)
+
+	status := "ok"
+	if err != nil {
+		status = "failed"
+	}
+	outScope.Finish(fmt.Sprintf("=== [%s] end (%s) ===\n", tag, status))
+	errScope.Finish(fmt.Sprintf("=== [%s] stderr end (%s) ===\n", tag, status))
+	return err
+}
+
+// hookStreamWriter frames hook output with begin and end markers.
+// In lazy mode, it emits markers only when the hook writes at least one byte.
+type hookStreamWriter struct {
+	mu            sync.Mutex
+	w             io.Writer
+	header        string
+	lazy          bool
+	headerWritten bool
+	wroteBody     bool
+	lastByte      byte
+}
+
+func newHookStreamWriter(w io.Writer, header string, lazy bool) *hookStreamWriter {
+	return &hookStreamWriter{
+		w:        safeWriter(w),
+		header:   header,
+		lazy:     lazy,
+		lastByte: '\n',
+	}
+}
+
+func (h *hookStreamWriter) WriteHeader() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.headerWritten {
+		return
+	}
+	h.headerWritten = true
+	// Diagnostic hook boundary markers are best-effort and must not abort hook execution.
+	_, _ = io.WriteString(h.w, h.header)
+	if len(h.header) > 0 {
+		h.lastByte = h.header[len(h.header)-1]
+	}
+}
+
+func (h *hookStreamWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.headerWritten {
+		h.headerWritten = true
+		// Diagnostic hook boundary markers are best-effort and must not abort hook execution.
+		_, _ = io.WriteString(h.w, h.header)
+	}
+	n, err := h.w.Write(p)
+	if n > 0 {
+		h.wroteBody = true
+		h.lastByte = p[n-1]
+	}
+	return n, err
+}
+
+func (h *hookStreamWriter) Finish(footer string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.lazy && !h.wroteBody {
+		return
+	}
+	if !h.headerWritten {
+		h.headerWritten = true
+		_, _ = io.WriteString(h.w, h.header)
+		if len(h.header) > 0 {
+			h.lastByte = h.header[len(h.header)-1]
+		}
+	}
+	if h.wroteBody && h.lastByte != '\n' {
+		_, _ = io.WriteString(h.w, "\n")
+	}
+	_, _ = io.WriteString(h.w, footer)
 }
 
 func (m *Manager) runCustomHook(ctx context.Context, phase string, h config.CustomHookConfig, stdout, stderr io.Writer) error {
