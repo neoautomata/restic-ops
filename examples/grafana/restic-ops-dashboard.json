@@ -102,7 +102,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "count(last_over_time(restic_status{job=~\"$job\", operation=~\"$operation\"}[30d]) != 0) or vector(0)",
+          "expr": "count(last_over_time(restic_status{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}[30d]) != 0) or vector(0)",
           "instant": true,
           "legendFormat": "Failing",
           "refId": "A"
@@ -141,7 +141,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "count(last_over_time(restic_start{job=~\"$job\", operation=~\"$operation\"}[30d]) > last_over_time(restic_end{job=~\"$job\", operation=~\"$operation\"}[30d])) or vector(0)",
+          "expr": "count(last_over_time(restic_start{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}[30d]) > last_over_time(restic_end{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}[30d])) or vector(0)",
           "instant": true,
           "legendFormat": "In Progress / Hung",
           "refId": "A"
@@ -180,7 +180,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "count((time() - last_over_time(restic_last_snap[30d])) > 93600) or vector(0)",
+          "expr": "count((time() - last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[30d])) > 93600) or vector(0)",
           "instant": true,
           "legendFormat": "Stale Hosts",
           "refId": "A"
@@ -219,7 +219,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "sum(last_over_time(restic_lock_count{type=\"shared\"}[24h]))",
+          "expr": "sum(last_over_time(restic_lock_count{job=\"restic-ops\", type=\"shared\"}[24h]))",
           "instant": true,
           "legendFormat": "Shared Locks",
           "refId": "A"
@@ -258,7 +258,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "sum(last_over_time(restic_lock_count{type=\"exclusive\"}[24h]))",
+          "expr": "sum(last_over_time(restic_lock_count{job=\"restic-ops\", type=\"exclusive\"}[24h]))",
           "instant": true,
           "legendFormat": "Exclusive Locks",
           "refId": "A"
@@ -298,7 +298,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "max(last_over_time(restic_oldest_lock_age_seconds[24h]))",
+          "expr": "max(last_over_time(restic_oldest_lock_age_seconds{job=\"restic-ops\"}[24h]))",
           "instant": true,
           "legendFormat": "Oldest Lock",
           "refId": "A"
@@ -364,7 +364,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "time() - last_over_time(restic_last_snap[30d])",
+          "expr": "time() - last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[30d])",
           "format": "table",
           "instant": true,
           "refId": "A"
@@ -372,7 +372,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "last_over_time(restic_last_snap[30d]) * 1000",
+          "expr": "last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[30d]) * 1000",
           "format": "table",
           "instant": true,
           "refId": "B"
@@ -380,7 +380,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "last_over_time(restic_snapshot_count[30d])",
+          "expr": "last_over_time(restic_snapshot_count{job=\"restic-ops\", host=~\"$host\"}[30d])",
           "format": "table",
           "instant": true,
           "refId": "C"
@@ -406,7 +406,7 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
-      "description": "Age since last successful backup per host and profile (default backup and <profile>-backup appear independently).",
+      "description": "Age since last successful backup per host and profile (default backup and backup-<profile> appear independently).",
       "fieldConfig": {
         "defaults": {
           "custom": { "align": "auto", "cellOptions": { "type": "auto" }, "inspect": false },
@@ -466,7 +466,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "time() - last_over_time(restic_last_success_timestamp{job=~\"$job\", operation=~\".*backup\"}[30d])",
+          "expr": "time() - last_over_time(restic_last_success_timestamp{job=\"restic-ops\", host=~\"$host\", operation=~\"backup(-.*)?\"}[30d])",
           "format": "table",
           "instant": true,
           "refId": "A"
@@ -474,7 +474,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "last_over_time(restic_last_success_timestamp{job=~\"$job\", operation=~\".*backup\"}[30d]) * 1000",
+          "expr": "last_over_time(restic_last_success_timestamp{job=\"restic-ops\", host=~\"$host\", operation=~\"backup(-.*)?\"}[30d]) * 1000",
           "format": "table",
           "instant": true,
           "refId": "B"
@@ -482,7 +482,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "last_over_time(restic_status{job=~\"$job\", operation=~\".*backup\"}[30d])",
+          "expr": "last_over_time(restic_status{job=\"restic-ops\", host=~\"$host\", operation=~\"backup(-.*)?\"}[30d])",
           "format": "table",
           "instant": true,
           "refId": "C"
@@ -494,12 +494,12 @@
         {
           "id": "organize",
           "options": {
-            "excludeByName": { "Time": true, "__name__": true },
+            "excludeByName": { "Time": true, "__name__": true, "job": true },
             "renameByName": {
               "Value #A": "Age Since Success",
               "Value #B": "Last Success",
               "Value #C": "Last Status",
-              "job": "Host / Job",
+              "host": "Host",
               "operation": "Profile / Operation"
             }
           }
@@ -578,7 +578,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "tlast_over_time((restic_status{job=~\"$job\", operation=~\"$operation\"} != 0)[30d]) * 1000",
+          "expr": "tlast_over_time((restic_status{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"} != 0)[30d]) * 1000",
           "format": "table",
           "instant": true,
           "refId": "A"
@@ -586,7 +586,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "last_over_time((restic_status{job=~\"$job\", operation=~\"$operation\"} != 0)[30d])",
+          "expr": "last_over_time((restic_status{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"} != 0)[30d])",
           "format": "table",
           "instant": true,
           "refId": "B"
@@ -594,7 +594,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "last_over_time(restic_status{job=~\"$job\", operation=~\"$operation\"}[30d])",
+          "expr": "last_over_time(restic_status{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}[30d])",
           "format": "table",
           "instant": true,
           "refId": "C"
@@ -602,7 +602,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "count_over_time((restic_status{job=~\"$job\", operation=~\"$operation\"} != 0)[$__range])",
+          "expr": "count_over_time((restic_status{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"} != 0)[$__range])",
           "format": "table",
           "instant": true,
           "refId": "D"
@@ -610,7 +610,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "time() - last_over_time(restic_last_success_timestamp{job=~\"$job\", operation=~\"$operation\"}[30d])",
+          "expr": "time() - last_over_time(restic_last_success_timestamp{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}[30d])",
           "format": "table",
           "instant": true,
           "refId": "E"
@@ -636,14 +636,14 @@
         {
           "id": "organize",
           "options": {
-            "excludeByName": { "Time": true, "__name__": true },
+            "excludeByName": { "Time": true, "__name__": true, "job": true },
             "renameByName": {
               "Value #A": "Last Failure Time",
               "Value #B": "Last Failure Code",
               "Value #C": "Current Status",
               "Value #D": "Failures in Range",
               "Value #E": "Time Since Last Success",
-              "job": "Host / Job",
+              "host": "Host",
               "operation": "Operation"
             }
           }
@@ -693,7 +693,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "last_over_time(restic_hook_status{job=~\"$job\", operation=~\"$operation\"}[30d])",
+          "expr": "last_over_time(restic_hook_status{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}[30d])",
           "format": "table",
           "instant": true,
           "refId": "A"
@@ -701,7 +701,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "last_over_time(restic_tool_update_status{job=~\"$job\", operation=~\"$operation\"}[30d])",
+          "expr": "last_over_time(restic_tool_update_status{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}[30d])",
           "format": "table",
           "instant": true,
           "refId": "B"
@@ -718,7 +718,7 @@
               "Value #A": "Hook Status",
               "Value #B": "Tool Status",
               "__name__": "Metric",
-              "job": "Host / Job",
+              "host": "Host",
               "operation": "Operation",
               "phase": "Hook Phase",
               "tool": "Tool"
@@ -790,7 +790,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "last_over_time(restic_start{job=~\"$job\", operation=~\"$operation\"}[30d]) * 1000",
+          "expr": "last_over_time(restic_start{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}[30d]) * 1000",
           "format": "table",
           "instant": true,
           "refId": "A"
@@ -798,7 +798,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "last_over_time(restic_end{job=~\"$job\", operation=~\"$operation\"}[30d]) * 1000",
+          "expr": "last_over_time(restic_end{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}[30d]) * 1000",
           "format": "table",
           "instant": true,
           "refId": "B"
@@ -806,7 +806,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "time() - last_over_time(restic_start{job=~\"$job\", operation=~\"$operation\"}[30d])",
+          "expr": "time() - last_over_time(restic_start{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}[30d])",
           "format": "table",
           "instant": true,
           "refId": "C"
@@ -814,7 +814,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "time() - last_over_time(restic_last_success_timestamp{job=~\"$job\", operation=~\"$operation\"}[30d])",
+          "expr": "time() - last_over_time(restic_last_success_timestamp{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}[30d])",
           "format": "table",
           "instant": true,
           "refId": "D"
@@ -822,7 +822,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "last_over_time(restic_status{job=~\"$job\", operation=~\"$operation\"}[30d])",
+          "expr": "last_over_time(restic_status{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}[30d])",
           "format": "table",
           "instant": true,
           "refId": "E"
@@ -834,14 +834,14 @@
         {
           "id": "organize",
           "options": {
-            "excludeByName": { "Time": true, "__name__": true },
+            "excludeByName": { "Time": true, "__name__": true, "job": true },
             "renameByName": {
               "Value #A": "Start Time",
               "Value #B": "End Time",
               "Value #C": "Started Ago",
               "Value #D": "Last Success Ago",
               "Value #E": "Status",
-              "job": "Host / Job",
+              "host": "Host",
               "operation": "Operation"
             }
           }
@@ -872,7 +872,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "last_over_time(restic_duration_seconds{job=~\"$job\", operation=~\"$operation\"}[$__range])",
+          "expr": "last_over_time(restic_duration_seconds{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}[$__range])",
           "format": "table",
           "instant": true,
           "refId": "A"
@@ -880,7 +880,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "min_over_time(restic_duration_seconds{job=~\"$job\", operation=~\"$operation\"}[$__range])",
+          "expr": "min_over_time(restic_duration_seconds{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}[$__range])",
           "format": "table",
           "instant": true,
           "refId": "B"
@@ -888,7 +888,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "avg_over_time(restic_duration_seconds{job=~\"$job\", operation=~\"$operation\"}[$__range])",
+          "expr": "avg_over_time(restic_duration_seconds{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}[$__range])",
           "format": "table",
           "instant": true,
           "refId": "C"
@@ -896,7 +896,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "max_over_time(restic_duration_seconds{job=~\"$job\", operation=~\"$operation\"}[$__range])",
+          "expr": "max_over_time(restic_duration_seconds{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}[$__range])",
           "format": "table",
           "instant": true,
           "refId": "D"
@@ -908,13 +908,13 @@
         {
           "id": "organize",
           "options": {
-            "excludeByName": { "Time": true, "__name__": true },
+            "excludeByName": { "Time": true, "__name__": true, "job": true },
             "renameByName": {
               "Value #A": "Last",
               "Value #B": "Min",
               "Value #C": "Avg",
               "Value #D": "Max",
-              "job": "Host / Job",
+              "host": "Host",
               "operation": "Operation"
             }
           }
@@ -948,8 +948,8 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "restic_duration_seconds{job=~\"$job\", operation=~\"$operation\"}",
-          "legendFormat": "{{job}} / {{operation}}",
+          "expr": "restic_duration_seconds{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}",
+          "legendFormat": "{{host}} / {{operation}}",
           "refId": "A"
         }
       ],
@@ -982,8 +982,8 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "restic_backup_bytes_added{job=~\"$job\", operation=~\"$operation\"}",
-          "legendFormat": "{{job}} / {{operation}}",
+          "expr": "restic_backup_bytes_added{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}",
+          "legendFormat": "{{host}} / {{operation}}",
           "refId": "A"
         }
       ],
@@ -1009,8 +1009,8 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "restic_backup_bytes_total{job=~\"$job\", operation=~\"$operation\"}",
-          "legendFormat": "{{job}} / {{operation}}",
+          "expr": "restic_backup_bytes_total{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}",
+          "legendFormat": "{{host}} / {{operation}}",
           "refId": "A"
         }
       ],
@@ -1036,15 +1036,15 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "restic_backup_files_new{job=~\"$job\", operation=~\"$operation\"}",
-          "legendFormat": "{{job}} / {{operation}} (new)",
+          "expr": "restic_backup_files_new{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}",
+          "legendFormat": "{{host}} / {{operation}} (new)",
           "refId": "A"
         },
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "restic_backup_files_changed{job=~\"$job\", operation=~\"$operation\"}",
-          "legendFormat": "{{job}} / {{operation}} (changed)",
+          "expr": "restic_backup_files_changed{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}",
+          "legendFormat": "{{host}} / {{operation}} (changed)",
           "refId": "B"
         }
       ],
@@ -1077,15 +1077,15 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "restic_lock_count",
+          "expr": "restic_lock_count{job=\"restic-ops\"}",
           "legendFormat": "{{type}} locks",
           "refId": "A"
         },
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "restic_stale_locks_unlocked",
-          "legendFormat": "stale locks unlocked ({{job}})",
+          "expr": "restic_stale_locks_unlocked{job=\"restic-ops\"}",
+          "legendFormat": "stale locks unlocked ({{host}})",
           "refId": "B"
         }
       ],
@@ -1111,7 +1111,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "restic_oldest_lock_age_seconds",
+          "expr": "restic_oldest_lock_age_seconds{job=\"restic-ops\"}",
           "legendFormat": "oldest {{type}} lock",
           "refId": "A"
         }
@@ -1134,13 +1134,13 @@
         "cellHeight": "sm",
         "footer": { "countRows": false, "fields": "", "reducer": ["sum"], "show": false },
         "showHeader": true,
-        "sortBy": [{ "desc": false, "displayName": "Host / Job" }]
+        "sortBy": [{ "desc": false, "displayName": "Host" }]
       },
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "label_replace(max by (job, version) (last_over_time(restic_ops_version_info{job=~\"$job\"}[30d])), \"component\", \"restic-ops\", \"job\", \".*\")",
+          "expr": "label_replace(max by (host, version) (last_over_time(restic_ops_version_info{job=\"restic-ops\", host=~\"$host\"}[30d])), \"component\", \"restic-ops\", \"host\", \".*\")",
           "format": "table",
           "instant": true,
           "refId": "A"
@@ -1148,7 +1148,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "label_replace(max by (job, version) (last_over_time(restic_version_info{job=~\"$job\"}[30d])), \"component\", \"restic\", \"job\", \".*\")",
+          "expr": "label_replace(max by (host, version) (last_over_time(restic_version_info{job=\"restic-ops\", host=~\"$host\"}[30d])), \"component\", \"restic\", \"host\", \".*\")",
           "format": "table",
           "instant": true,
           "refId": "B"
@@ -1163,7 +1163,7 @@
             "excludeByName": { "Time": true, "Value #A": true, "Value #B": true },
             "renameByName": {
               "component": "Component",
-              "job": "Host / Job",
+              "host": "Host",
               "version": "Version"
             }
           }
@@ -1194,14 +1194,14 @@
         "allValue": ".*",
         "current": { "selected": true, "text": ["All"], "value": ["$__all"] },
         "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
-        "definition": "label_values(restic_status, job)",
+        "definition": "label_values(restic_status{job=\"restic-ops\"}, host)",
         "hide": 0,
         "includeAll": true,
-        "label": "Host / Job",
+        "label": "Host",
         "multi": true,
-        "name": "job",
+        "name": "host",
         "options": [],
-        "query": { "query": "label_values(restic_status, job)", "refId": "StandardVariableQuery" },
+        "query": { "query": "label_values(restic_status{job=\"restic-ops\"}, host)", "refId": "StandardVariableQuery" },
         "refresh": 2,
         "sort": 1,
         "type": "query"
@@ -1210,14 +1210,14 @@
         "allValue": ".*",
         "current": { "selected": true, "text": ["All"], "value": ["$__all"] },
         "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
-        "definition": "label_values(restic_status, operation)",
+        "definition": "label_values(restic_status{job=\"restic-ops\"}, operation)",
         "hide": 0,
         "includeAll": true,
         "label": "Operation",
         "multi": true,
         "name": "operation",
         "options": [],
-        "query": { "query": "label_values(restic_status, operation)", "refId": "StandardVariableQuery" },
+        "query": { "query": "label_values(restic_status{job=\"restic-ops\"}, operation)", "refId": "StandardVariableQuery" },
         "refresh": 2,
         "sort": 1,
         "type": "query"

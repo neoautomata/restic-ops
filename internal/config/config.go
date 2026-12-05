@@ -1233,7 +1233,7 @@ func (c *Config) ResolveBackup(profileName string) (EffectiveBackup, error) {
 		return EffectiveBackup{}, fmt.Errorf("backup profile %q has no targets", profileName)
 	}
 	return EffectiveBackup{
-		Operation:              profileName + "-backup",
+		Operation:              "backup-" + profileName,
 		Targets:                targets,
 		OneFileSystem:          resolveOneFileSystem(prof.OneFileSystem),
 		UseVSS:                 prof.UseVSS,

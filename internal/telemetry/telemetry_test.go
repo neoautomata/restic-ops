@@ -508,7 +508,7 @@ func TestVictoriaMetricsClientLabelBehavior(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Empty hostname must omit the job label.
+	// Empty hostname must still emit job="restic-ops" and omit host.
 	noHostClient, err := NewVictoriaMetricsClient(srv.URL+"/api/v1/import/prometheus", "", srv.Client())
 	if err != nil {
 		t.Fatal(err)
@@ -516,20 +516,26 @@ func TestVictoriaMetricsClientLabelBehavior(t *testing.T) {
 	if err := noHostClient.Push(context.Background(), "restic_status", 1, map[string]string{"operation": "backup"}); err != nil {
 		t.Fatalf("push without hostname failed: %v", err)
 	}
-	if got := <-received; got != "restic_status{operation=\"backup\"} 1\n" {
-		t.Fatalf("got %q, want no job label", got)
+	if got := <-received; got != "restic_status{job=\"restic-ops\",operation=\"backup\"} 1\n" {
+		t.Fatalf("got %q, want job=\"restic-ops\" without host label", got)
 	}
 
-	// Caller job label must override the configured hostname.
+	// Caller host and job labels must override defaults.
 	hostClient, err := NewVictoriaMetricsClient(srv.URL+"/api/v1/import/prometheus", "default-host", srv.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := hostClient.Push(context.Background(), "restic_last_snap", 1234, map[string]string{"host": "snap-host", "operation": "last-snap-export"}); err != nil {
+		t.Fatalf("push with caller host override failed: %v", err)
+	}
+	if got := <-received; got != "restic_last_snap{host=\"snap-host\",job=\"restic-ops\",operation=\"last-snap-export\"} 1234\n" {
+		t.Fatalf("got %q, want caller host override with job=\"restic-ops\"", got)
+	}
 	if err := hostClient.Push(context.Background(), "restic_status", 2, map[string]string{"job": "custom-job", "operation": "check"}); err != nil {
 		t.Fatalf("push with caller job override failed: %v", err)
 	}
-	if got := <-received; got != "restic_status{job=\"custom-job\",operation=\"check\"} 2\n" {
-		t.Fatalf("got %q, want caller job override", got)
+	if got := <-received; got != "restic_status{host=\"default-host\",job=\"custom-job\",operation=\"check\"} 2\n" {
+		t.Fatalf("got %q, want caller job override with default host", got)
 	}
 }
 
@@ -577,7 +583,7 @@ func TestVictoriaMetricsClientPushAndCustomCA(t *testing.T) {
 	if err := caClient.Push(context.Background(), "restic_status", 0, map[string]string{"operation": "backup"}); err != nil {
 		t.Fatalf("push with custom CA failed: %v", err)
 	}
-	want := "restic_status{job=\"node1\",operation=\"backup\"} 0\n"
+	want := "restic_status{host=\"node1\",job=\"restic-ops\",operation=\"backup\"} 0\n"
 	if got := <-received; got != want {
 		t.Fatalf("got %q want %q", got, want)
 	}

@@ -13,7 +13,10 @@ import (
 	"strings"
 )
 
-const maxResponseDrainBytes = 64 * 1024
+const (
+	maxResponseDrainBytes = 64 * 1024
+	metricsJobLabel       = "restic-ops"
+)
 
 // MetricsClient pushes Prometheus scalar metrics to a remote endpoint.
 type MetricsClient interface {
@@ -53,9 +56,10 @@ func NewVictoriaMetricsClient(endpoint, hostname string, httpClient *http.Client
 
 // Push formats one metric sample and posts it to VictoriaMetrics.
 func (c *VictoriaMetricsClient) Push(ctx context.Context, name string, value float64, labels map[string]string) error {
-	merged := make(map[string]string, len(labels)+1)
+	merged := make(map[string]string, len(labels)+2)
+	merged["job"] = metricsJobLabel
 	if c.hostname != "" {
-		merged["job"] = c.hostname
+		merged["host"] = c.hostname
 	}
 	for k, v := range labels {
 		merged[k] = v

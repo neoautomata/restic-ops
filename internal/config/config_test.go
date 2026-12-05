@@ -1828,7 +1828,7 @@ uid = 473
 	if err != nil {
 		t.Fatalf("resolve nas: %v", err)
 	}
-	if nas.Operation != "nas-backup" || nas.HostOverride != "nas" || nas.RunHooks || !nas.UseVSS || !nas.ExcludeCaseInsensitive {
+	if nas.Operation != "backup-nas" || nas.HostOverride != "nas" || nas.RunHooks || !nas.UseVSS || !nas.ExcludeCaseInsensitive {
 		t.Fatalf("unexpected nas profile metadata: %+v", nas)
 	}
 	if !reflect.DeepEqual(nas.Excludes, []string{"tmp/**"}) {

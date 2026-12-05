@@ -309,28 +309,30 @@ restic-ops inspect \
 
 ### Metrics (VictoriaMetrics)
 
+All metrics include `job="restic-ops"` and `host="<hostname>"` (for `restic_last_snap` and `restic_snapshot_count`, `host` is the snapshot hostname).
+
 | Metric | Labels | Description |
 | --- | --- | --- |
-| `restic_start` | `job`, `operation` | Unix epoch seconds when the operation started after acquiring locks. |
-| `restic_end` | `job`, `operation` | Unix epoch seconds when the operation finished. |
-| `restic_duration_seconds` | `job`, `operation` | Elapsed seconds for the operation. |
-| `restic_status` | `job`, `operation` | Exit code (`0` for success, `6` for lock timeout, other non-zero for error). |
-| `restic_last_success_timestamp` | `job`, `operation` | Unix epoch seconds when the operation last exited `0`. |
-| `restic_version_info` | `job`, `operation`, `version` | Always `1`, recording the active `restic` version string. |
-| `restic_ops_version_info` | `job`, `operation`, `version` | Always `1`, recording the active `restic-ops` version string. |
-| `restic_self_update_status` | `job`, `operation` | Exit code from `restic self-update`. |
-| `restic_hook_status` | `job`, `operation`, `phase` | Hook result (`0` for success, `1` for error) for `pre` and `post` phases. |
-| `restic_tool_update_status` | `job`, `operation`, `tool` | Managed tool install or update result (`0` for success, `1` for error). |
-| `restic_backup_bytes_added` | `job`, `operation` | Bytes added to the repository during a backup. |
-| `restic_backup_bytes_total` | `job`, `operation` | Total bytes processed during a backup. |
-| `restic_backup_files_new` | `job`, `operation` | Count of new files in a backup. |
-| `restic_backup_files_changed` | `job`, `operation` | Count of changed files in a backup. |
-| `restic_backup_files_total` | `job`, `operation` | Total files processed in a backup. |
+| `restic_start` | `job`, `host`, `operation` | Unix epoch seconds when the operation started after acquiring locks. |
+| `restic_end` | `job`, `host`, `operation` | Unix epoch seconds when the operation finished. |
+| `restic_duration_seconds` | `job`, `host`, `operation` | Elapsed seconds for the operation. |
+| `restic_status` | `job`, `host`, `operation` | Exit code (`0` for success, `6` for lock timeout, other non-zero for error). |
+| `restic_last_success_timestamp` | `job`, `host`, `operation` | Unix epoch seconds when the operation last exited `0`. |
+| `restic_version_info` | `job`, `host`, `operation`, `version` | Always `1`, recording the active `restic` version string. |
+| `restic_ops_version_info` | `job`, `host`, `operation`, `version` | Always `1`, recording the active `restic-ops` version string. |
+| `restic_self_update_status` | `job`, `host`, `operation` | Exit code from `restic self-update`. |
+| `restic_hook_status` | `job`, `host`, `operation`, `phase` | Hook result (`0` for success, `1` for error) for `pre` and `post` phases. |
+| `restic_tool_update_status` | `job`, `host`, `operation`, `tool` | Managed tool install or update result (`0` for success, `1` for error). |
+| `restic_backup_bytes_added` | `job`, `host`, `operation` | Bytes added to the repository during a backup. |
+| `restic_backup_bytes_total` | `job`, `host`, `operation` | Total bytes processed during a backup. |
+| `restic_backup_files_new` | `job`, `host`, `operation` | Count of new files in a backup. |
+| `restic_backup_files_changed` | `job`, `host`, `operation` | Count of changed files in a backup. |
+| `restic_backup_files_total` | `job`, `host`, `operation` | Total files processed in a backup. |
 | `restic_last_snap` | `job`, `host`, `operation` | Latest snapshot Unix timestamp per active host. |
 | `restic_snapshot_count` | `job`, `host`, `operation` | Total snapshot count per active host. |
-| `restic_lock_count` | `job`, `operation`, `type` | Active repository lock count split by `shared` and `exclusive` type. |
-| `restic_oldest_lock_age_seconds` | `job`, `operation`, `type` | Age in seconds of the oldest active lock for each type (`0` when none). |
-| `restic_stale_locks_unlocked` | `job`, `operation` | Count of stale locks detected when unlocking. |
+| `restic_lock_count` | `job`, `host`, `operation`, `type` | Active repository lock count split by `shared` and `exclusive` type. |
+| `restic_oldest_lock_age_seconds` | `job`, `host`, `operation`, `type` | Age in seconds of the oldest active lock for each type (`0` when none). |
+| `restic_stale_locks_unlocked` | `job`, `host`, `operation` | Count of stale locks detected when unlocking. |
 
 An importable Grafana dashboard for VictoriaMetrics is included at `examples/grafana/restic-ops-dashboard.json`.
 
@@ -343,7 +345,7 @@ It does not push `restic_start` or `restic_end`, and it does not truncate the ru
 | --- | --- |
 | `daily` | `daily` (emits `restic_start`, `restic_end`, and `restic_status`) |
 | `backup` | `backup` |
-| `backup --profile <name>` | `<profile>-backup` |
+| `backup --profile <name>` | `backup-<profile>` |
 | `forget` | `forget` |
 | `check` | `check_<N>_of_<M>` |
 | `mirror` | `mirror_<name>` |
