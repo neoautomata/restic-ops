@@ -183,7 +183,7 @@ func (c *Client) Capture(ctx context.Context, subArgs []string, stderr io.Writer
 
 // ListSnapshotsJSON runs restic snapshots with JSON output grouped by host.
 func (c *Client) ListSnapshotsJSON(ctx context.Context, stderr io.Writer) ([]byte, error) {
-	out, code, err := c.Capture(ctx, []string{"--json", "snapshots", "--latest", "1", "--group-by", "host"}, stderr)
+	out, code, err := c.Capture(ctx, []string{"--json", "snapshots", "--group-by", "host"}, stderr)
 	if err != nil {
 		return nil, fmt.Errorf("list restic snapshots: %w", err)
 	}

@@ -15,22 +15,23 @@ func (s *Service) resticManagedByTools() bool {
 	return s.cfg.Tools.Managed && s.cfg.Tools.IsManagedBinary("restic", s.cfg.Repository.ResticBinary)
 }
 
-func (s *Service) ensureManagedRestic(ctx context.Context, stdout, stderr io.Writer) error {
+func (s *Service) ensureManagedRestic(ctx context.Context, operation string, stdout, stderr io.Writer) error {
 	if !s.resticManagedByTools() {
 		return nil
 	}
-	return s.ensureManagedTools(ctx, []string{"restic"}, s.cfg.Tools.EffectiveAutoUpdate(), false, stdout, stderr)
+	return s.ensureManagedTools(ctx, operation, []string{"restic"}, s.cfg.Tools.EffectiveAutoUpdate(), false, stdout, stderr)
 }
 
-func (s *Service) ensureManagedMirrorTool(ctx context.Context, mirrorType, binaryPath string, stdout, stderr io.Writer) error {
+func (s *Service) ensureManagedMirrorTool(ctx context.Context, operation, mirrorType, binaryPath string, stdout, stderr io.Writer) error {
 	if !s.cfg.Tools.Managed || !s.cfg.Tools.IsManagedBinary(mirrorType, binaryPath) {
 		return nil
 	}
-	return s.ensureManagedTools(ctx, []string{mirrorType}, s.cfg.Tools.EffectiveAutoUpdate(), false, stdout, stderr)
+	return s.ensureManagedTools(ctx, operation, []string{mirrorType}, s.cfg.Tools.EffectiveAutoUpdate(), false, stdout, stderr)
 }
 
 func (s *Service) ensureManagedTools(
 	ctx context.Context,
+	operation string,
 	names []string,
 	autoUpdate bool,
 	forceUpdate bool,
@@ -72,6 +73,12 @@ func (s *Service) ensureManagedTools(
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if operation != "" {
+				s.pushMetricBestEffort("restic_tool_update_status", 1, map[string]string{
+					"operation": operation,
+					"tool":      name,
+				}, stderr)
+			}
 			if !wasInstalled {
 				writeLogLine(stderr, "ERROR: install managed %s failed: %v\n", name, err)
 				errs = append(errs, fmt.Errorf("install managed %s: %w", name, err))
@@ -82,6 +89,13 @@ func (s *Service) ensureManagedTools(
 				errs = append(errs, fmt.Errorf("update managed %s: %w", name, err))
 			}
 			continue
+		}
+
+		if operation != "" {
+			s.pushMetricBestEffort("restic_tool_update_status", 0, map[string]string{
+				"operation": operation,
+				"tool":      name,
+			}, stderr)
 		}
 
 		switch res.Action {
@@ -138,7 +152,7 @@ func (s *Service) SyncTools(ctx context.Context, toolFilter string, forceUpdate 
 		opName = "tools-update"
 	}
 	return s.runWrapped(ctx, opName, false, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
-		if err := s.ensureManagedTools(ctx, targetTools, s.cfg.Tools.EffectiveAutoUpdate(), forceUpdate, stdout, stderr); err != nil {
+		if err := s.ensureManagedTools(ctx, opName, targetTools, s.cfg.Tools.EffectiveAutoUpdate(), forceUpdate, stdout, stderr); err != nil {
 			return 1, err
 		}
 		return 0, nil

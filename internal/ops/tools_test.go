@@ -604,7 +604,7 @@ func TestManagedToolsEdgeCasesAndSecurity(t *testing.T) {
 			},
 		}
 		svc := NewService(Dependencies{Config: cfg, Runner: &scriptedRunner{}, Tools: tm})
-		if err := svc.ensureManagedMirrorTool(context.Background(), "rclone", "/usr/bin/rclone", io.Discard, io.Discard); err != nil {
+		if err := svc.ensureManagedMirrorTool(context.Background(), "mirror_cloud", "rclone", "/usr/bin/rclone", io.Discard, io.Discard); err != nil {
 			t.Fatalf("unmanaged mirror binary should be skipped, got %v", err)
 		}
 		code, err := svc.Mirror(context.Background(), "offsite")

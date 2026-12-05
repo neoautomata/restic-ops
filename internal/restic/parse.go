@@ -5,8 +5,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -27,10 +31,11 @@ type rawSnapshotEntry struct {
 	Snapshots []json.RawMessage `json:"snapshots"`
 }
 
-// HostSnapshot stores the newest snapshot timestamp for one host.
+// HostSnapshot stores the newest snapshot timestamp and total snapshot count for one host.
 type HostSnapshot struct {
 	Hostname string
 	Time     time.Time
+	Count    int
 }
 
 // LockInfo holds lock metadata from restic cat lock JSON.
@@ -66,7 +71,9 @@ func ParseLatestSnapshots(raw []byte, now time.Time, maxAge time.Duration) (kept
 	}
 
 	latestByHost := make(map[string]time.Time)
+	countByHost := make(map[string]int)
 	record := func(host string, ts time.Time) {
+		countByHost[host]++
 		if prev, ok := latestByHost[host]; !ok || ts.After(prev) {
 			latestByHost[host] = ts
 		}
@@ -127,7 +134,7 @@ func ParseLatestSnapshots(raw []byte, now time.Time, maxAge time.Duration) (kept
 	cutoff := now.Add(-maxAge)
 	for _, h := range hosts {
 		ts := latestByHost[h]
-		hs := HostSnapshot{Hostname: h, Time: ts}
+		hs := HostSnapshot{Hostname: h, Time: ts, Count: countByHost[h]}
 		if maxAge > 0 && ts.Before(cutoff) {
 			skipped = append(skipped, hs)
 		} else {
@@ -282,4 +289,279 @@ func isVersionToken(s string) bool {
 		return true
 	}
 	return len(s) >= 2 && s[0] == 'v' && s[1] >= '0' && s[1] <= '9'
+}
+
+// LockSummary aggregates active lock counts and oldest lock ages by lock type.
+type LockSummary struct {
+	SharedCount           int
+	ExclusiveCount        int
+	OldestSharedAgeSec    float64
+	OldestExclusiveAgeSec float64
+}
+
+// SummarizeLocks counts shared and exclusive locks and computes the oldest lock age for each type.
+func SummarizeLocks(locks []LockInfo, now time.Time) LockSummary {
+	var summary LockSummary
+	for _, l := range locks {
+		ageSec := 0.0
+		if !l.Time.IsZero() {
+			ageSec = now.Sub(l.Time).Seconds()
+			if ageSec < 0 {
+				ageSec = 0
+			}
+		}
+		if l.Exclusive {
+			summary.ExclusiveCount++
+			if ageSec > summary.OldestExclusiveAgeSec {
+				summary.OldestExclusiveAgeSec = ageSec
+			}
+		} else {
+			summary.SharedCount++
+			if ageSec > summary.OldestSharedAgeSec {
+				summary.OldestSharedAgeSec = ageSec
+			}
+		}
+	}
+	return summary
+}
+
+// BackupSummary stores file and byte statistics from one restic backup summary.
+type BackupSummary struct {
+	FilesNew     float64
+	FilesChanged float64
+	FilesTotal   float64
+	BytesAdded   float64
+	BytesTotal   float64
+
+	hasFiles      bool
+	hasBytesAdded bool
+	hasBytesTotal bool
+}
+
+func (s BackupSummary) valid() bool {
+	return s.hasFiles || s.hasBytesAdded || s.hasBytesTotal
+}
+
+// ParseBackupSummary extracts backup file and byte statistics from restic backup stdout.
+// It supports both human-readable restic summary lines and restic --json summary records.
+func ParseBackupSummary(raw []byte) (BackupSummary, bool) {
+	var state BackupSummary
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	scanner.Buffer(make([]byte, 0, 8*1024), 1024*1024)
+	for scanner.Scan() {
+		parseBackupSummaryLine(scanner.Text(), &state)
+	}
+	return state, state.valid()
+}
+
+const maxSummaryLineBytes = 8 * 1024
+
+// BackupSummaryObserver forwards stdout writes while incrementally parsing restic backup summary lines.
+type BackupSummaryObserver struct {
+	mu      sync.Mutex
+	w       io.Writer
+	lineBuf bytes.Buffer
+	tooLong bool
+	state   BackupSummary
+}
+
+// NewBackupSummaryObserver wraps w so writes pass through unchanged while summary metrics are extracted.
+func NewBackupSummaryObserver(w io.Writer) *BackupSummaryObserver {
+	if w == nil {
+		w = io.Discard
+	}
+	return &BackupSummaryObserver{w: w}
+}
+
+// Write forwards p to the wrapped writer and scans complete lines for restic summary data.
+func (o *BackupSummaryObserver) Write(p []byte) (int, error) {
+	n, err := o.w.Write(p)
+	if n > 0 {
+		o.mu.Lock()
+		o.consumeLocked(p[:n])
+		o.mu.Unlock()
+	}
+	return n, err
+}
+
+// Summary flushes any trailing line and returns the parsed backup statistics when present.
+func (o *BackupSummaryObserver) Summary() (BackupSummary, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !o.tooLong && o.lineBuf.Len() > 0 {
+		parseBackupSummaryLine(o.lineBuf.String(), &o.state)
+	}
+	o.lineBuf.Reset()
+	o.tooLong = false
+	return o.state, o.state.valid()
+}
+
+func (o *BackupSummaryObserver) consumeLocked(data []byte) {
+	for len(data) > 0 {
+		nl := bytes.IndexByte(data, '\n')
+		if nl >= 0 {
+			chunk := data[:nl]
+			if !o.tooLong {
+				if o.lineBuf.Len()+len(chunk) <= maxSummaryLineBytes {
+					o.lineBuf.Write(chunk)
+					parseBackupSummaryLine(o.lineBuf.String(), &o.state)
+				}
+			}
+			o.lineBuf.Reset()
+			o.tooLong = false
+			data = data[nl+1:]
+			continue
+		}
+		if !o.tooLong {
+			if o.lineBuf.Len()+len(data) > maxSummaryLineBytes {
+				o.tooLong = true
+				o.lineBuf.Reset()
+			} else {
+				o.lineBuf.Write(data)
+			}
+		}
+		return
+	}
+}
+
+type jsonBackupSummary struct {
+	MessageType         string  `json:"message_type"`
+	FilesNew            float64 `json:"files_new"`
+	FilesChanged        float64 `json:"files_changed"`
+	FilesUnmodified     float64 `json:"files_unmodified"`
+	TotalFilesProcessed float64 `json:"total_files_processed"`
+	DataAdded           float64 `json:"data_added"`
+	TotalBytesProcessed float64 `json:"total_bytes_processed"`
+}
+
+func parseBackupSummaryLine(raw string, dst *BackupSummary) {
+	line := strings.TrimSpace(raw)
+	if line == "" {
+		return
+	}
+	if strings.HasPrefix(line, "{") {
+		var rec jsonBackupSummary
+		if err := json.Unmarshal([]byte(line), &rec); err == nil && rec.MessageType == "summary" {
+			dst.FilesNew = rec.FilesNew
+			dst.FilesChanged = rec.FilesChanged
+			if rec.TotalFilesProcessed > 0 {
+				dst.FilesTotal = rec.TotalFilesProcessed
+			} else {
+				dst.FilesTotal = rec.FilesNew + rec.FilesChanged + rec.FilesUnmodified
+			}
+			dst.BytesAdded = rec.DataAdded
+			dst.BytesTotal = rec.TotalBytesProcessed
+			dst.hasFiles = true
+			dst.hasBytesAdded = true
+			dst.hasBytesTotal = true
+		}
+		return
+	}
+
+	// Example: "Files:           3 new,     2 changed,   120 unmodified"
+	if rest, ok := strings.CutPrefix(line, "Files:"); ok {
+		parts := strings.Split(rest, ",")
+		var filesNew, filesChanged, filesUnmodified float64
+		var gotNew, gotChanged, gotUnmodified bool
+		for _, part := range parts {
+			fields := strings.Fields(part)
+			if len(fields) != 2 {
+				continue
+			}
+			val, err := strconv.ParseFloat(fields[0], 64)
+			if err != nil || val < 0 || math.IsNaN(val) || math.IsInf(val, 0) {
+				continue
+			}
+			switch fields[1] {
+			case "new":
+				filesNew = val
+				gotNew = true
+			case "changed":
+				filesChanged = val
+				gotChanged = true
+			case "unmodified":
+				filesUnmodified = val
+				gotUnmodified = true
+			}
+		}
+		if gotNew && gotChanged && gotUnmodified {
+			dst.FilesNew = filesNew
+			dst.FilesChanged = filesChanged
+			dst.FilesTotal = filesNew + filesChanged + filesUnmodified
+			dst.hasFiles = true
+		}
+		return
+	}
+
+	// Example: "Added to the repository: 1.234 MiB (512.000 KiB stored)"
+	// Older restic: "Added to the repo: 1.234 MiB"
+	for _, prefix := range []string{"Added to the repository:", "Added to the repo:"} {
+		if rest, ok := strings.CutPrefix(line, prefix); ok {
+			fields := strings.Fields(rest)
+			if len(fields) >= 2 {
+				if b, ok := parseHumanBytes(fields[0], fields[1]); ok {
+					dst.BytesAdded = b
+					dst.hasBytesAdded = true
+				}
+			}
+			return
+		}
+	}
+
+	// Example: "processed 125 files, 45.678 MiB in 0:02"
+	if rest, ok := strings.CutPrefix(line, "processed "); ok {
+		beforeComma, afterComma, hasComma := strings.Cut(rest, ",")
+		if !hasComma {
+			return
+		}
+		leftFields := strings.Fields(beforeComma)
+		if len(leftFields) == 2 && (leftFields[1] == "files" || leftFields[1] == "file") {
+			if filesTotal, err := strconv.ParseFloat(leftFields[0], 64); err == nil && filesTotal >= 0 && !dst.hasFiles {
+				dst.FilesTotal = filesTotal
+				dst.hasFiles = true
+			}
+		}
+		rightFields := strings.Fields(afterComma)
+		if len(rightFields) >= 2 {
+			if b, ok := parseHumanBytes(rightFields[0], rightFields[1]); ok {
+				dst.BytesTotal = b
+				dst.hasBytesTotal = true
+			}
+		}
+	}
+}
+
+func parseHumanBytes(numStr, unit string) (float64, bool) {
+	val, err := strconv.ParseFloat(numStr, 64)
+	if err != nil || val < 0 || math.IsNaN(val) || math.IsInf(val, 0) {
+		return 0, false
+	}
+	var mult float64
+	switch unit {
+	case "B":
+		mult = 1
+	case "KiB":
+		mult = 1024
+	case "MiB":
+		mult = 1024 * 1024
+	case "GiB":
+		mult = 1024 * 1024 * 1024
+	case "TiB":
+		mult = 1024 * 1024 * 1024 * 1024
+	case "PiB":
+		mult = 1024 * 1024 * 1024 * 1024 * 1024
+	case "kB", "KB":
+		mult = 1e3
+	case "MB":
+		mult = 1e6
+	case "GB":
+		mult = 1e9
+	case "TB":
+		mult = 1e12
+	case "PB":
+		mult = 1e15
+	default:
+		return 0, false
+	}
+	return math.Round(val * mult), true
 }

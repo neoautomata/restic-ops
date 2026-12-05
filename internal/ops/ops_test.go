@@ -2295,11 +2295,16 @@ func TestExportMetricsBoundariesOverflowAndErrors(t *testing.T) {
 				switch {
 				case strings.Contains(joined, "snapshots"):
 					mustWrite(t, spec.Stdout, `[
+						{"hostname":"host-a","time":"2026-11-26T01:00:00Z"},
 						{"hostname":"host-a","time":"2026-11-27T01:00:00Z"},
 						{"hostname":"old-host","time":"2026-01-01T01:00:00Z"}
 					]`)
 				case strings.Contains(joined, "list locks"):
 					mustWrite(t, spec.Stdout, "aa11\nbb22\n")
+				case strings.Contains(joined, "cat lock -- aa11"):
+					mustWrite(t, spec.Stdout, `{"time":"2026-11-27T11:00:00Z","exclusive":false,"hostname":"h1","username":"root","pid":1}`)
+				case strings.Contains(joined, "cat lock -- bb22"):
+					mustWrite(t, spec.Stdout, `{"time":"2026-11-27T11:30:00Z","exclusive":true,"hostname":"h2","username":"root","pid":2}`)
 				}
 				return 0, nil
 			},
@@ -2313,8 +2318,36 @@ func TestExportMetricsBoundariesOverflowAndErrors(t *testing.T) {
 		if len(snaps) != 1 || snaps[0].labels["host"] != "host-a" {
 			t.Fatalf("expected only fresh host-a exported, got %+v", snaps)
 		}
-		if lockCounts := metrics.find("restic_lock_count"); len(lockCounts) != 1 || lockCounts[0].value != 2 {
-			t.Fatalf("expected restic_lock_count=2, got %+v", lockCounts)
+		snapCounts := metrics.find("restic_snapshot_count")
+		if len(snapCounts) != 1 || snapCounts[0].labels["host"] != "host-a" || snapCounts[0].value != 2 {
+			t.Fatalf("expected restic_snapshot_count=2 for host-a, got %+v", snapCounts)
+		}
+		lockCounts := metrics.find("restic_lock_count")
+		if len(lockCounts) != 2 {
+			t.Fatalf("expected shared and exclusive restic_lock_count, got %+v", lockCounts)
+		}
+		for _, lc := range lockCounts {
+			if lc.value != 1 || (lc.labels["type"] != "shared" && lc.labels["type"] != "exclusive") {
+				t.Fatalf("unexpected restic_lock_count sample: %+v", lc)
+			}
+		}
+		lockAges := metrics.find("restic_oldest_lock_age_seconds")
+		if len(lockAges) != 2 {
+			t.Fatalf("expected shared and exclusive restic_oldest_lock_age_seconds, got %+v", lockAges)
+		}
+		for _, la := range lockAges {
+			switch la.labels["type"] {
+			case "shared":
+				if la.value != 3600 {
+					t.Fatalf("expected shared oldest lock age 3600s, got %+v", la)
+				}
+			case "exclusive":
+				if la.value != 1800 {
+					t.Fatalf("expected exclusive oldest lock age 1800s, got %+v", la)
+				}
+			default:
+				t.Fatalf("unexpected lock type label: %+v", la)
+			}
 		}
 
 		// MaxSnapshotAgeDays = 0 disables expiration.
@@ -2347,8 +2380,8 @@ func TestExportMetricsBoundariesOverflowAndErrors(t *testing.T) {
 		if got := metrics.find("restic_last_snap"); len(got) != 0 {
 			t.Fatalf("expected no restic_last_snap samples, got %+v", got)
 		}
-		if got := metrics.find("restic_lock_count"); len(got) != 1 || got[0].value != 0 {
-			t.Fatalf("expected restic_lock_count=0, got %+v", got)
+		if got := metrics.find("restic_lock_count"); len(got) != 2 || got[0].value != 0 || got[1].value != 0 {
+			t.Fatalf("expected shared and exclusive restic_lock_count=0, got %+v", got)
 		}
 	})
 
@@ -2386,6 +2419,8 @@ func TestExportMetricsBoundariesOverflowAndErrors(t *testing.T) {
 					]`)
 				case strings.Contains(joined, "list locks"):
 					mustWrite(t, spec.Stdout, "aa11\n")
+				case strings.Contains(joined, "cat lock -- aa11"):
+					mustWrite(t, spec.Stdout, `{"time":"2026-11-27T11:50:00Z","exclusive":false,"hostname":"h1","username":"root","pid":1}`)
 				}
 				return 0, nil
 			},
@@ -2406,8 +2441,8 @@ func TestExportMetricsBoundariesOverflowAndErrors(t *testing.T) {
 		if snaps := metrics.find("restic_last_snap"); len(snaps) != 2 {
 			t.Fatalf("expected both host-a and host-b attempted, got %+v", snaps)
 		}
-		if locks := metrics.find("restic_lock_count"); len(locks) != 1 || locks[0].value != 1 {
-			t.Fatalf("expected restic_lock_count=1 still pushed, got %+v", locks)
+		if locks := metrics.find("restic_lock_count"); len(locks) != 2 || locks[0].value != 1 || locks[1].value != 0 {
+			t.Fatalf("expected shared=1 exclusive=0 restic_lock_count still pushed, got %+v", locks)
 		}
 	})
 
@@ -3038,6 +3073,113 @@ func TestOpsVersionMetricExport(t *testing.T) {
 		}
 		if got := metrics.find("restic_ops_version_info"); len(got) != 0 {
 			t.Fatalf("expected no restic_ops_version_info when version is blank, got %+v", got)
+		}
+	})
+}
+
+func TestObservabilityMetrics(t *testing.T) {
+	t.Run("backup exports duration, last_success_timestamp, hook_status, and backup summary metrics", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		cfg.Hooks.Pre = []config.CustomHookConfig{{Name: "pre-ok", Command: "fake-pre"}}
+		cfg.Hooks.Post = []config.CustomHookConfig{{Name: "post-ok", Command: "fake-post"}}
+
+		metrics := &recordingMetrics{}
+		baseTime := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+		currentTime := baseTime
+		nowFn := func() time.Time { return currentTime }
+
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				if spec.Name == "fake-restic" && len(spec.Args) > 0 {
+					switch spec.Args[0] {
+					case "version":
+						mustWrite(t, spec.Stdout, "restic 0.17.3\n")
+					case "backup":
+						mustWrite(t, spec.Stdout, "Files: 5 new, 2 changed, 100 unmodified\nAdded to the repository: 1.000 MiB (512.000 KiB stored)\nprocessed 107 files, 2.000 MiB in 0:42\n")
+						currentTime = baseTime.Add(42 * time.Second)
+					}
+				}
+				return 0, nil
+			},
+		}
+
+		svc := NewService(Dependencies{
+			Config:  cfg,
+			Metrics: metrics,
+			Runner:  sr,
+			Now:     nowFn,
+		})
+		if code, err := svc.Backup(context.Background(), ""); code != 0 || err != nil {
+			t.Fatalf("Backup failed: code=%d err=%v", code, err)
+		}
+
+		if dur := metrics.findOp("restic_duration_seconds", "backup"); len(dur) != 1 || dur[0].value != 42 {
+			t.Fatalf("unexpected restic_duration_seconds: %+v", dur)
+		}
+		if okTS := metrics.findOp("restic_last_success_timestamp", "backup"); len(okTS) != 1 || okTS[0].value != float64(baseTime.Add(42*time.Second).Unix()) {
+			t.Fatalf("unexpected restic_last_success_timestamp: %+v", okTS)
+		}
+		hookSamples := metrics.findOp("restic_hook_status", "backup")
+		if len(hookSamples) != 2 {
+			t.Fatalf("expected pre and post restic_hook_status, got %+v", hookSamples)
+		}
+		for _, hs := range hookSamples {
+			if hs.value != 0 || (hs.labels["phase"] != "pre" && hs.labels["phase"] != "post") {
+				t.Fatalf("unexpected restic_hook_status sample: %+v", hs)
+			}
+		}
+		wantBackupMetrics := map[string]float64{
+			"restic_backup_bytes_added":   1048576,
+			"restic_backup_bytes_total":   2097152,
+			"restic_backup_files_new":     5,
+			"restic_backup_files_changed": 2,
+			"restic_backup_files_total":   107,
+		}
+		for name, wantVal := range wantBackupMetrics {
+			got := metrics.findOp(name, "backup")
+			if len(got) != 1 || got[0].value != wantVal {
+				t.Fatalf("%s got %+v want %v", name, got, wantVal)
+			}
+		}
+	})
+
+	t.Run("failed post-hook emits hook_status=1 and omits last_success_timestamp", func(t *testing.T) {
+		cfg, _ := newTestConfig(t)
+		cfg.Hooks.Pre = []config.CustomHookConfig{{Name: "pre-ok", Command: "fake-pre"}}
+		cfg.Hooks.Post = []config.CustomHookConfig{{Name: "post-fail", Command: "fake-post"}}
+
+		metrics := &recordingMetrics{}
+		sr := &scriptedRunner{
+			fn: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+				if spec.Name == "fake-post" {
+					return 1, errors.New("post boom")
+				}
+				return 0, nil
+			},
+		}
+		svc := NewService(Dependencies{Config: cfg, Metrics: metrics, Runner: sr})
+		code, err := svc.Backup(context.Background(), "")
+		if code != 1 || err == nil {
+			t.Fatalf("expected post-hook failure, got code=%d err=%v", code, err)
+		}
+		if okTS := metrics.findOp("restic_last_success_timestamp", "backup"); len(okTS) != 0 {
+			t.Fatalf("failed backup must not push restic_last_success_timestamp, got %+v", okTS)
+		}
+		hookSamples := metrics.findOp("restic_hook_status", "backup")
+		if len(hookSamples) != 2 {
+			t.Fatalf("expected pre and post restic_hook_status, got %+v", hookSamples)
+		}
+		var sawPreOK, sawPostFail bool
+		for _, hs := range hookSamples {
+			if hs.labels["phase"] == "pre" && hs.value == 0 {
+				sawPreOK = true
+			}
+			if hs.labels["phase"] == "post" && hs.value == 1 {
+				sawPostFail = true
+			}
+		}
+		if !sawPreOK || !sawPostFail {
+			t.Fatalf("expected pre=0 and post=1, got %+v", hookSamples)
 		}
 	})
 }

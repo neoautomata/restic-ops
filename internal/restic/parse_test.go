@@ -1,8 +1,10 @@
 package restic
 
 import (
+	"bytes"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -39,10 +41,10 @@ func TestParseLatestSnapshots(t *testing.T) {
 				}
 			]`,
 			wantKept: []HostSnapshot{
-				{Hostname: "alpha", Time: time.Date(2026, 11, 27, 2, 0, 0, 0, time.UTC)},
+				{Hostname: "alpha", Time: time.Date(2026, 11, 27, 2, 0, 0, 0, time.UTC), Count: 2},
 			},
 			wantSkipped: []HostSnapshot{
-				{Hostname: "retired", Time: time.Date(2026, 8, 1, 2, 0, 0, 0, time.UTC)},
+				{Hostname: "retired", Time: time.Date(2026, 8, 1, 2, 0, 0, 0, time.UTC), Count: 1},
 			},
 		},
 		{
@@ -55,7 +57,7 @@ func TestParseLatestSnapshots(t *testing.T) {
 				}
 			]`,
 			wantKept: []HostSnapshot{
-				{Hostname: "gamma", Time: time.Date(2026, 11, 27, 1, 0, 0, 0, time.UTC)},
+				{Hostname: "gamma", Time: time.Date(2026, 11, 27, 1, 0, 0, 0, time.UTC), Count: 1},
 			},
 		},
 		{
@@ -68,7 +70,7 @@ func TestParseLatestSnapshots(t *testing.T) {
 				}
 			]`,
 			wantKept: []HostSnapshot{
-				{Hostname: "gamma", Time: time.Date(2026, 11, 27, 1, 0, 0, 0, time.UTC)},
+				{Hostname: "gamma", Time: time.Date(2026, 11, 27, 1, 0, 0, 0, time.UTC), Count: 1},
 			},
 		},
 		{
@@ -81,7 +83,7 @@ func TestParseLatestSnapshots(t *testing.T) {
 				}
 			]`,
 			wantKept: []HostSnapshot{
-				{Hostname: "snap-host", Time: time.Date(2026, 11, 27, 1, 0, 0, 0, time.UTC)},
+				{Hostname: "snap-host", Time: time.Date(2026, 11, 27, 1, 0, 0, 0, time.UTC), Count: 1},
 			},
 		},
 		{
@@ -93,10 +95,10 @@ func TestParseLatestSnapshots(t *testing.T) {
 				{"hostname":"retired","time":"2026-08-01T02:00:00Z"}
 			]`,
 			wantKept: []HostSnapshot{
-				{Hostname: "alpha", Time: time.Date(2026, 11, 27, 2, 0, 0, 0, time.UTC)},
+				{Hostname: "alpha", Time: time.Date(2026, 11, 27, 2, 0, 0, 0, time.UTC), Count: 2},
 			},
 			wantSkipped: []HostSnapshot{
-				{Hostname: "retired", Time: time.Date(2026, 8, 1, 2, 0, 0, 0, time.UTC)},
+				{Hostname: "retired", Time: time.Date(2026, 8, 1, 2, 0, 0, 0, time.UTC), Count: 1},
 			},
 		},
 		{
@@ -107,10 +109,10 @@ func TestParseLatestSnapshots(t *testing.T) {
 				{"hostname":"before-cutoff","time":"` + exactCutoff.Add(-time.Nanosecond).Format(time.RFC3339Nano) + `"}
 			]`,
 			wantKept: []HostSnapshot{
-				{Hostname: "at-cutoff", Time: exactCutoff},
+				{Hostname: "at-cutoff", Time: exactCutoff, Count: 1},
 			},
 			wantSkipped: []HostSnapshot{
-				{Hostname: "before-cutoff", Time: exactCutoff.Add(-time.Nanosecond)},
+				{Hostname: "before-cutoff", Time: exactCutoff.Add(-time.Nanosecond), Count: 1},
 			},
 		},
 		{
@@ -123,12 +125,12 @@ func TestParseLatestSnapshots(t *testing.T) {
 				{"hostname":"old-a","time":"2026-07-02T00:00:00Z"}
 			]`,
 			wantKept: []HostSnapshot{
-				{Hostname: "alpha", Time: time.Date(2026, 11, 27, 1, 0, 0, 0, time.UTC)},
-				{Hostname: "zeta", Time: time.Date(2026, 11, 27, 2, 0, 0, 0, time.UTC)},
+				{Hostname: "alpha", Time: time.Date(2026, 11, 27, 1, 0, 0, 0, time.UTC), Count: 1},
+				{Hostname: "zeta", Time: time.Date(2026, 11, 27, 2, 0, 0, 0, time.UTC), Count: 1},
 			},
 			wantSkipped: []HostSnapshot{
-				{Hostname: "old-a", Time: time.Date(2026, 7, 2, 0, 0, 0, 0, time.UTC)},
-				{Hostname: "old-z", Time: time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)},
+				{Hostname: "old-a", Time: time.Date(2026, 7, 2, 0, 0, 0, 0, time.UTC), Count: 1},
+				{Hostname: "old-z", Time: time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC), Count: 1},
 			},
 		},
 		{
@@ -136,7 +138,7 @@ func TestParseLatestSnapshots(t *testing.T) {
 			maxAge: maxAge,
 			raw:    `[{"hostname":"skewed","time":"2026-11-28T12:00:00Z"}]`,
 			wantKept: []HostSnapshot{
-				{Hostname: "skewed", Time: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)},
+				{Hostname: "skewed", Time: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC), Count: 1},
 			},
 		},
 		{
@@ -149,7 +151,7 @@ func TestParseLatestSnapshots(t *testing.T) {
 				}
 			]`,
 			wantKept: []HostSnapshot{
-				{Hostname: "ancient", Time: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)},
+				{Hostname: "ancient", Time: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC), Count: 1},
 			},
 		},
 		{
@@ -157,7 +159,7 @@ func TestParseLatestSnapshots(t *testing.T) {
 			maxAge: -24 * time.Hour,
 			raw:    `[{"hostname":"ancient","time":"2020-01-01T00:00:00Z"}]`,
 			wantKept: []HostSnapshot{
-				{Hostname: "ancient", Time: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)},
+				{Hostname: "ancient", Time: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC), Count: 1},
 			},
 		},
 		{
@@ -500,5 +502,121 @@ func TestParseVersion(t *testing.T) {
 		if got := ParseVersion([]byte(tc.raw)); got != tc.want {
 			t.Errorf("ParseVersion(%q) = %q, want %q", tc.raw, got, tc.want)
 		}
+	}
+}
+
+func TestSummarizeLocks(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+
+	t.Run("empty lock slice returns zeros", func(t *testing.T) {
+		got := SummarizeLocks(nil, now)
+		if got != (LockSummary{}) {
+			t.Fatalf("SummarizeLocks(nil) = %+v, want zero value", got)
+		}
+	})
+
+	t.Run("separates shared and exclusive locks and clamps future timestamps", func(t *testing.T) {
+		locks := []LockInfo{
+			{ID: "1", Exclusive: false, Time: now.Add(-10 * time.Minute)},
+			{ID: "2", Exclusive: false, Time: now.Add(-90 * time.Minute)},
+			{ID: "3", Exclusive: true, Time: now.Add(-5 * time.Minute)},
+			{ID: "4", Exclusive: true, Time: now.Add(2 * time.Minute)},
+		}
+		got := SummarizeLocks(locks, now)
+		want := LockSummary{
+			SharedCount:           2,
+			ExclusiveCount:        2,
+			OldestSharedAgeSec:    5400,
+			OldestExclusiveAgeSec: 300,
+		}
+		if got != want {
+			t.Fatalf("SummarizeLocks() = %+v, want %+v", got, want)
+		}
+	})
+}
+
+func TestParseBackupSummary(t *testing.T) {
+	t.Run("parses human-readable restic 0.16+ output", func(t *testing.T) {
+		raw := `open repository
+Files:           3 new,     2 changed,   120 unmodified
+Dirs:            1 new,     0 changed,    15 unmodified
+Added to the repository: 1.500 MiB (512.000 KiB stored)
+
+processed 125 files, 2.000 GiB in 0:05
+snapshot 1234abcd saved
+`
+		got, ok := ParseBackupSummary([]byte(raw))
+		if !ok {
+			t.Fatalf("expected valid backup summary")
+		}
+		if got.FilesNew != 3 || got.FilesChanged != 2 || got.FilesTotal != 125 {
+			t.Fatalf("unexpected file counts: %+v", got)
+		}
+		if got.BytesAdded != 1572864 {
+			t.Fatalf("BytesAdded = %v, want 1572864", got.BytesAdded)
+		}
+		if got.BytesTotal != 2147483648 {
+			t.Fatalf("BytesTotal = %v, want 2147483648", got.BytesTotal)
+		}
+	})
+
+	t.Run("parses older restic human-readable output", func(t *testing.T) {
+		raw := `Files: 0 new, 1 changed, 4 unmodified
+Added to the repo: 512 B
+processed 5 files, 10.000 KiB in 0:01
+`
+		got, ok := ParseBackupSummary([]byte(raw))
+		if !ok {
+			t.Fatalf("expected valid backup summary")
+		}
+		if got.FilesNew != 0 || got.FilesChanged != 1 || got.FilesTotal != 5 || got.BytesAdded != 512 || got.BytesTotal != 10240 {
+			t.Fatalf("unexpected summary: %+v", got)
+		}
+	})
+
+	t.Run("parses JSON summary line", func(t *testing.T) {
+		raw := "{\"message_type\":\"status\",\"percent_done\":0.5}\n{\"message_type\":\"summary\",\"files_new\":4,\"files_changed\":2,\"files_unmodified\":10,\"total_files_processed\":16,\"data_added\":4096,\"total_bytes_processed\":65536}\n"
+		got, ok := ParseBackupSummary([]byte(raw))
+		if !ok {
+			t.Fatalf("expected valid JSON summary")
+		}
+		if got.FilesNew != 4 || got.FilesChanged != 2 || got.FilesTotal != 16 || got.BytesAdded != 4096 || got.BytesTotal != 65536 {
+			t.Fatalf("unexpected JSON summary: %+v", got)
+		}
+	})
+
+	t.Run("returns false when no summary lines exist", func(t *testing.T) {
+		if _, ok := ParseBackupSummary([]byte("no summary here\n")); ok {
+			t.Fatalf("expected ok=false for unrelated output")
+		}
+	})
+}
+
+func TestBackupSummaryObserver(t *testing.T) {
+	var out bytes.Buffer
+	obs := NewBackupSummaryObserver(&out)
+
+	chunks := []string{
+		strings.Repeat("x", maxSummaryLineBytes+10) + "\n",
+		"Files: 2 new, 3 ",
+		"changed, 5 unmodified\n",
+		"Added to the repository: 2.000 KiB (1.000 KiB stored)\n",
+		"processed 10 files, 1.000 MiB in 0:01",
+	}
+	for _, c := range chunks {
+		n, err := obs.Write([]byte(c))
+		if err != nil || n != len(c) {
+			t.Fatalf("Write(%q) got (%d, %v)", c, n, err)
+		}
+	}
+	if out.String() != strings.Join(chunks, "") {
+		t.Fatalf("observer altered forwarded output")
+	}
+	got, ok := obs.Summary()
+	if !ok {
+		t.Fatalf("expected valid summary from chunked writes")
+	}
+	if got.FilesNew != 2 || got.FilesChanged != 3 || got.FilesTotal != 10 || got.BytesAdded != 2048 || got.BytesTotal != 1048576 {
+		t.Fatalf("unexpected observed summary: %+v", got)
 	}
 }

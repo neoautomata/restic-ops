@@ -242,7 +242,7 @@ if [ -n "${FAKE_RESTIC_EXIT:-}" ]; then
   exit "$FAKE_RESTIC_EXIT"
 fi
 case "$*" in
-  "--json snapshots --latest 1 --group-by host")
+  "--json snapshots --group-by host")
     printf '[{"group_key":{"hostname":"alpha"},"snapshots":[{"hostname":"alpha","time":"2026-11-27T02:00:00Z"}]}]\n'
     ;;
   "--quiet --no-lock list locks")
