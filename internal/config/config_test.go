@@ -2473,3 +2473,86 @@ targets = ["/etc"]
 		})
 	}
 }
+
+func TestBackupExpectedMaxAgeAndDayDuration(t *testing.T) {
+	base := `
+[repository]
+uri = "local:/srv/repo"
+password_file = "/etc/restic/pass"
+`
+	t.Run("defaults to 26h and supports day durations and profile overrides", func(t *testing.T) {
+		cfgDefault, err := config.Parse([]byte(base+"[backup]\ntargets = [\"/etc\"]\n"), "linux")
+		if err != nil {
+			t.Fatalf("parse default failed: %v", err)
+		}
+		effDef, err := cfgDefault.ResolveBackup("")
+		if err != nil || effDef.ExpectedMaxAge != 26*time.Hour {
+			t.Fatalf("default ExpectedMaxAge = %v (err=%v), want 26h", effDef.ExpectedMaxAge, err)
+		}
+
+		raw := base + `
+[backup]
+targets = ["/etc"]
+expected_max_age = "7d"
+
+[backup.profiles.inherit]
+targets = ["/home"]
+
+[backup.profiles.weekly]
+targets = ["/var"]
+expected_max_age = "1d12h"
+`
+		cfg, err := config.Parse([]byte(raw), "linux")
+		if err != nil {
+			t.Fatalf("parse day duration config failed: %v", err)
+		}
+		effMain, err := cfg.ResolveBackup("")
+		if err != nil || effMain.ExpectedMaxAge != 7*24*time.Hour {
+			t.Fatalf("main ExpectedMaxAge = %v (err=%v), want 168h", effMain.ExpectedMaxAge, err)
+		}
+		effInherit, err := cfg.ResolveBackup("inherit")
+		if err != nil || effInherit.ExpectedMaxAge != 7*24*time.Hour {
+			t.Fatalf("inherit ExpectedMaxAge = %v (err=%v), want 168h", effInherit.ExpectedMaxAge, err)
+		}
+		effWeekly, err := cfg.ResolveBackup("weekly")
+		if err != nil || effWeekly.ExpectedMaxAge != 36*time.Hour {
+			t.Fatalf("weekly ExpectedMaxAge = %v (err=%v), want 36h", effWeekly.ExpectedMaxAge, err)
+		}
+	})
+
+	t.Run("rejects invalid or negative expected_max_age", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			extra   string
+			wantErr string
+		}{
+			{
+				name:    "negative backup expected_max_age",
+				extra:   "[backup]\ntargets = [\"/etc\"]\nexpected_max_age = \"-7d\"\n",
+				wantErr: "backup.expected_max_age must not be negative",
+			},
+			{
+				name:    "negative profile expected_max_age",
+				extra:   "[backup]\ntargets = [\"/etc\"]\n[backup.profiles.nas]\ntargets = [\"/mnt/nas\"]\nexpected_max_age = \"-2h\"\n",
+				wantErr: "backup.profiles.nas.expected_max_age must not be negative",
+			},
+			{
+				name:    "missing day count before d",
+				extra:   "[backup]\ntargets = [\"/etc\"]\nexpected_max_age = \"d\"\n",
+				wantErr: "missing day count",
+			},
+			{
+				name:    "overflowing day count",
+				extra:   "[backup]\ntargets = [\"/etc\"]\nexpected_max_age = \"999999999d\"\n",
+				wantErr: "day count out of range",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := config.Parse([]byte(base+tc.extra), "linux"); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("got err=%v, want substring %q", err, tc.wantErr)
+				}
+			})
+		}
+	})
+}

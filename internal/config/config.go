@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path"
@@ -17,21 +18,70 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-const maxRetentionDays = 36500
+const (
+	maxRetentionDays         = 36500
+	defaultBackupExpectedAge = 26 * time.Hour
+	maxDurationDays          = math.MaxInt64 / int64(24*time.Hour)
+)
 
 // Duration wraps time.Duration for TOML text decoding.
 type Duration struct {
 	time.Duration
 }
 
-// UnmarshalText parses a Go duration string such as "30m" or "4h".
+// UnmarshalText parses a duration string such as "30m", "26h", or "7d".
 func (d *Duration) UnmarshalText(text []byte) error {
-	parsed, err := time.ParseDuration(string(text))
+	parsed, err := parseDuration(string(text))
 	if err != nil {
 		return fmt.Errorf("parse duration %q: %w", string(text), err)
 	}
 	d.Duration = parsed
 	return nil
+}
+
+func parseDuration(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, errors.New("empty duration")
+	}
+	idx := strings.IndexByte(s, 'd')
+	if idx < 0 {
+		return time.ParseDuration(s)
+	}
+	sign := int64(1)
+	dayPart := s[:idx]
+	if strings.HasPrefix(dayPart, "-") {
+		sign = -1
+		dayPart = dayPart[1:]
+	} else if strings.HasPrefix(dayPart, "+") {
+		dayPart = dayPart[1:]
+	}
+	if dayPart == "" {
+		return 0, errors.New("missing day count before 'd'")
+	}
+	days, err := strconv.ParseInt(dayPart, 10, 64)
+	if err != nil || days < 0 || days > maxDurationDays {
+		return 0, errors.New("day count out of range")
+	}
+	total := time.Duration(days) * 24 * time.Hour
+	rem := s[idx+1:]
+	if rem != "" {
+		if strings.HasPrefix(rem, "+") || strings.HasPrefix(rem, "-") {
+			return 0, errors.New("invalid sign after 'd'")
+		}
+		extra, err := time.ParseDuration(rem)
+		if err != nil {
+			return 0, err
+		}
+		if extra < 0 || int64(total) > math.MaxInt64-int64(extra) {
+			return 0, errors.New("duration out of range")
+		}
+		total += extra
+	}
+	if sign < 0 {
+		return -total, nil
+	}
+	return total, nil
 }
 
 // Config defines the complete configuration for restic-ops on one host.
@@ -129,6 +179,7 @@ type BackupConfig struct {
 	ExcludeFiles           []string                 `toml:"exclude_files"`
 	HostOverride           string                   `toml:"host_override"`
 	Tags                   []string                 `toml:"tags"`
+	ExpectedMaxAge         Duration                 `toml:"expected_max_age"`
 	PostChown              ChownConfig              `toml:"post_chown"`
 	Profiles               map[string]BackupProfile `toml:"profiles"`
 }
@@ -145,6 +196,7 @@ type BackupProfile struct {
 	ExcludeFiles           []string    `toml:"exclude_files"`
 	HostOverride           string      `toml:"host_override"`
 	Tags                   []string    `toml:"tags"`
+	ExpectedMaxAge         Duration    `toml:"expected_max_age"`
 	RunHooks               bool        `toml:"run_hooks"`
 	PostChown              ChownConfig `toml:"post_chown"`
 }
@@ -161,6 +213,7 @@ type EffectiveBackup struct {
 	ExcludeFiles           []string
 	HostOverride           string
 	Tags                   []string
+	ExpectedMaxAge         time.Duration
 	RunHooks               bool
 	PostChown              ChownConfig
 }
@@ -726,6 +779,9 @@ func applyDefaults(cfg *Config, goos string, md *toml.MetaData) {
 	if cfg.Maintenance.MetricsExport.MaxSnapshotAgeDays == nil {
 		cfg.Maintenance.MetricsExport.MaxSnapshotAgeDays = IntPtr(60)
 	}
+	if !isDefined(md, "backup", "expected_max_age") && cfg.Backup.ExpectedMaxAge.Duration == 0 {
+		cfg.Backup.ExpectedMaxAge.Duration = defaultBackupExpectedAge
+	}
 
 	for name, m := range cfg.Mirrors {
 		if m.Type == "rclone" {
@@ -974,6 +1030,9 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if c.Backup.ExpectedMaxAge.Duration < 0 {
+		errs = append(errs, errors.New("backup.expected_max_age must not be negative"))
+	}
 	errs = append(errs, checkChown("backup.post_chown", c.Backup.PostChown)...)
 
 	profileNames := make([]string, 0, len(c.Backup.Profiles))
@@ -988,6 +1047,9 @@ func (c *Config) Validate() error {
 		}
 		if len(appendUniqueTargets(nil, prof.Targets)) == 0 {
 			errs = append(errs, fmt.Errorf("backup profile %q requires at least one target", name))
+		}
+		if prof.ExpectedMaxAge.Duration < 0 {
+			errs = append(errs, fmt.Errorf("backup.profiles.%s.expected_max_age must not be negative", name))
 		}
 		errs = append(errs, checkChown(fmt.Sprintf("backup.profiles.%s.post_chown", name), prof.PostChown)...)
 	}
@@ -1219,6 +1281,7 @@ func (c *Config) ResolveBackup(profileName string) (EffectiveBackup, error) {
 			ExcludeFiles:           append([]string(nil), c.Backup.ExcludeFiles...),
 			HostOverride:           c.Backup.HostOverride,
 			Tags:                   append([]string(nil), c.Backup.Tags...),
+			ExpectedMaxAge:         effectiveBackupExpectedMaxAge(c.Backup.ExpectedMaxAge.Duration, 0),
 			RunHooks:               true,
 			PostChown:              c.Backup.PostChown,
 		}, nil
@@ -1243,9 +1306,20 @@ func (c *Config) ResolveBackup(profileName string) (EffectiveBackup, error) {
 		ExcludeFiles:           append([]string(nil), prof.ExcludeFiles...),
 		HostOverride:           prof.HostOverride,
 		Tags:                   append([]string(nil), prof.Tags...),
+		ExpectedMaxAge:         effectiveBackupExpectedMaxAge(c.Backup.ExpectedMaxAge.Duration, prof.ExpectedMaxAge.Duration),
 		RunHooks:               prof.RunHooks,
 		PostChown:              prof.PostChown,
 	}, nil
+}
+
+func effectiveBackupExpectedMaxAge(base, override time.Duration) time.Duration {
+	if override > 0 {
+		return override
+	}
+	if base > 0 {
+		return base
+	}
+	return defaultBackupExpectedAge
 }
 
 // SecretFiles returns configured secret file paths in deterministic, deduplicated order.

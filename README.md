@@ -318,6 +318,7 @@ All metrics include `job="restic-ops"` and `host="<hostname>"` (for `restic_last
 | `restic_duration_seconds` | `job`, `host`, `operation` | Elapsed seconds for the operation. |
 | `restic_status` | `job`, `host`, `operation` | Exit code (`0` for success, `6` for lock timeout, other non-zero for error). |
 | `restic_last_success_timestamp` | `job`, `host`, `operation` | Unix epoch seconds when the operation last exited `0`. |
+| `restic_expected_max_age_seconds` | `job`, `host`, `operation` | Configured maximum expected age in seconds before an operation is considered overdue (`backup.expected_max_age`, default `26h`). |
 | `restic_version_info` | `job`, `host`, `operation`, `version` | Always `1`, recording the active `restic` version string. |
 | `restic_ops_version_info` | `job`, `host`, `operation`, `version` | Always `1`, recording the active `restic-ops` version string. |
 | `restic_self_update_status` | `job`, `host`, `operation` | Exit code from `restic self-update`. |

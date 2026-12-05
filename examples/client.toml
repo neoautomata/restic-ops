@@ -53,6 +53,8 @@ flush_interval = "2s"
 one_file_system = true
 # Skip directories that contain a CACHEDIR.TAG file.
 exclude_caches = true
+# Maximum expected backup age before dashboards flag this host as overdue (e.g. "26h" for servers, "7d" for laptops).
+expected_max_age = "26h"
 targets = [
   "/etc",
   "/home",

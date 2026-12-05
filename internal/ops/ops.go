@@ -378,6 +378,17 @@ func (s *Service) Backup(ctx context.Context, profileName string) (int, error) {
 		if err := ctx.Err(); err != nil {
 			return 1, err
 		}
+		if eff.ExpectedMaxAge > 0 {
+			s.pushMetricBestEffort("restic_expected_max_age_seconds", eff.ExpectedMaxAge.Seconds(), map[string]string{
+				"operation": eff.Operation,
+			}, stderr)
+			if override := strings.TrimSpace(eff.HostOverride); override != "" && override != s.cfg.Runtime.Hostname {
+				s.pushMetricBestEffort("restic_expected_max_age_seconds", eff.ExpectedMaxAge.Seconds(), map[string]string{
+					"host":      override,
+					"operation": eff.Operation,
+				}, stderr)
+			}
+		}
 		if err := s.ensureManagedRestic(ctx, eff.Operation, stdout, stderr); err != nil {
 			return 1, err
 		}
@@ -632,6 +643,10 @@ func (s *Service) Check(ctx context.Context, subsetNum, subsetCount int, extraAr
 	operation := fmt.Sprintf("check_%d_of_%d", subsetNum, subsetCount)
 	extra := []lockSpec{{name: repoMaintenanceLock, exclusive: false}}
 	return s.runWrappedWithLocks(ctx, operation, extra, true, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+		checkMaxAge := time.Duration(subsetCount)*24*time.Hour + 2*time.Hour
+		s.pushMetricBestEffort("restic_expected_max_age_seconds", checkMaxAge.Seconds(), map[string]string{
+			"operation": operation,
+		}, stderr)
 		if err := s.ensureManagedRestic(ctx, operation, stdout, stderr); err != nil {
 			return 1, err
 		}

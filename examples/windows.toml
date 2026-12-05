@@ -58,6 +58,8 @@ use_vss = true
 exclude_caches = true
 # Match exclude patterns without case sensitivity on Windows (--iexclude).
 exclude_case_insensitive = true
+# Maximum expected backup age before dashboards flag this host as overdue (e.g. "26h" for servers, "7d" for laptops).
+expected_max_age = "7d"
 targets = [
   'C:\Users',
   'C:\restic\config.toml',

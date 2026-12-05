@@ -3116,6 +3116,9 @@ func TestObservabilityMetrics(t *testing.T) {
 		if dur := metrics.findOp("restic_duration_seconds", "backup"); len(dur) != 1 || dur[0].value != 42 {
 			t.Fatalf("unexpected restic_duration_seconds: %+v", dur)
 		}
+		if maxAge := metrics.findOp("restic_expected_max_age_seconds", "backup"); len(maxAge) != 1 || maxAge[0].value != (26*time.Hour).Seconds() {
+			t.Fatalf("unexpected restic_expected_max_age_seconds: %+v", maxAge)
+		}
 		if okTS := metrics.findOp("restic_last_success_timestamp", "backup"); len(okTS) != 1 || okTS[0].value != float64(baseTime.Add(42*time.Second).Unix()) {
 			t.Fatalf("unexpected restic_last_success_timestamp: %+v", okTS)
 		}

@@ -30,7 +30,7 @@ import (
 
 const resticMinUnlockAge = 30 * time.Minute
 
-var version = "2026.12.05_0"
+var version = "2026.12.05_1"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))

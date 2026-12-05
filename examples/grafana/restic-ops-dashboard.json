@@ -102,7 +102,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "count(last_over_time(restic_status{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}[30d]) != 0) or vector(0)",
+          "expr": "count(last_over_time(restic_status{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}[90d]) != 0) or vector(0)",
           "instant": true,
           "legendFormat": "Failing",
           "refId": "A"
@@ -141,7 +141,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "count(last_over_time(restic_start{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}[30d]) > last_over_time(restic_end{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}[30d])) or vector(0)",
+          "expr": "count(last_over_time(restic_start{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}[90d]) > last_over_time(restic_end{job=\"restic-ops\", host=~\"$host\", operation=~\"$operation\"}[90d])) or vector(0)",
           "instant": true,
           "legendFormat": "In Progress / Hung",
           "refId": "A"
@@ -180,13 +180,13 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "count((time() - last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[30d])) > 93600) or vector(0)",
+          "expr": "count((time() - last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[90d])) > on(host) group_left() (max by (host) (last_over_time(restic_expected_max_age_seconds{job=\"restic-ops\", operation=~\"backup(-.*)?\"}[90d])) or (last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[90d]) * 0 + 93600))) or vector(0)",
           "instant": true,
-          "legendFormat": "Stale Hosts",
+          "legendFormat": "Overdue Hosts",
           "refId": "A"
         }
       ],
-      "title": "Stale Backup Hosts (>26h)",
+      "title": "Overdue Backup Hosts",
       "type": "stat"
     },
     {
@@ -326,8 +326,16 @@
         "overrides": [
           {
             "matcher": { "id": "byName", "options": "Snapshot Age" },
+            "properties": [{ "id": "unit", "value": "s" }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Expected Max Age" },
+            "properties": [{ "id": "unit", "value": "s" }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Age Ratio" },
             "properties": [
-              { "id": "unit", "value": "s" },
+              { "id": "unit", "value": "percentunit" },
               { "id": "custom.cellOptions", "value": { "type": "color-background" } },
               {
                 "id": "thresholds",
@@ -335,8 +343,8 @@
                   "mode": "absolute",
                   "steps": [
                     { "color": "green", "value": null },
-                    { "color": "yellow", "value": 93600 },
-                    { "color": "red", "value": 172800 }
+                    { "color": "yellow", "value": 1 },
+                    { "color": "red", "value": 2 }
                   ]
                 }
               }
@@ -358,13 +366,13 @@
         "cellHeight": "sm",
         "footer": { "countRows": false, "fields": "", "reducer": ["sum"], "show": false },
         "showHeader": true,
-        "sortBy": [{ "desc": true, "displayName": "Snapshot Age" }]
+        "sortBy": [{ "desc": true, "displayName": "Age Ratio" }]
       },
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "time() - last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[30d])",
+          "expr": "time() - last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[90d])",
           "format": "table",
           "instant": true,
           "refId": "A"
@@ -372,7 +380,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[30d]) * 1000",
+          "expr": "max by (host) (last_over_time(restic_expected_max_age_seconds{job=\"restic-ops\", host=~\"$host\", operation=~\"backup(-.*)?\"}[90d])) or (last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[90d]) * 0 + 93600)",
           "format": "table",
           "instant": true,
           "refId": "B"
@@ -380,10 +388,26 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "last_over_time(restic_snapshot_count{job=\"restic-ops\", host=~\"$host\"}[30d])",
+          "expr": "(time() - last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[90d])) / on(host) group_left() (max by (host) (last_over_time(restic_expected_max_age_seconds{job=\"restic-ops\", host=~\"$host\", operation=~\"backup(-.*)?\"}[90d])) or (last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[90d]) * 0 + 93600))",
           "format": "table",
           "instant": true,
           "refId": "C"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
+          "editorMode": "code",
+          "expr": "last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[90d]) * 1000",
+          "format": "table",
+          "instant": true,
+          "refId": "D"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
+          "editorMode": "code",
+          "expr": "last_over_time(restic_snapshot_count{job=\"restic-ops\", host=~\"$host\"}[90d])",
+          "format": "table",
+          "instant": true,
+          "refId": "E"
         }
       ],
       "title": "Repository Snapshot Age by Host",
@@ -395,8 +419,10 @@
             "excludeByName": { "Time": true, "__name__": true, "job": true, "operation": true },
             "renameByName": {
               "Value #A": "Snapshot Age",
-              "Value #B": "Last Snapshot",
-              "Value #C": "Snapshots",
+              "Value #B": "Expected Max Age",
+              "Value #C": "Age Ratio",
+              "Value #D": "Last Snapshot",
+              "Value #E": "Snapshots",
               "host": "Host"
             }
           }
@@ -416,8 +442,16 @@
         "overrides": [
           {
             "matcher": { "id": "byName", "options": "Age Since Success" },
+            "properties": [{ "id": "unit", "value": "s" }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Expected Max Age" },
+            "properties": [{ "id": "unit", "value": "s" }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Age Ratio" },
             "properties": [
-              { "id": "unit", "value": "s" },
+              { "id": "unit", "value": "percentunit" },
               { "id": "custom.cellOptions", "value": { "type": "color-background" } },
               {
                 "id": "thresholds",
@@ -425,8 +459,8 @@
                   "mode": "absolute",
                   "steps": [
                     { "color": "green", "value": null },
-                    { "color": "yellow", "value": 93600 },
-                    { "color": "red", "value": 172800 }
+                    { "color": "yellow", "value": 1 },
+                    { "color": "red", "value": 2 }
                   ]
                 }
               }
@@ -460,13 +494,13 @@
         "cellHeight": "sm",
         "footer": { "countRows": false, "fields": "", "reducer": ["sum"], "show": false },
         "showHeader": true,
-        "sortBy": [{ "desc": true, "displayName": "Age Since Success" }]
+        "sortBy": [{ "desc": true, "displayName": "Age Ratio" }]
       },
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "time() - last_over_time(restic_last_success_timestamp{job=\"restic-ops\", host=~\"$host\", operation=~\"backup(-.*)?\"}[30d])",
+          "expr": "time() - last_over_time(restic_last_success_timestamp{job=\"restic-ops\", host=~\"$host\", operation=~\"backup(-.*)?\"}[90d])",
           "format": "table",
           "instant": true,
           "refId": "A"
@@ -474,7 +508,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "last_over_time(restic_last_success_timestamp{job=\"restic-ops\", host=~\"$host\", operation=~\"backup(-.*)?\"}[30d]) * 1000",
+          "expr": "last_over_time(restic_expected_max_age_seconds{job=\"restic-ops\", host=~\"$host\", operation=~\"backup(-.*)?\"}[90d]) or (last_over_time(restic_last_success_timestamp{job=\"restic-ops\", host=~\"$host\", operation=~\"backup(-.*)?\"}[90d]) * 0 + 93600)",
           "format": "table",
           "instant": true,
           "refId": "B"
@@ -482,10 +516,26 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "last_over_time(restic_status{job=\"restic-ops\", host=~\"$host\", operation=~\"backup(-.*)?\"}[30d])",
+          "expr": "(time() - last_over_time(restic_last_success_timestamp{job=\"restic-ops\", host=~\"$host\", operation=~\"backup(-.*)?\"}[90d])) / (last_over_time(restic_expected_max_age_seconds{job=\"restic-ops\", host=~\"$host\", operation=~\"backup(-.*)?\"}[90d]) or (last_over_time(restic_last_success_timestamp{job=\"restic-ops\", host=~\"$host\", operation=~\"backup(-.*)?\"}[90d]) * 0 + 93600))",
           "format": "table",
           "instant": true,
           "refId": "C"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
+          "editorMode": "code",
+          "expr": "last_over_time(restic_last_success_timestamp{job=\"restic-ops\", host=~\"$host\", operation=~\"backup(-.*)?\"}[90d]) * 1000",
+          "format": "table",
+          "instant": true,
+          "refId": "D"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
+          "editorMode": "code",
+          "expr": "last_over_time(restic_status{job=\"restic-ops\", host=~\"$host\", operation=~\"backup(-.*)?\"}[90d])",
+          "format": "table",
+          "instant": true,
+          "refId": "E"
         }
       ],
       "title": "Backup Age by Host and Profile",
@@ -497,8 +547,10 @@
             "excludeByName": { "Time": true, "__name__": true, "job": true },
             "renameByName": {
               "Value #A": "Age Since Success",
-              "Value #B": "Last Success",
-              "Value #C": "Last Status",
+              "Value #B": "Expected Max Age",
+              "Value #C": "Age Ratio",
+              "Value #D": "Last Success",
+              "Value #E": "Last Status",
               "host": "Host",
               "operation": "Profile / Operation"
             }
@@ -1140,7 +1192,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "label_replace(max by (host, version) (last_over_time(restic_ops_version_info{job=\"restic-ops\", host=~\"$host\"}[30d])), \"component\", \"restic-ops\", \"host\", \".*\")",
+          "expr": "label_replace(max by (host, version) (last_over_time(restic_ops_version_info{job=\"restic-ops\", host=~\"$host\"}[90d])), \"component\", \"restic-ops\", \"host\", \".*\")",
           "format": "table",
           "instant": true,
           "refId": "A"
@@ -1148,7 +1200,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "label_replace(max by (host, version) (last_over_time(restic_version_info{job=\"restic-ops\", host=~\"$host\"}[30d])), \"component\", \"restic\", \"host\", \".*\")",
+          "expr": "label_replace(max by (host, version) (last_over_time(restic_version_info{job=\"restic-ops\", host=~\"$host\"}[90d])), \"component\", \"restic\", \"host\", \".*\")",
           "format": "table",
           "instant": true,
           "refId": "B"
