@@ -30,7 +30,7 @@ import (
 
 const resticMinUnlockAge = 30 * time.Minute
 
-var version = "2026.12.05_1"
+var version = "2026.12.05_2"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
@@ -196,7 +196,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runInitConfig(subArgs, stdout, stderr)
 
 	case "validate":
-		if _, code, ok := parseSubcommandFlags("validate", "Usage: restic-ops validate", subArgs, nil, false, stderr); !ok {
+		suggestFlag := &onceBoolFlag{name: "suggest"}
+		if _, code, ok := parseSubcommandFlags("validate", "Usage: restic-ops validate [--suggest]", subArgs, func(fs *flag.FlagSet) {
+			fs.Var(suggestFlag, "suggest", "Suggest missing config keys, detected directories, and hook improvements")
+		}, false, stderr); !ok {
 			return code
 		}
 		cfg, err := config.Load(configPath)
@@ -204,7 +207,14 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			writeErrf(stderr, "ERROR: %v\n", err)
 			return 1
 		}
-		return runValidate(cfg, stdout, stderr)
+		code := runValidate(cfg, stdout, stderr)
+		if code == 0 && suggestFlag.value {
+			suggestions := detect.SuggestConfig(cfg, detect.Inspect(detect.DefaultProbe()))
+			if !writeStdout(stdout, stderr, detect.FormatSuggestions(suggestions)) {
+				return 1
+			}
+		}
+		return code
 
 	case "inspect":
 		return runInspectCommand(configPath, subArgs, stdout, stderr)
@@ -1192,8 +1202,8 @@ Subcommands:
       Run interactive restic commands with configured credentials
   inspect [--profile <name>] [--json] [--has-target <path>] [--has-hook <name>] [--has-dropin <file>]
       List or check installed targets, hooks, and conf.d drop-ins
-  validate
-      Validate configuration, secret files, CA certificates, exclude files, and binaries
+  validate [--suggest]
+      Validate configuration, secret files, CA certificates, exclude files, and binaries (and optionally suggest improvements)
   init-config [--template <name>] [--detect] [--config-dir <dir>] [--output <path>]
       Print or write an embedded starter config.toml
   help

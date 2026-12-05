@@ -95,6 +95,12 @@ type Config struct {
 	Maintenance MaintenanceConfig       `toml:"maintenance"`
 	Mirrors     map[string]MirrorConfig `toml:"mirrors"`
 	DropIns     []LoadedDropIn          `toml:"-"`
+	meta        *toml.MetaData          `toml:"-"`
+}
+
+// HasDefinedKey reports whether key was explicitly set in config.toml.
+func (c *Config) HasDefinedKey(key ...string) bool {
+	return c != nil && isDefined(c.meta, key...)
 }
 
 // ToolsConfig defines managed binary downloads and updates for restic, rclone, and mc.
@@ -452,6 +458,7 @@ func Parse(data []byte, goos string) (*Config, error) {
 		return nil, fmt.Errorf("unknown config keys: %s", strings.Join(keys, ", "))
 	}
 
+	cfg.meta = &md
 	applyDefaults(&cfg, goos, &md)
 	if err := cfg.Validate(); err != nil {
 		return nil, err
