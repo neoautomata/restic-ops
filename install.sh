@@ -101,6 +101,8 @@ reject_symlink_ancestors() {
 
   local cur=""
   local seg
+  # Scope IFS to this function so read splits the path on "/" without changing caller state.
+  # nosemgrep: bash.lang.security.ifs-tampering.ifs-tampering
   local IFS="/"
   local -a parts=()
   read -r -a parts <<< "${parent#/}"

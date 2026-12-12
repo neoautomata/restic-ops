@@ -29,12 +29,12 @@ func resolveTargetCandidates(raw string) (candidates []string, empty bool, issue
 		return nil, true, "target path is empty", nil
 	}
 
-	if _, statErr := os.Lstat(raw); statErr == nil {
-		return []string{raw}, false, "", nil
+	if literal, ok := lookupLiteralTarget(raw); ok {
+		return []string{literal}, false, "", nil
 	}
 	if trimmed != raw {
-		if _, statErr := os.Lstat(trimmed); statErr == nil {
-			return []string{trimmed}, false, "", nil
+		if literal, ok := lookupLiteralTarget(trimmed); ok {
+			return []string{literal}, false, "", nil
 		}
 	}
 
@@ -51,6 +51,28 @@ func resolveTargetCandidates(raw string) (candidates []string, empty bool, issue
 	}
 
 	return []string{trimmed}, false, "", nil
+}
+
+func lookupLiteralTarget(p string) (string, bool) {
+	if _, err := os.Lstat(p); err == nil {
+		return p, true
+	}
+	stripped := stripTrailingPathSeps(p)
+	if stripped != p {
+		if _, err := os.Lstat(stripped); err == nil {
+			return stripped, true
+		}
+	}
+	return "", false
+}
+
+func stripTrailingPathSeps(p string) string {
+	vol := filepath.VolumeName(p)
+	rest := p[len(vol):]
+	for len(rest) > 1 && os.IsPathSeparator(rest[len(rest)-1]) {
+		rest = rest[:len(rest)-1]
+	}
+	return vol + rest
 }
 
 // InspectTargets expands globs and checks that each target exists, is readable, and has a valid type.

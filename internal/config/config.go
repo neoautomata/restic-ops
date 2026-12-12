@@ -1037,8 +1037,8 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	if c.Backup.ExpectedMaxAge.Duration < 0 {
-		errs = append(errs, errors.New("backup.expected_max_age must not be negative"))
+	if c.Backup.ExpectedMaxAge.Duration <= 0 {
+		errs = append(errs, errors.New("backup.expected_max_age must be positive"))
 	}
 	errs = append(errs, checkChown("backup.post_chown", c.Backup.PostChown)...)
 
@@ -1055,8 +1055,8 @@ func (c *Config) Validate() error {
 		if len(appendUniqueTargets(nil, prof.Targets)) == 0 {
 			errs = append(errs, fmt.Errorf("backup profile %q requires at least one target", name))
 		}
-		if prof.ExpectedMaxAge.Duration < 0 {
-			errs = append(errs, fmt.Errorf("backup.profiles.%s.expected_max_age must not be negative", name))
+		if prof.ExpectedMaxAge.Duration < 0 || (prof.ExpectedMaxAge.Duration == 0 && isDefined(c.meta, "backup", "profiles", name, "expected_max_age")) {
+			errs = append(errs, fmt.Errorf("backup.profiles.%s.expected_max_age must be positive", name))
 		}
 		errs = append(errs, checkChown(fmt.Sprintf("backup.profiles.%s.post_chown", name), prof.PostChown)...)
 	}

@@ -51,6 +51,7 @@ func TestInspectTargetsNonRegularFiles(t *testing.T) {
 
 func TestInspectTargetsUnreadableDir(t *testing.T) {
 	if os.Geteuid() == 0 {
+		// Skip as root because root bypasses chmod 0000 read restrictions.
 		t.Skip("root ignores chmod 0000 read checks")
 	}
 	dir := t.TempDir()
@@ -77,6 +78,7 @@ func TestInspectTargetsUnreadableDir(t *testing.T) {
 
 func TestInspectTargetsUnreadableFile(t *testing.T) {
 	if os.Geteuid() == 0 {
+		// Skip as root because root bypasses chmod 0000 read restrictions.
 		t.Skip("root ignores chmod 0000 read checks")
 	}
 	dir := t.TempDir()
@@ -126,6 +128,7 @@ func TestInspectTargetsUnreadableFile(t *testing.T) {
 
 func TestInspectTargetsGlobWithBrokenSymlinkAndUnreadableDir(t *testing.T) {
 	if os.Geteuid() == 0 {
+		// Skip as root because root bypasses chmod 0000 read restrictions.
 		t.Skip("root ignores chmod 0000 read checks")
 	}
 	dir := t.TempDir()
@@ -182,5 +185,21 @@ func TestInspectTargetsSymlinkLoop(t *testing.T) {
 	}
 	if len(issues) != 1 || !strings.HasPrefix(issues[0].Reason, "cannot access:") {
 		t.Fatalf("expected cannot access issue for symlink loop, got %+v", issues)
+	}
+}
+
+func TestInspectTargetsBrokenSymlinkWithGlobMetaAndTrailingSlash(t *testing.T) {
+	dir := t.TempDir()
+	brokenLink := filepath.Join(dir, "[broken]_link")
+	if err := os.Symlink(filepath.Join(dir, "missing_target"), brokenLink); err != nil {
+		t.Fatal(err)
+	}
+
+	valid, issues := InspectTargets([]string{brokenLink + "/"})
+	if len(valid) != 0 {
+		t.Fatalf("expected no valid targets for broken symlink with trailing slash, got %v", valid)
+	}
+	if len(issues) != 1 || issues[0].Target != brokenLink || issues[0].Reason != "does not exist" {
+		t.Fatalf("expected does not exist issue for %q, got %+v", brokenLink, issues)
 	}
 }

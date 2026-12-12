@@ -18,8 +18,8 @@ import (
 
 const defaultDownloadTimeout = 2 * time.Minute
 
-// ErrUnsafePath reports that a managed tools directory, binary, or state file failed safety checks.
-var ErrUnsafePath = errors.New("managed tools path failed safety validation")
+// ErrUnsafePath reports that a managed tools directory, binary, or state file is not safe.
+var ErrUnsafePath = errors.New("managed tools path is not safe")
 
 func isSupportedTool(tool string) bool {
 	switch tool {
@@ -347,13 +347,7 @@ func (m *Manager) downloadVerifyAndInstall(ctx context.Context, spec releaseSpec
 	if err != nil {
 		return "", fmt.Errorf("parse %s download URL: %w", spec.Tool, err)
 	}
-	hostSet := make(map[string]bool, len(spec.AllowedHosts)+len(m.ExtraAllowedHosts))
-	for _, h := range spec.AllowedHosts {
-		hostSet[strings.ToLower(h)] = true
-	}
-	for _, h := range m.ExtraAllowedHosts {
-		hostSet[strings.ToLower(h)] = true
-	}
+	hostSet := m.allowedHostSet(spec.AllowedHosts)
 	if err := validateDownloadURL(u, hostSet); err != nil {
 		return "", err
 	}
@@ -394,6 +388,10 @@ func (m *Manager) downloadVerifyAndInstall(ctx context.Context, spec releaseSpec
 		return "", fmt.Errorf("download %s payload: %w", spec.Tool, err)
 	}
 	if spec.Format == formatRaw {
+		if err := dlFile.Chmod(0o755); err != nil {
+			_ = dlFile.Close() // Ignore close error after chmod failure.
+			return "", fmt.Errorf("chmod %s download file: %w", spec.Tool, err)
+		}
 		if err := dlFile.Sync(); err != nil {
 			_ = dlFile.Close() // Ignore close error after sync failure.
 			return "", fmt.Errorf("sync %s download file: %w", spec.Tool, err)
@@ -454,6 +452,10 @@ func (m *Manager) downloadVerifyAndInstall(ctx context.Context, spec releaseSpec
 		return "", fmt.Errorf("unsupported archive format %q for %s", spec.Format, spec.Tool)
 	}
 
+	if err := binTmp.Chmod(0o755); err != nil {
+		_ = binTmp.Close() // Ignore close error after chmod failure.
+		return "", fmt.Errorf("chmod %s binary: %w", spec.Tool, err)
+	}
 	if err := binTmp.Sync(); err != nil {
 		_ = binTmp.Close() // Ignore close error after sync failure.
 		return "", fmt.Errorf("sync %s binary: %w", spec.Tool, err)
@@ -469,9 +471,6 @@ func (m *Manager) downloadVerifyAndInstall(ctx context.Context, spec releaseSpec
 }
 
 func finalizeTempBinary(tmpPath, destPath string) error {
-	if err := os.Chmod(tmpPath, 0o755); err != nil {
-		return err
-	}
 	if _, err := checkSafeBinaryDest(destPath); err != nil {
 		return err
 	}

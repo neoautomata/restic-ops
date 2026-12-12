@@ -40,7 +40,7 @@ excludes = ["/var/mail/**"]
 			"tools.managed",
 			"telemetry.metrics",
 			`Non-empty directory "/opt"`,
-			"hooks.proxmox",
+			"This host runs Proxmox VE, but hooks.proxmox is disabled.",
 			"repository.insecure_tls",
 		} {
 			if !strings.Contains(formatted, want) {
@@ -125,7 +125,7 @@ expected_max_age = "7d"
 			t.Fatalf("Parse failed: %v", err)
 		}
 		formatted := FormatSuggestions(SuggestConfig(cfg, Result{GOOS: "linux", Template: "client"}))
-		if !strings.Contains(formatted, "repository.auto_update is ignored when tools.managed is true") {
+		if !strings.Contains(formatted, "restic-ops ignores repository.auto_update when tools.managed is true") {
 			t.Fatalf("expected auto_update hygiene suggestion, got:\n%s", formatted)
 		}
 	})

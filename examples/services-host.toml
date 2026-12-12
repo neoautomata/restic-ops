@@ -50,6 +50,7 @@ flush_interval = "2s"
 [backup]
 one_file_system = true
 exclude_caches = true
+expected_max_age = "26h"
 targets = [
   "/etc",
   "/home",

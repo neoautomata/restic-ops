@@ -36,7 +36,7 @@ func (s *Service) ensureManagedTools(
 	autoUpdate bool,
 	forceUpdate bool,
 	stdout, stderr io.Writer,
-) error {
+) (retErr error) {
 	if s.tools == nil || len(names) == 0 {
 		return nil
 	}
@@ -59,6 +59,7 @@ func (s *Service) ensureManagedTools(
 	defer func() {
 		if rErr := release(); rErr != nil {
 			writeLogLine(stderr, "ERROR: release tools lock failed: %v\n", rErr)
+			retErr = errors.Join(retErr, fmt.Errorf("release tools lock: %w", rErr))
 		}
 	}()
 

@@ -40,39 +40,17 @@ func (m *Manager) runOPNsensePre(ctx context.Context, cfg config.OPNsenseHookCon
 		return fmt.Errorf("read OPNsense secret: %w", err)
 	}
 
-	baseClient, err := m.httpFactory(cfg.CACertFile, cfg.InsecureTLS, cfg.Timeout.Duration)
+	httpClient, err := m.newHookHTTPClient("OPNsense", cfg.CACertFile, cfg.InsecureTLS, cfg.Timeout)
 	if err != nil {
 		return fmt.Errorf("create OPNsense HTTP client: %w", err)
 	}
-	httpClient := noRedirectHTTPClient(baseClient, "OPNsense")
+	defer httpClient.CloseIdleConnections()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return fmt.Errorf("create OPNsense request: %w", err)
-	}
-	req.SetBasicAuth(key, secret)
-
-	resp, err := httpClient.Do(req)
+	body, err := doHTTPRequestWithClient(ctx, httpClient, http.MethodGet, targetURL, maxOPNsenseBytes, func(req *http.Request) {
+		req.SetBasicAuth(key, secret)
+	})
 	if err != nil {
 		return fmt.Errorf("download OPNsense config: %w", err)
-	}
-	defer func() {
-		// Ignore close error because the function already read or failed on the response body.
-		_ = resp.Body.Close()
-	}()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// Error body reading is best-effort for diagnostic context.
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
-		return fmt.Errorf("OPNsense API returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOPNsenseBytes+1))
-	if err != nil {
-		return fmt.Errorf("read OPNsense config: %w", err)
-	}
-	if int64(len(body)) > maxOPNsenseBytes {
-		return fmt.Errorf("OPNsense config exceeds %d bytes", maxOPNsenseBytes)
 	}
 	if err := validateXMLDocument(body); err != nil {
 		return err

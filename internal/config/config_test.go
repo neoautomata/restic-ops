@@ -2520,21 +2520,31 @@ expected_max_age = "1d12h"
 		}
 	})
 
-	t.Run("rejects invalid or negative expected_max_age", func(t *testing.T) {
+	t.Run("rejects invalid zero or negative expected_max_age", func(t *testing.T) {
 		cases := []struct {
 			name    string
 			extra   string
 			wantErr string
 		}{
 			{
+				name:    "zero backup expected_max_age",
+				extra:   "[backup]\ntargets = [\"/etc\"]\nexpected_max_age = \"0s\"\n",
+				wantErr: "backup.expected_max_age must be positive",
+			},
+			{
+				name:    "zero profile expected_max_age",
+				extra:   "[backup]\ntargets = [\"/etc\"]\n[backup.profiles.nas]\ntargets = [\"/mnt/nas\"]\nexpected_max_age = \"0s\"\n",
+				wantErr: "backup.profiles.nas.expected_max_age must be positive",
+			},
+			{
 				name:    "negative backup expected_max_age",
 				extra:   "[backup]\ntargets = [\"/etc\"]\nexpected_max_age = \"-7d\"\n",
-				wantErr: "backup.expected_max_age must not be negative",
+				wantErr: "backup.expected_max_age must be positive",
 			},
 			{
 				name:    "negative profile expected_max_age",
 				extra:   "[backup]\ntargets = [\"/etc\"]\n[backup.profiles.nas]\ntargets = [\"/mnt/nas\"]\nexpected_max_age = \"-2h\"\n",
-				wantErr: "backup.profiles.nas.expected_max_age must not be negative",
+				wantErr: "backup.profiles.nas.expected_max_age must be positive",
 			},
 			{
 				name:    "missing day count before d",
@@ -2555,4 +2565,75 @@ expected_max_age = "1d12h"
 			})
 		}
 	})
+}
+
+func TestConfigHasDefinedKey(t *testing.T) {
+	raw := `
+[repository]
+uri = "local:/srv/repo"
+password_file = "/etc/restic/pass"
+
+[backup]
+targets = ["/etc"]
+expected_max_age = "48h"
+`
+	parsed, err := config.Parse([]byte(raw), "linux")
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+
+	var nilCfg *config.Config
+	emptyCfg := &config.Config{}
+
+	cases := []struct {
+		name string
+		cfg  *config.Config
+		key  []string
+		want bool
+	}{
+		{
+			name: "defined nested key",
+			cfg:  parsed,
+			key:  []string{"backup", "expected_max_age"},
+			want: true,
+		},
+		{
+			name: "defined repository key",
+			cfg:  parsed,
+			key:  []string{"repository", "uri"},
+			want: true,
+		},
+		{
+			name: "undefined key with default value",
+			cfg:  parsed,
+			key:  []string{"runtime", "lock_timeout"},
+			want: false,
+		},
+		{
+			name: "unknown key",
+			cfg:  parsed,
+			key:  []string{"backup", "nonexistent"},
+			want: false,
+		},
+		{
+			name: "empty config without metadata",
+			cfg:  emptyCfg,
+			key:  []string{"backup", "expected_max_age"},
+			want: false,
+		},
+		{
+			name: "nil config receiver",
+			cfg:  nilCfg,
+			key:  []string{"backup", "expected_max_age"},
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.cfg.HasDefinedKey(tc.key...); got != tc.want {
+				t.Fatalf("HasDefinedKey(%v) = %v, want %v", tc.key, got, tc.want)
+			}
+		})
+	}
 }

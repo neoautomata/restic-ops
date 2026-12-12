@@ -66,6 +66,7 @@ func (f *fakeSyncFile) Close() error {
 func writeExecutableScript(t *testing.T, dir, name, body string) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
+		// Skip on Windows because this helper writes a POSIX shell script.
 		t.Skip("POSIX shell script test is Unix-only")
 	}
 	p := filepath.Join(dir, name)
@@ -608,6 +609,7 @@ func TestWriteAndSyncFileCleanupAndErrorJoining(t *testing.T) {
 
 func TestCLIValidateChecksSecretsDropInCAHooksExcludesAndStaleWarning(t *testing.T) {
 	if runtime.GOOS == "windows" {
+		// Skip on Windows because this test checks Unix file modes and /bin/sh hooks.
 		t.Skip("Unix permissions and /bin/sh validate test")
 	}
 	dir := t.TempDir()
@@ -969,6 +971,7 @@ exclude_files = ["`+filepath.ToSlash(unreadableExclude)+`"]
 
 func TestCLIValidateRejectsFIFOExcludeFilePromptly(t *testing.T) {
 	if runtime.GOOS == "windows" {
+		// Skip on Windows because mkfifo creates Unix named pipes only.
 		t.Skip("FIFO exclude file test is Unix-only")
 	}
 
@@ -1204,6 +1207,7 @@ run_hooks = false
 
 func TestCLICheckFlagValidationAndDispatch(t *testing.T) {
 	if runtime.GOOS == "windows" {
+		// Skip on Windows because this test invokes a POSIX shell stub.
 		t.Skip("shell script CLI test is Unix-only")
 	}
 	dir := t.TempDir()
@@ -1290,6 +1294,7 @@ exit 0
 
 func TestCLIQuietSelfUpdate(t *testing.T) {
 	if runtime.GOOS == "windows" {
+		// Skip on Windows because this test invokes a POSIX shell stub.
 		t.Skip("shell script CLI test is Unix-only")
 	}
 	dir := t.TempDir()
@@ -1318,6 +1323,7 @@ exit 0
 
 func TestCLIResticPassthrough(t *testing.T) {
 	if runtime.GOOS == "windows" {
+		// Skip on Windows because this test invokes a POSIX shell stub.
 		t.Skip("shell script CLI test is Unix-only")
 	}
 	dir := t.TempDir()
@@ -1338,6 +1344,7 @@ exit 0
 
 func TestCLISubcommandDispatchEndToEnd(t *testing.T) {
 	if runtime.GOOS == "windows" {
+		// Skip on Windows because this test invokes POSIX shell stubs.
 		t.Skip("shell script CLI test is Unix-only")
 	}
 	dir := t.TempDir()
@@ -1616,6 +1623,7 @@ func TestFinishCoercionAndSignalExitCodes(t *testing.T) {
 
 func TestCLIQuietSuppressesVictoriaLogsErrors(t *testing.T) {
 	if runtime.GOOS == "windows" {
+		// Skip on Windows because this test invokes a POSIX shell stub.
 		t.Skip("shell script CLI test is Unix-only")
 	}
 
@@ -1794,6 +1802,7 @@ func TestCompiledBinaryCLI(t *testing.T) {
 
 func TestValidateWarnsWhenAutoUpdateUnsupported(t *testing.T) {
 	if runtime.GOOS == "windows" {
+		// Skip on Windows because this test invokes a POSIX shell stub.
 		t.Skip("POSIX shell stub required")
 	}
 
@@ -1957,6 +1966,7 @@ targets = ["`+filepath.ToSlash(dir)+`"]
 
 func TestValidateRejectsSymlinkManagedPathsAndToolsStatusTimestamps(t *testing.T) {
 	if runtime.GOOS == "windows" {
+		// Skip on Windows because symlink creation requires elevated privileges.
 		t.Skip("symlink test requires unix permissions")
 	}
 

@@ -13,6 +13,8 @@ import (
 )
 
 func runCommand(ctx context.Context, spec CommandSpec, waitDelay time.Duration) error {
+	// ExecRunner invokes binaries directly without a shell after callers validate inputs.
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 	cmd := exec.Command(spec.Name, spec.Args...)
 	applyCommandSpec(cmd, spec)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -46,6 +48,18 @@ func runCommand(ctx context.Context, spec CommandSpec, waitDelay time.Duration) 
 		return signalProcessGroup(cmd, pid, sig)
 	}
 
+	killGroup := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if reaped || pid <= 0 {
+			return
+		}
+		// Send SIGKILL to the process group without probing the leader because
+		// the leader may exit before grandchildren release I/O pipes.
+		// Ignore errors because all group members may exit before SIGKILL arrives.
+		_ = signalProcessGroup(cmd, pid, syscall.SIGKILL)
+	}
+
 	go func() {
 		defer close(watchDone)
 		select {
@@ -65,25 +79,25 @@ func runCommand(ctx context.Context, spec CommandSpec, waitDelay time.Duration) 
 			return
 		case <-timer.C:
 		}
-		// Send SIGKILL to the process group if cmd.Wait() does not finish within waitDelay.
-		// Ignore errors because the process group may exit before SIGKILL arrives.
-		_ = signalGroup(syscall.SIGKILL)
+		killGroup()
 	}()
 
+	waitStart := time.Now()
 	err := cmd.Wait()
+	waitElapsed := time.Since(waitStart)
 	mu.Lock()
 	reaped = true
 	mu.Unlock()
 	close(waitDone)
 	<-watchDone
 
-	if err == nil && canceled {
-		return ctx.Err()
-	}
-	if errors.Is(err, exec.ErrWaitDelay) && pid > 0 {
+	if pid > 0 && (canceled || errors.Is(err, exec.ErrWaitDelay) || (err != nil && waitElapsed >= waitDelay)) {
 		// Kill remaining children that kept I/O pipes open after the leader exited.
 		// Ignore errors because children may exit when pipes close.
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	}
+	if err == nil && canceled {
+		return ctx.Err()
 	}
 	return err
 }
@@ -93,7 +107,7 @@ func signalProcessGroup(cmd *exec.Cmd, pid int, sig syscall.Signal) error {
 	if err == nil || errors.Is(err, syscall.ESRCH) {
 		return err
 	}
-	// Fall back to signaling the leader directly if process-group signaling fails.
+	// Signal the leader directly if process-group signaling fails.
 	return cmd.Process.Signal(sig)
 }
 

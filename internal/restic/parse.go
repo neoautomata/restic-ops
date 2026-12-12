@@ -345,13 +345,10 @@ func (s BackupSummary) valid() bool {
 // ParseBackupSummary extracts backup file and byte statistics from restic backup stdout.
 // It supports both human-readable restic summary lines and restic --json summary records.
 func ParseBackupSummary(raw []byte) (BackupSummary, bool) {
-	var state BackupSummary
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	scanner.Buffer(make([]byte, 0, 8*1024), 1024*1024)
-	for scanner.Scan() {
-		parseBackupSummaryLine(scanner.Text(), &state)
-	}
-	return state, state.valid()
+	obs := NewBackupSummaryObserver(io.Discard)
+	// Ignore write error because io.Discard always succeeds.
+	_, _ = obs.Write(raw)
+	return obs.Summary()
 }
 
 const maxSummaryLineBytes = 8 * 1024
@@ -365,7 +362,7 @@ type BackupSummaryObserver struct {
 	state   BackupSummary
 }
 
-// NewBackupSummaryObserver wraps w so writes pass through unchanged while summary metrics are extracted.
+// NewBackupSummaryObserver wraps w so writes pass through unchanged while the observer extracts summary metrics.
 func NewBackupSummaryObserver(w io.Writer) *BackupSummaryObserver {
 	if w == nil {
 		w = io.Discard
@@ -458,7 +455,7 @@ func parseBackupSummaryLine(raw string, dst *BackupSummary) {
 		return
 	}
 
-	// Example: "Files:           3 new,     2 changed,   120 unmodified"
+	// Parse file count summary lines such as "Files: 3 new, 2 changed, 120 unmodified".
 	if rest, ok := strings.CutPrefix(line, "Files:"); ok {
 		parts := strings.Split(rest, ",")
 		var filesNew, filesChanged, filesUnmodified float64
@@ -493,8 +490,7 @@ func parseBackupSummaryLine(raw string, dst *BackupSummary) {
 		return
 	}
 
-	// Example: "Added to the repository: 1.234 MiB (512.000 KiB stored)"
-	// Older restic: "Added to the repo: 1.234 MiB"
+	// Parse repository byte summary lines from current and older restic releases.
 	for _, prefix := range []string{"Added to the repository:", "Added to the repo:"} {
 		if rest, ok := strings.CutPrefix(line, prefix); ok {
 			fields := strings.Fields(rest)
@@ -508,7 +504,7 @@ func parseBackupSummaryLine(raw string, dst *BackupSummary) {
 		}
 	}
 
-	// Example: "processed 125 files, 45.678 MiB in 0:02"
+	// Parse processed summary lines such as "processed 125 files, 45.678 MiB in 0:02".
 	if rest, ok := strings.CutPrefix(line, "processed "); ok {
 		beforeComma, afterComma, hasComma := strings.Cut(rest, ",")
 		if !hasComma {
@@ -516,7 +512,7 @@ func parseBackupSummaryLine(raw string, dst *BackupSummary) {
 		}
 		leftFields := strings.Fields(beforeComma)
 		if len(leftFields) == 2 && (leftFields[1] == "files" || leftFields[1] == "file") {
-			if filesTotal, err := strconv.ParseFloat(leftFields[0], 64); err == nil && filesTotal >= 0 && !dst.hasFiles {
+			if filesTotal, err := strconv.ParseFloat(leftFields[0], 64); err == nil && filesTotal >= 0 && !math.IsNaN(filesTotal) && !math.IsInf(filesTotal, 0) && !dst.hasFiles {
 				dst.FilesTotal = filesTotal
 				dst.hasFiles = true
 			}

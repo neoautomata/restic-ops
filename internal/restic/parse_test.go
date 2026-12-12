@@ -590,6 +590,39 @@ processed 5 files, 10.000 KiB in 0:01
 			t.Fatalf("expected ok=false for unrelated output")
 		}
 	})
+
+	t.Run("skips lines larger than 1 MiB without losing subsequent summary", func(t *testing.T) {
+		hugeLine := strings.Repeat("x", 1024*1024+128) + "\n"
+		raw := hugeLine +
+			"Files: 1 new, 2 changed, 3 unmodified\n" +
+			"Added to the repository: 4.000 KiB (2.000 KiB stored)\n" +
+			"processed 6 files, 16.000 KiB in 0:01\n"
+		got, ok := ParseBackupSummary([]byte(raw))
+		if !ok {
+			t.Fatalf("expected valid summary after oversized line")
+		}
+		if got.FilesNew != 1 || got.FilesChanged != 2 || got.FilesTotal != 6 || got.BytesAdded != 4096 || got.BytesTotal != 16384 {
+			t.Fatalf("unexpected summary after oversized line: %+v", got)
+		}
+	})
+
+	t.Run("ignores non-finite file counts in processed line", func(t *testing.T) {
+		for _, line := range []string{
+			"processed +Inf files, 10 B in 0:01\n",
+			"processed NaN files, 10 B in 0:01\n",
+		} {
+			got, ok := ParseBackupSummary([]byte(line))
+			if !ok {
+				t.Fatalf("expected byte count to remain valid for %q", line)
+			}
+			if got.FilesTotal != 0 || got.hasFiles {
+				t.Fatalf("expected non-finite file count to be ignored for %q, got %+v", line, got)
+			}
+			if got.BytesTotal != 10 {
+				t.Fatalf("BytesTotal = %v, want 10 for %q", got.BytesTotal, line)
+			}
+		}
+	})
 }
 
 func TestBackupSummaryObserver(t *testing.T) {

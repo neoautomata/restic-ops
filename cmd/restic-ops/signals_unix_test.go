@@ -66,7 +66,7 @@ func waitForFile(t *testing.T, path string, timeout time.Duration) string {
 		if err == nil && len(bytes.TrimSpace(data)) > 0 {
 			return strings.TrimSpace(string(data))
 		}
-		time.Sleep(15 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for non-empty file %q", path)
 	return ""
@@ -94,7 +94,7 @@ func waitForLockHeld(t *testing.T, lockFile string, timeout time.Duration) {
 				t.Errorf("close lock file %q: %v", lockFile, cErr)
 			}
 		}
-		time.Sleep(15 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for child process to hold lock %q", lockFile)
 }
@@ -152,7 +152,7 @@ exec sleep 30
 			if err := syscall.Kill(childPID, 0); errors.Is(err, syscall.ESRCH) {
 				return
 			}
-			time.Sleep(20 * time.Millisecond)
+			time.Sleep(10 * time.Millisecond)
 		}
 		// Best-effort cleanup before failing the test because the child ignored SIGTERM.
 		_ = syscall.Kill(childPID, syscall.SIGKILL)

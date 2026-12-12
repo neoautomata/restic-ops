@@ -197,7 +197,7 @@ All other subcommands reject positional arguments with exit code `2`.
 | `forget` | Runs `restic forget` (with `--prune` by default) and optional synchronous `chown`. |
 | `check [--subset N/M \| --shards 1,3,5 [--count M] \| --count M] [-- extra restic args...]` | Runs sharded `restic check --read-data-subset`. Rejects positional arguments before `--`, `--count 0`, duplicate shards, and combining `--subset` with `--shards` or `--count` (exit `2`). When `subset_count` is `7`, `check` selects `<ISO weekday>/7` (Monday `1` through Sunday `7`). Otherwise, it selects `((UTC epoch day mod M) + 1)/M`. |
 | `mirror [--target <name>]` | Runs all enabled offsite mirrors in parallel, or runs one named enabled mirror. |
-| `export-metrics` | Exports `restic_last_snap` per active host and `restic_lock_count`. Skips hosts older than `max_snapshot_age_days` unless set to `0`. |
+| `export-metrics` | Exports `restic_last_snap` and `restic_snapshot_count` per active host, and `restic_lock_count` and `restic_oldest_lock_age_seconds` by lock type. Skips hosts older than `max_snapshot_age_days` unless set to `0`. |
 | `unlock-stale` | Evaluates repository locks against `exclusive_max_age` and `shared_max_age`, and runs `restic unlock` when stale locks exist. Exits `1` after unlocking when `exit_nonzero_on_unlock = true`. |
 | `self-update` | Runs `restic self-update`, or updates `restic` via `tools.Manager` when `tools.managed = true`. Exports `restic_self_update_status` and `restic_version_info`. |
 | `tools <status\|sync\|update> [--tool <name>] [--json]` | Inspects, installs, or updates managed `restic`, `rclone`, and `mc` binaries outside OS packages. `status` lists paths, versions, and cooldown timestamps without root access. `sync` installs missing tools and runs due cooldown updates. `update` forces an immediate upstream query. |
@@ -236,7 +236,7 @@ Starter configurations live in `examples/`:
 | `[tools]` | `managed` defaults to `false`, `auto_update` to `true`, `update_interval` to `"24h"`, `timeout` to `"2m"`, and `fail_on_error` to `false`. When `managed` is `true`, `restic-ops` stores `restic`, `rclone`, and `mc` in `dir` (`/var/lib/restic-ops/bin` on Unix, `C:\restic\bin` on Windows). It installs missing tools on first run and updates them on `update_interval` when `auto_update` is `true`. `restic-ops` updates managed `restic` exclusively via `tools.Manager` and suppresses `restic self-update`. It fails closed on symlinked `tools.dir`, binary, and `.state.json` paths. Interactive `restic` passthrough commands route first-run install logs to `stderr`. |
 | `[telemetry.metrics]` | Disabled by default. `timeout` defaults to `"10s"`. |
 | `[telemetry.logs]` | Disabled by default. `timeout` defaults to `"10s"`, `batch_size` to `50`, and `flush_interval` to `"2s"`. |
-| `[backup]` | `one_file_system` defaults to `true` on Unix and `false` on Windows. `init-config` writes all exclude rules explicitly into `config.toml`. |
+| `[backup]` | `one_file_system` defaults to `true` on Unix and `false` on Windows. `expected_max_age` defaults to `"26h"`. `restic-ops` rejects explicit `"0s"` or negative values on `[backup]` and `[backup.profiles.<name>]`. `init-config` writes all exclude rules explicitly into `config.toml`. |
 | `[hooks.*]` | `retention_days` defaults to `10` for SQLite and `30` for Proxmox and OPNsense. Set `retention_days = 0` explicitly to disable old dump pruning. `hooks.opnsense.backup_dir` defaults to `/var/local/opnsense` on Unix and `C:\restic\opnsense` on Windows. VictoriaMetrics and VictoriaLogs hooks support `ca_cert_file` and `insecure_tls` in direct HTTP mode and reject both in Podman mode. |
 | `[maintenance.forget]` | `prune` defaults to `true`. Time-based counts default to `6` hourly, `6` daily, `7` weekly, `15` monthly, and `24` yearly, with `keep_tags = ["indef"]`. Setting `keep_tags` alone keeps those time-based defaults. |
 | `[maintenance.check]` | `subset_count` defaults to `7`. |
@@ -318,7 +318,7 @@ All metrics include `job="restic-ops"` and `host="<hostname>"` (for `restic_last
 | `restic_duration_seconds` | `job`, `host`, `operation` | Elapsed seconds for the operation. |
 | `restic_status` | `job`, `host`, `operation` | Exit code (`0` for success, `6` for lock timeout, other non-zero for error). |
 | `restic_last_success_timestamp` | `job`, `host`, `operation` | Unix epoch seconds when the operation last exited `0`. |
-| `restic_expected_max_age_seconds` | `job`, `host`, `operation` | Configured maximum expected age in seconds before an operation is considered overdue (`backup.expected_max_age`, default `26h`). |
+| `restic_expected_max_age_seconds` | `job`, `host`, `operation` | Configured maximum expected age in seconds before dashboards mark an operation overdue (`backup.expected_max_age`, default `26h`). |
 | `restic_version_info` | `job`, `host`, `operation`, `version` | Always `1`, recording the active `restic` version string. |
 | `restic_ops_version_info` | `job`, `host`, `operation`, `version` | Always `1`, recording the active `restic-ops` version string. |
 | `restic_self_update_status` | `job`, `host`, `operation` | Exit code from `restic self-update`. |
@@ -335,7 +335,7 @@ All metrics include `job="restic-ops"` and `host="<hostname>"` (for `restic_last
 | `restic_oldest_lock_age_seconds` | `job`, `host`, `operation`, `type` | Age in seconds of the oldest active lock for each type (`0` when none). |
 | `restic_stale_locks_unlocked` | `job`, `host`, `operation` | Count of stale locks detected when unlocking. |
 
-An importable Grafana dashboard for VictoriaMetrics is included at `examples/grafana/restic-ops-dashboard.json`.
+Import the Grafana dashboard for VictoriaMetrics from `examples/grafana/restic-ops-dashboard.json`.
 
 When lock acquisition times out, `restic-ops` pushes `restic_status` with value `6` for that `operation` and exits `6`.
 It does not push `restic_start` or `restic_end`, and it does not truncate the running operation's local log file.

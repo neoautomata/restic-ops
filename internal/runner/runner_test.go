@@ -73,6 +73,7 @@ func TestMergeEnv(t *testing.T) {
 
 func TestExecRunnerBasicsAndEnvUnset(t *testing.T) {
 	if runtime.GOOS == "windows" {
+		// Skip on Windows because this test runs /bin/sh commands.
 		t.Skip("shell test is Unix-specific")
 	}
 	t.Setenv("RESTIC_AMBIENT_UNSET", "ambient-secret")
@@ -177,6 +178,7 @@ func assertProcessTerminated(t *testing.T, pid int) {
 
 func TestExecRunnerSignalCancellationAndWaitDelay(t *testing.T) {
 	if runtime.GOOS == "windows" {
+		// Skip on Windows because this test checks POSIX process-group signals.
 		t.Skip("POSIX signal test is Unix-specific")
 	}
 
@@ -326,6 +328,124 @@ func TestExecRunnerSignalCancellationAndWaitDelay(t *testing.T) {
 			if err != nil && code <= 0 {
 				t.Fatalf("iteration %d: got non-positive code=%d with err=%v", i, code, err)
 			}
+		}
+	})
+}
+
+func TestExecRunnerOrphanedGrandchildTermination(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// Skip on Windows because this test checks POSIX process-group signals.
+		t.Skip("POSIX signal test is Unix-specific")
+	}
+
+	t.Run("cancellation kills SIGTERM-ignoring grandchild after leader obeys SIGTERM", func(t *testing.T) {
+		r := ExecRunner{WaitDelay: 150 * time.Millisecond}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		out := newFirstLineWriter()
+		type runResult struct {
+			code int
+			err  error
+		}
+		done := make(chan runResult, 1)
+		start := time.Now()
+		go func() {
+			code, err := r.Run(ctx, CommandSpec{
+				Name:   "/bin/sh",
+				Args:   []string{"-c", `/bin/sh -c 'trap "" TERM; echo $$; exec sleep 30' & wait`},
+				Stdout: out,
+			})
+			done <- runResult{code: code, err: err}
+		}()
+
+		var grandchildPID int
+		select {
+		case line := <-out.lineCh:
+			var err error
+			grandchildPID, err = strconv.Atoi(line)
+			if err != nil || grandchildPID <= 0 {
+				cancel()
+				<-done
+				t.Fatalf("invalid grandchild PID %q: %v", line, err)
+			}
+		case <-time.After(2 * time.Second):
+			cancel()
+			<-done
+			t.Fatal("command did not emit grandchild PID before timeout")
+		}
+
+		proc, err := os.FindProcess(grandchildPID)
+		if err != nil {
+			cancel()
+			<-done
+			t.Fatalf("FindProcess(%d): %v", grandchildPID, err)
+		}
+		t.Cleanup(func() {
+			// Ignore kill error because the grandchild should already be dead.
+			_ = proc.Kill()
+		})
+		if sigErr := proc.Signal(syscall.Signal(0)); sigErr != nil {
+			cancel()
+			<-done
+			t.Fatalf("expected grandchild pid %d to be alive before cancel, got %v", grandchildPID, sigErr)
+		}
+
+		cancel()
+		var res runResult
+		select {
+		case res = <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("Run hung past WaitDelay when grandchild ignored SIGTERM")
+		}
+		elapsed := time.Since(start)
+		if res.err == nil {
+			t.Fatal("expected cancellation error")
+		}
+		wantCode := 128 + int(syscall.SIGTERM)
+		if res.code != wantCode {
+			t.Fatalf("got exit code %d, want %d (128+SIGTERM), err=%v", res.code, wantCode, res.err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("Run exceeded WaitDelay when grandchild ignored SIGTERM: %v", elapsed)
+		}
+		assertProcessTerminated(t, grandchildPID)
+	})
+
+	t.Run("non-zero leader exit kills grandchild holding stdout open", func(t *testing.T) {
+		r := ExecRunner{WaitDelay: 150 * time.Millisecond}
+		out := newFirstLineWriter()
+		start := time.Now()
+		code, err := r.Run(context.Background(), CommandSpec{
+			Name:   "/bin/sh",
+			Args:   []string{"-c", "sleep 30 & echo $!; exit 1"},
+			Stdout: out,
+		})
+		elapsed := time.Since(start)
+		if err == nil || code != 1 {
+			t.Fatalf("expected exit 1, got code=%d err=%v", code, err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("Run hung past WaitDelay after non-zero leader exit: %v", elapsed)
+		}
+
+		select {
+		case line := <-out.lineCh:
+			grandchildPID, pErr := strconv.Atoi(line)
+			if pErr != nil || grandchildPID <= 0 {
+				t.Fatalf("invalid grandchild PID %q: %v", line, pErr)
+			}
+			proc, fErr := os.FindProcess(grandchildPID)
+			if fErr != nil {
+				t.Fatalf("FindProcess(%d): %v", grandchildPID, fErr)
+			}
+			t.Cleanup(func() {
+				// Ignore kill error because the grandchild should already be dead.
+				_ = proc.Kill()
+			})
+			assertProcessTerminated(t, grandchildPID)
+		default:
+			t.Fatalf("missing grandchild PID in stdout %q", out.String())
 		}
 	})
 }
@@ -741,6 +861,7 @@ func TestStreamOutputsConcurrentWriteAndClose(t *testing.T) {
 
 func TestNewStreamOutputsRejectsSymlinkAndFIFOLogs(t *testing.T) {
 	if runtime.GOOS == "windows" {
+		// Skip on Windows because this test checks Unix O_NOFOLLOW and FIFO behavior.
 		t.Skip("O_NOFOLLOW and FIFO log tests are Unix-specific")
 	}
 

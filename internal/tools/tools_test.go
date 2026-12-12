@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -399,6 +400,7 @@ func TestManagerSecurityGuards(t *testing.T) {
 
 	t.Run("rejects symlink destination directory and binary", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
+			// Skip symlink test on Windows because unprivileged accounts cannot create symbolic links.
 			t.Skip("unix symlink test")
 		}
 		base := t.TempDir()
@@ -546,7 +548,7 @@ func TestStrictVersionAndURLValidation(t *testing.T) {
 		}
 	}
 
-	hosts := map[string]bool{"downloads.example.com": true}
+	hosts := map[string]struct{}{"downloads.example.com": {}}
 	urlCases := []struct {
 		raw     string
 		wantErr string
@@ -711,6 +713,7 @@ func TestStateRecoveryAndSymlinkFailClosed(t *testing.T) {
 
 	t.Run("symlink state file fails closed before any HTTP request", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
+			// Skip symlink test on Windows because unprivileged accounts cannot create symbolic links.
 			t.Skip("unix symlink test")
 		}
 		dir := t.TempDir()
@@ -740,6 +743,7 @@ func TestStateRecoveryAndSymlinkFailClosed(t *testing.T) {
 
 	t.Run("symlink tools dir fails NeedsWork and Ensure within cooldown", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
+			// Skip symlink test on Windows because unprivileged accounts cannot create symbolic links.
 			t.Skip("unix symlink test")
 		}
 		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
@@ -960,6 +964,206 @@ func TestHTTPErrorsAndRedirectGuards(t *testing.T) {
 		}
 		if _, err := mgr.Ensure(context.Background(), "mc", true, 0, true); err == nil || !strings.Contains(err.Error(), "must use https") {
 			t.Fatalf("expected HTTPS downgrade rejection, got %v", err)
+		}
+	})
+}
+
+func TestSecurityBoundaryCapsAndSpecialFiles(t *testing.T) {
+	t.Run("copyBounded enforces exact byte cap", func(t *testing.T) {
+		var out bytes.Buffer
+		n, err := copyBounded(&out, strings.NewReader("12345678"), 8)
+		if err != nil || n != 8 || out.String() != "12345678" {
+			t.Fatalf("copyBounded at exact cap got (%d, %v, %q), want (8, nil, 12345678)", n, err, out.String())
+		}
+		out.Reset()
+		if _, err := copyBounded(&out, strings.NewReader("123456789"), 8); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("expected copyBounded cap error, got %v", err)
+		}
+	})
+
+	t.Run("extractBzip2 rejects payload exceeding maxBytes", func(t *testing.T) {
+		v1BZ2 := mustDecodeBase64(t, resticBZ2V1Base64)
+		var out bytes.Buffer
+		if err := extractBzip2(bytes.NewReader(v1BZ2), &out, 10); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("expected bzip2 size cap error, got %v", err)
+		}
+	})
+
+	t.Run("extractZipBinary rejects payload exceeding maxBytes", func(t *testing.T) {
+		zipPath := filepath.Join(t.TempDir(), "bomb.zip")
+		data := makeZipBytes(t, map[string][]byte{
+			"rclone-v1/rclone": bytes.Repeat([]byte("A"), 128),
+		})
+		if err := os.WriteFile(zipPath, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := extractZipBinary(zipPath, "rclone", "rclone", &out, 32); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("expected zip size cap error, got %v", err)
+		}
+	})
+
+	t.Run("fetchBytes enforces metadata response size cap", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/exact":
+				writeResp(t, w, bytes.Repeat([]byte("x"), 16))
+			case "/oversized":
+				writeResp(t, w, bytes.Repeat([]byte("x"), 17))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		mgr := &Manager{
+			Dir:        t.TempDir(),
+			HTTPClient: srv.Client(),
+		}
+		hosts := []string{extractHost(srv.URL)}
+
+		got, err := mgr.fetchBytes(context.Background(), srv.URL+"/exact", hosts, 16, "")
+		if err != nil || len(got) != 16 {
+			t.Fatalf("fetchBytes exact cap got (len=%d, err=%v), want (16, nil)", len(got), err)
+		}
+		if _, err := mgr.fetchBytes(context.Background(), srv.URL+"/oversized", hosts, 16, ""); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("expected fetchBytes size cap error, got %v", err)
+		}
+	})
+
+	t.Run("loadState and Ensure reject FIFO state file without blocking", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			// Skip FIFO test on Windows because Windows does not support POSIX named pipes.
+			t.Skip("POSIX FIFOs are not supported on Windows")
+		}
+		dir := t.TempDir()
+		fifoPath := filepath.Join(dir, stateFilename)
+		if out, err := exec.Command("mkfifo", fifoPath).CombinedOutput(); err != nil {
+			t.Fatalf("mkfifo failed: %v (%s)", err, string(out))
+		}
+
+		start := time.Now()
+		if _, err := loadState(dir); !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("loadState on FIFO expected ErrUnsafePath, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("loadState blocked on FIFO for %v", elapsed)
+		}
+
+		var hits atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			http.NotFound(w, nil)
+		}))
+		defer srv.Close()
+
+		mgr := &Manager{
+			Dir:        dir,
+			GOOS:       "linux",
+			GOARCH:     "amd64",
+			HTTPClient: srv.Client(),
+			Endpoints:  Endpoints{MC: srv.URL},
+		}
+		start = time.Now()
+		if _, err := mgr.Ensure(context.Background(), "mc", true, time.Hour, false); !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("Ensure on FIFO state file expected ErrUnsafePath, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("Ensure blocked on FIFO state file for %v", elapsed)
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("Ensure with FIFO state file must fail before issuing HTTP requests")
+		}
+	})
+
+	t.Run("fileSHA256 hashes regular file and rejects symlink and FIFO", func(t *testing.T) {
+		dir := t.TempDir()
+		regPath := filepath.Join(dir, "bin")
+		payload := []byte("regular-binary-content")
+		if err := os.WriteFile(regPath, payload, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		got, err := fileSHA256(regPath)
+		if err != nil || got != sha256Hex(payload) {
+			t.Fatalf("fileSHA256 regular file got (%q, %v), want (%q, nil)", got, err, sha256Hex(payload))
+		}
+
+		if runtime.GOOS == "windows" {
+			// Skip symlink and FIFO checks on Windows because they require POSIX primitives.
+			t.Skip("unix symlink and FIFO test")
+		}
+		symPath := filepath.Join(dir, "sym-bin")
+		if err := os.Symlink(regPath, symPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fileSHA256(symPath); !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("fileSHA256 on symlink expected ErrUnsafePath, got %v", err)
+		}
+
+		fifoPath := filepath.Join(dir, "fifo-bin")
+		if out, err := exec.Command("mkfifo", fifoPath).CombinedOutput(); err != nil {
+			t.Fatalf("mkfifo failed: %v (%s)", err, string(out))
+		}
+		start := time.Now()
+		if _, err := fileSHA256(fifoPath); !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("fileSHA256 on FIFO expected ErrUnsafePath, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("fileSHA256 blocked on FIFO for %v", elapsed)
+		}
+	})
+
+	t.Run("installed raw and extracted binaries have executable mode", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			// Skip POSIX permission check on Windows because Windows does not use Unix mode bits.
+			t.Skip("unix file mode test")
+		}
+		v1BZ2 := mustDecodeBase64(t, resticBZ2V1Base64)
+		v1Sum := sha256Hex(v1BZ2)
+		mcBin := []byte("#!/bin/sh\necho mc\n")
+		mcSum := sha256Hex(mcBin)
+
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/repos/restic/restic/releases/latest":
+				writeResp(t, w, []byte(`{"tag_name":"v0.17.3"}`))
+			case "/restic/restic/releases/download/v0.17.3/SHA256SUMS":
+				writeResp(t, w, []byte(v1Sum+"  restic_0.17.3_linux_amd64.bz2\n"))
+			case "/restic/restic/releases/download/v0.17.3/restic_0.17.3_linux_amd64.bz2":
+				writeResp(t, w, v1BZ2)
+			case "/client/mc/release/linux-amd64/mc.sha256sum":
+				writeResp(t, w, []byte(mcSum+"  mc.RELEASE.2026-01-01T00-00-00Z\n"))
+			case "/client/mc/release/linux-amd64/mc":
+				writeResp(t, w, mcBin)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		mgr := &Manager{
+			Dir:        t.TempDir(),
+			GOOS:       "linux",
+			GOARCH:     "amd64",
+			HTTPClient: srv.Client(),
+			Endpoints: Endpoints{
+				ResticAPI:      srv.URL,
+				ResticDownload: srv.URL,
+				MC:             srv.URL,
+			},
+		}
+		for _, tool := range []string{"restic", "mc"} {
+			res, err := mgr.Ensure(context.Background(), tool, false, 0, false)
+			if err != nil {
+				t.Fatalf("Ensure(%q) failed: %v", tool, err)
+			}
+			info, err := os.Stat(res.Path)
+			if err != nil {
+				t.Fatalf("stat %q: %v", res.Path, err)
+			}
+			if perm := info.Mode().Perm(); perm != 0o755 {
+				t.Fatalf("%s mode = %04o, want 0755", tool, perm)
+			}
 		}
 	})
 }

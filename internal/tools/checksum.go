@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path"
 	"strings"
 )
@@ -89,7 +88,7 @@ func parseSingleSHA256Sum(data []byte) (digest, label string, err error) {
 }
 
 func fileSHA256(p string) (string, error) {
-	f, err := os.Open(p)
+	f, err := openRegularReadOnlyNoFollowKind(p, "binary")
 	if err != nil {
 		return "", err
 	}

@@ -232,6 +232,7 @@ func TestNewHTTPClient(t *testing.T) {
 
 	t.Run("FIFO CA path rejected without blocking", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
+			// Skip FIFO test on Windows because Windows does not support POSIX named pipes.
 			t.Skip("POSIX FIFOs are not supported on Windows")
 		}
 		fifoPath := filepath.Join(t.TempDir(), "ca.fifo")
@@ -251,6 +252,7 @@ func TestNewHTTPClient(t *testing.T) {
 
 	t.Run("symlink to valid regular CA PEM succeeds", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
+			// Skip symlink test on Windows because unprivileged accounts cannot create symbolic links.
 			t.Skip("symlinks require elevated privileges on Windows")
 		}
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

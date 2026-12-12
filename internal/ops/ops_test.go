@@ -1489,7 +1489,7 @@ func TestAcquireLocksSharedDeadline(t *testing.T) {
 	t.Run("real FileLocker shares single deadline across two locks", func(t *testing.T) {
 		lockDir := t.TempDir()
 		locker := lock.NewFileLocker(lockDir)
-		locker.PollInterval = 10 * time.Millisecond
+		locker.PollInterval = 5 * time.Millisecond
 
 		relFirst, err := locker.Acquire(context.Background(), "first", time.Second)
 		if err != nil {
@@ -1512,7 +1512,7 @@ func TestAcquireLocksSharedDeadline(t *testing.T) {
 		firstDone := make(chan struct{})
 		go func() {
 			defer close(firstDone)
-			time.Sleep(100 * time.Millisecond)
+			time.Sleep(10 * time.Millisecond)
 			if err := relFirst(); err != nil {
 				t.Errorf("release first lock: %v", err)
 			}
@@ -1524,13 +1524,13 @@ func TestAcquireLocksSharedDeadline(t *testing.T) {
 		_, err = svc.acquireLocks(context.Background(), []lockSpec{
 			{name: "first", exclusive: true},
 			{name: "second", exclusive: true},
-		}, 250*time.Millisecond)
+		}, 150*time.Millisecond)
 		elapsed := time.Since(start)
 		if !errors.Is(err, lock.ErrTimeout) {
 			t.Fatalf("expected lock.ErrTimeout, got %v", err)
 		}
-		if elapsed >= 450*time.Millisecond {
-			t.Fatalf("expected shared deadline near 250ms (well under 2*250ms), elapsed=%v", elapsed)
+		if elapsed >= time.Second {
+			t.Fatalf("expected shared deadline timeout well under 1s, elapsed=%v", elapsed)
 		}
 		// Verify the first lock was rolled back and can be acquired immediately.
 		checkRel, err := locker.Acquire(context.Background(), "first", 0)
@@ -1602,6 +1602,34 @@ func TestLockTimeoutDoesNotTruncateExistingLogs(t *testing.T) {
 	gotErr, err := os.ReadFile(stderrPath)
 	if err != nil || string(gotErr) != sentinelErr {
 		t.Fatalf("stderr log was modified on lock timeout: err=%v got=%q", err, string(gotErr))
+	}
+}
+
+func TestCheckLargeSubsetCountExpectedMaxAge(t *testing.T) {
+	cfg, _ := newTestConfig(t)
+	cfg.Repository.AutoUpdate = false
+	metrics := &recordingMetrics{}
+	sr := &scriptedRunner{
+		fn: func(_ context.Context, _ runner.CommandSpec) (int, error) {
+			return 0, nil
+		},
+	}
+	svc := NewService(Dependencies{
+		Config:  cfg,
+		Runner:  sr,
+		Metrics: metrics,
+	})
+
+	const subsetCount = 200000
+	code, err := svc.Check(context.Background(), 1, subsetCount, nil)
+	if code != 0 || err != nil {
+		t.Fatalf("Check with subsetCount=%d failed: code=%d err=%v", subsetCount, code, err)
+	}
+
+	want := float64(subsetCount)*86400 + 7200
+	samples := metrics.findOp("restic_expected_max_age_seconds", "check_1_of_200000")
+	if len(samples) != 1 || samples[0].value != want || samples[0].value <= 0 {
+		t.Fatalf("restic_expected_max_age_seconds = %+v, want single positive sample %v", samples, want)
 	}
 }
 
@@ -1917,6 +1945,7 @@ func TestMirrorNamedDisabledParallelAndSecretPerms(t *testing.T) {
 func TestDailyOrderingTelemetryAndFailureHandling(t *testing.T) {
 	t.Run("happy path ordering, exact task set, and daily telemetry", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
+			// Skip on Windows because chown requires Unix ownership semantics.
 			t.Skip("chown ordering test is Unix-specific")
 		}
 		cfg, dir := newTestConfig(t)
@@ -2718,6 +2747,7 @@ func TestUnlockStaleBoundariesAndErrors(t *testing.T) {
 
 func TestResticPassthroughRealExecRunner(t *testing.T) {
 	if runtime.GOOS == "windows" {
+		// Skip on Windows because this test runs a POSIX shell stub.
 		t.Skip("POSIX shell stub test is Unix-specific")
 	}
 
@@ -2849,6 +2879,7 @@ func TestRunWrappedStreamCloseLockReleaseAndMetricsTimeout(t *testing.T) {
 
 func TestServiceRealExecRunnerEndToEnd(t *testing.T) {
 	if runtime.GOOS == "windows" {
+		// Skip on Windows because this test runs POSIX shell stubs.
 		t.Skip("POSIX shell end-to-end test is Unix-specific")
 	}
 

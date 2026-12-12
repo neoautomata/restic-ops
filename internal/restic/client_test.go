@@ -68,6 +68,7 @@ func parseEnvDump(raw string) map[string]string {
 
 func TestClientRunSubprocessEnvIsolation(t *testing.T) {
 	if runtime.GOOS == "windows" {
+		// Skip on Windows because the test executes a POSIX shell stub.
 		t.Skip("POSIX shell stub required")
 	}
 
@@ -227,6 +228,7 @@ fi
 
 func TestClientSubprocessCommands(t *testing.T) {
 	if runtime.GOOS == "windows" {
+		// Skip on Windows because the test executes a POSIX shell stub.
 		t.Skip("POSIX shell stub required")
 	}
 
@@ -561,6 +563,7 @@ func TestClientLoadEnvSecretValidation(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.unixOnly && runtime.GOOS == "windows" {
+				// Skip on Windows because POSIX file permission modes do not apply.
 				t.Skip("unix permission mode check")
 			}
 			sr := &stubRunner{}

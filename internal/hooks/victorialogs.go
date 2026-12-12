@@ -72,7 +72,10 @@ func (m *Manager) runVLogsPost(ctx context.Context, cfg config.VLogsHookConfig, 
 	listURL := base + "/internal/partition/snapshot/list"
 	writeLogLine(stdout, "[hook:victorialogs] listing snapshots via %s\n", listURL)
 
-	var rawList []byte
+	var (
+		httpClient *http.Client
+		rawList    []byte
+	)
 	if cfg.PodmanPod != "" {
 		buf := limitedBuffer{limit: maxVLogsListBytes}
 		args := []string{"run", "--rm", "--pod", cfg.PodmanPod, cfg.HelperImage, "wget", "-O", "-", "--post-data=", "--", listURL}
@@ -86,7 +89,13 @@ func (m *Manager) runVLogsPost(ctx context.Context, cfg config.VLogsHookConfig, 
 		rawList = buf.buf.Bytes()
 	} else {
 		var err error
-		rawList, err = m.doHTTPRead(ctx, "VictoriaLogs", http.MethodPost, listURL, cfg.CACertFile, cfg.InsecureTLS, cfg.Timeout, maxVLogsListBytes)
+		httpClient, err = m.newHookHTTPClient("VictoriaLogs", cfg.CACertFile, cfg.InsecureTLS, cfg.Timeout)
+		if err != nil {
+			return err
+		}
+		defer httpClient.CloseIdleConnections()
+
+		rawList, err = doHTTPRequestWithClient(ctx, httpClient, http.MethodPost, listURL, maxVLogsListBytes, nil)
 		if err != nil {
 			return err
 		}
@@ -112,7 +121,7 @@ func (m *Manager) runVLogsPost(ctx context.Context, cfg config.VLogsHookConfig, 
 				errs = append(errs, fmt.Errorf("delete snapshot %q (exit %d): %w", snapPath, code, err))
 			}
 		} else {
-			if err := m.doSimpleHTTP(ctx, "VictoriaLogs", http.MethodPost, delURL, cfg.CACertFile, cfg.InsecureTLS, cfg.Timeout); err != nil {
+			if _, err := doHTTPRequestWithClient(ctx, httpClient, http.MethodPost, delURL, 0, nil); err != nil {
 				errs = append(errs, fmt.Errorf("delete snapshot %q: %w", snapPath, err))
 			}
 		}

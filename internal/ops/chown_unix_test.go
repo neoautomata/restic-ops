@@ -298,6 +298,7 @@ func TestChownRecursiveMidWalkCancelAndUnreadableSubdir(t *testing.T) {
 
 	t.Run("unreadable subdirectory returns permission error cleanly", func(t *testing.T) {
 		if os.Geteuid() == 0 {
+			// Skip when running as root because root bypasses directory read permission checks.
 			t.Skip("root bypasses directory read permission checks")
 		}
 		dir := evalTempDir(t)

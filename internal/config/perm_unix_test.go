@@ -81,36 +81,41 @@ func TestCheckOwnerPolicy(t *testing.T) {
 }
 
 func TestOpenRegularNoFollowRejectsFIFOAndTrailingSlashSymlink(t *testing.T) {
-	dir := t.TempDir()
+	t.Run("rejects FIFO", func(t *testing.T) {
+		dir := t.TempDir()
+		fifo := filepath.Join(dir, "pipe.toml")
+		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+			// Skip when the host filesystem or sandbox forbids FIFO creation.
+			t.Skipf("mkfifo unavailable: %v", err)
+		}
+		if err := CheckSecretFilePerm(fifo); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("expected non-regular file rejection for FIFO secret, got %v", err)
+		}
+		if err := CheckDropInFilePerm(fifo); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("expected non-regular file rejection for FIFO drop-in, got %v", err)
+		}
+		if _, err := Load(fifo); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("expected non-regular file rejection for FIFO config, got %v", err)
+		}
+	})
 
-	fifo := filepath.Join(dir, "pipe.toml")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Skipf("mkfifo unavailable: %v", err)
-	}
-	if err := CheckSecretFilePerm(fifo); err == nil || !strings.Contains(err.Error(), "not a regular file") {
-		t.Fatalf("expected non-regular file rejection for FIFO secret, got %v", err)
-	}
-	if err := CheckDropInFilePerm(fifo); err == nil || !strings.Contains(err.Error(), "not a regular file") {
-		t.Fatalf("expected non-regular file rejection for FIFO drop-in, got %v", err)
-	}
-	if _, err := Load(fifo); err == nil || !strings.Contains(err.Error(), "not a regular file") {
-		t.Fatalf("expected non-regular file rejection for FIFO config, got %v", err)
-	}
-
-	realFile := filepath.Join(dir, "secret")
-	if err := os.WriteFile(realFile, []byte("pw\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	linkFile := filepath.Join(dir, "secret_link")
-	if err := os.Symlink(realFile, linkFile); err != nil {
-		t.Fatal(err)
-	}
-	if err := CheckSecretFilePerm(linkFile + "/"); err == nil || !strings.Contains(err.Error(), "symbolic link") {
-		t.Fatalf("expected trailing-slash symlink rejection in CheckSecretFilePerm, got %v", err)
-	}
-	if err := CheckDropInFilePerm(linkFile + "/"); err == nil || !strings.Contains(err.Error(), "symbolic link") {
-		t.Fatalf("expected trailing-slash symlink rejection in CheckDropInFilePerm, got %v", err)
-	}
+	t.Run("rejects trailing-slash symlink", func(t *testing.T) {
+		dir := t.TempDir()
+		realFile := filepath.Join(dir, "secret")
+		if err := os.WriteFile(realFile, []byte("pw\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		linkFile := filepath.Join(dir, "secret_link")
+		if err := os.Symlink(realFile, linkFile); err != nil {
+			t.Fatal(err)
+		}
+		if err := CheckSecretFilePerm(linkFile + "/"); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+			t.Fatalf("expected trailing-slash symlink rejection in CheckSecretFilePerm, got %v", err)
+		}
+		if err := CheckDropInFilePerm(linkFile + "/"); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+			t.Fatalf("expected trailing-slash symlink rejection in CheckDropInFilePerm, got %v", err)
+		}
+	})
 }
 
 func TestShortHostname(t *testing.T) {

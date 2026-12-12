@@ -117,6 +117,7 @@ func TestRunHookCommandExitAndErrorNormalization(t *testing.T) {
 func TestSQLiteHookRealIntegrationAndPrune(t *testing.T) {
 	sqliteBin, err := exec.LookPath("sqlite3")
 	if err != nil {
+		// Skip this integration test when the host does not provide sqlite3.
 		t.Skip("sqlite3 not installed")
 	}
 
@@ -413,6 +414,7 @@ func TestSQLiteHookValidationSymlinkRejectionAndFailFast(t *testing.T) {
 
 	t.Run("rejects symlink swap and preserves target permissions", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
+			// Skip this test on Windows because POSIX file permissions require Unix.
 			t.Skip("POSIX permission check requires Unix")
 		}
 		swapDir := filepath.Join(dir, "symlink-swap-out")
@@ -555,9 +557,11 @@ func TestParseQMList(t *testing.T) {
 func TestProxmoxHookDumpAndPostPrune(t *testing.T) {
 	sqliteBin, err := exec.LookPath("sqlite3")
 	if err != nil {
+		// Skip this integration test when the host does not provide sqlite3.
 		t.Skip("sqlite3 not installed")
 	}
 	if runtime.GOOS == "windows" {
+		// Skip this test on Windows because the shell stub requires POSIX /bin/sh.
 		t.Skip("POSIX shell stub requires Unix")
 	}
 
@@ -964,6 +968,7 @@ func TestOPNsenseHookTLSAuthValidationAndErrors(t *testing.T) {
 
 	t.Run("rejects insecure secret file permissions when enforceSecretPerm is true", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
+			// Skip this test on Windows because POSIX file permissions require Unix.
 			t.Skip("POSIX permission check requires Unix")
 		}
 		wideKey := filepath.Join(dir, "wide-key")
@@ -1550,6 +1555,7 @@ func TestVictoriaMetricsAndLogsHooksDirectHTTP(t *testing.T) {
 
 func TestVictoriaMetricsAndLogsHooksPodmanIntegration(t *testing.T) {
 	if runtime.GOOS == "windows" {
+		// Skip this test on Windows because the shell stub requires POSIX /bin/sh.
 		t.Skip("POSIX shell stub requires Unix")
 	}
 
@@ -2366,6 +2372,7 @@ func TestCustomHooksTimeoutFailFastAndPostContinues(t *testing.T) {
 
 	t.Run("real ExecRunner enforces custom hook timeout", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
+			// Skip this test on Windows because the timeout test requires POSIX /bin/sh.
 			t.Skip("POSIX /bin/sh sleep requires Unix")
 		}
 		mgr := NewManager(runner.ExecRunner{WaitDelay: 200 * time.Millisecond}, time.Now, true, nil)
@@ -2516,4 +2523,108 @@ func TestHookLogFraming(t *testing.T) {
 	if gotErr != wantErr {
 		t.Fatalf("stderr got:\n%s\nwant:\n%s", gotErr, wantErr)
 	}
+}
+
+type closeIdleTrackingTransport struct {
+	base            http.RoundTripper
+	closeIdleCalled int
+}
+
+func (c *closeIdleTrackingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return c.base.RoundTrip(req)
+}
+
+func (c *closeIdleTrackingTransport) CloseIdleConnections() {
+	c.closeIdleCalled++
+}
+
+func TestHTTPClientReuseAndCloseIdleConnections(t *testing.T) {
+	t.Run("VictoriaLogs RunPost reuses one client and closes idle connections", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/internal/partition/snapshot/list":
+				mustWriteBytes(t, w, []byte(`["/data/snap-1","/data/snap-2","/data/snap-3"]`))
+			case "/internal/partition/snapshot/delete":
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		factoryCalls := 0
+		tracker := &closeIdleTrackingTransport{base: srv.Client().Transport}
+		mgr := NewManager(nil, time.Now, true, func(string, bool, time.Duration) (*http.Client, error) {
+			factoryCalls++
+			return &http.Client{Transport: tracker}, nil
+		})
+
+		err := mgr.RunPost(context.Background(), config.HooksConfig{
+			VictoriaLogs: config.VLogsHookConfig{
+				Enabled:  true,
+				Endpoint: srv.URL,
+				Timeout:  config.Duration{Duration: 5 * time.Second},
+			},
+		}, nil, nil)
+		if err != nil {
+			t.Fatalf("RunPost failed: %v", err)
+		}
+		if factoryCalls != 1 {
+			t.Fatalf("httpFactory calls got %d want 1", factoryCalls)
+		}
+		if tracker.closeIdleCalled != 1 {
+			t.Fatalf("CloseIdleConnections calls got %d want 1", tracker.closeIdleCalled)
+		}
+	})
+
+	t.Run("OPNsense and VictoriaMetrics close idle connections", func(t *testing.T) {
+		dir := t.TempDir()
+		keyFile := filepath.Join(dir, "key")
+		secFile := filepath.Join(dir, "secret")
+		if err := os.WriteFile(keyFile, []byte("k\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(secFile, []byte("s\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/core/backup/download/this":
+				mustWriteBytes(t, w, []byte(`<?xml version="1.0"?><opnsense><version>1</version></opnsense>`))
+			case "/snapshot/create":
+				mustWriteBytes(t, w, []byte(`{"status":"ok","snapshot":"s1"}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		tracker := &closeIdleTrackingTransport{base: srv.Client().Transport}
+		mgr := NewManager(nil, time.Now, false, func(string, bool, time.Duration) (*http.Client, error) {
+			return &http.Client{Transport: tracker}, nil
+		})
+
+		err := mgr.RunPre(context.Background(), config.HooksConfig{
+			OPNsense: config.OPNsenseHookConfig{
+				Enabled:    true,
+				Host:       srv.URL,
+				KeyFile:    keyFile,
+				SecretFile: secFile,
+				BackupDir:  filepath.Join(dir, "opn-out"),
+				FilePrefix: "cfg-",
+			},
+			VictoriaMetrics: config.VMetricsHookConfig{
+				Enabled:  true,
+				Endpoint: srv.URL,
+				Timeout:  config.Duration{Duration: 5 * time.Second},
+			},
+		}, nil, nil)
+		if err != nil {
+			t.Fatalf("RunPre failed: %v", err)
+		}
+		if tracker.closeIdleCalled != 2 {
+			t.Fatalf("CloseIdleConnections calls got %d want 2", tracker.closeIdleCalled)
+		}
+	})
 }

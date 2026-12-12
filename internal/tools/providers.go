@@ -306,6 +306,17 @@ func (m *Manager) resolveMCRelease(ctx context.Context, ep Endpoints) (releaseSp
 	}, nil
 }
 
+func (m *Manager) allowedHostSet(allowedHosts []string) map[string]struct{} {
+	hostSet := make(map[string]struct{}, len(allowedHosts)+len(m.ExtraAllowedHosts))
+	for _, h := range allowedHosts {
+		hostSet[strings.ToLower(h)] = struct{}{}
+	}
+	for _, h := range m.ExtraAllowedHosts {
+		hostSet[strings.ToLower(h)] = struct{}{}
+	}
+	return hostSet
+}
+
 func (m *Manager) clientForHosts(allowedHosts []string) *http.Client {
 	base := m.HTTPClient
 	if base == nil {
@@ -315,13 +326,7 @@ func (m *Manager) clientForHosts(allowedHosts []string) *http.Client {
 	if cp.Timeout <= 0 {
 		cp.Timeout = m.timeout()
 	}
-	hostSet := make(map[string]bool, len(allowedHosts)+len(m.ExtraAllowedHosts))
-	for _, h := range allowedHosts {
-		hostSet[strings.ToLower(h)] = true
-	}
-	for _, h := range m.ExtraAllowedHosts {
-		hostSet[strings.ToLower(h)] = true
-	}
+	hostSet := m.allowedHostSet(allowedHosts)
 	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= maxHTTPRedirects {
 			return fmt.Errorf("stopped after %d redirects", maxHTTPRedirects)
@@ -334,7 +339,7 @@ func (m *Manager) clientForHosts(allowedHosts []string) *http.Client {
 	return &cp
 }
 
-func validateDownloadURL(u *url.URL, hostSet map[string]bool) error {
+func validateDownloadURL(u *url.URL, hostSet map[string]struct{}) error {
 	if u == nil {
 		return errors.New("download URL is nil")
 	}
@@ -348,7 +353,7 @@ func validateDownloadURL(u *url.URL, hostSet map[string]bool) error {
 		return fmt.Errorf("download URL %q must not contain a fragment", u.Redacted())
 	}
 	host := strings.ToLower(u.Hostname())
-	if host == "" || !hostSet[host] {
+	if _, ok := hostSet[host]; host == "" || !ok {
 		return fmt.Errorf("download host %q is not in allowlist", host)
 	}
 	return nil
@@ -359,13 +364,7 @@ func (m *Manager) fetchBytes(ctx context.Context, rawURL string, allowedHosts []
 	if err != nil {
 		return nil, fmt.Errorf("parse URL: %w", err)
 	}
-	hostSet := make(map[string]bool, len(allowedHosts)+len(m.ExtraAllowedHosts))
-	for _, h := range allowedHosts {
-		hostSet[strings.ToLower(h)] = true
-	}
-	for _, h := range m.ExtraAllowedHosts {
-		hostSet[strings.ToLower(h)] = true
-	}
+	hostSet := m.allowedHostSet(allowedHosts)
 	if err := validateDownloadURL(u, hostSet); err != nil {
 		return nil, err
 	}

@@ -260,7 +260,7 @@ func (m *Manager) runHookScope(phase, name string, stdout, stderr io.Writer, fn 
 	return err
 }
 
-// hookStreamWriter frames hook output with begin and end markers.
+// hookStreamWriter frames hook output with `begin` and `end` markers.
 // In lazy mode, it emits markers only when the hook writes at least one byte.
 type hookStreamWriter struct {
 	mu            sync.Mutex
@@ -281,6 +281,11 @@ func newHookStreamWriter(w io.Writer, header string, lazy bool) *hookStreamWrite
 	}
 }
 
+func (h *hookStreamWriter) writeMarkerLocked(s string) {
+	// Ignore write errors because hook boundary markers are best-effort diagnostic output.
+	_, _ = io.WriteString(h.w, s)
+}
+
 func (h *hookStreamWriter) WriteHeader() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -288,8 +293,7 @@ func (h *hookStreamWriter) WriteHeader() {
 		return
 	}
 	h.headerWritten = true
-	// Diagnostic hook boundary markers are best-effort and must not abort hook execution.
-	_, _ = io.WriteString(h.w, h.header)
+	h.writeMarkerLocked(h.header)
 	if len(h.header) > 0 {
 		h.lastByte = h.header[len(h.header)-1]
 	}
@@ -303,8 +307,7 @@ func (h *hookStreamWriter) Write(p []byte) (int, error) {
 	defer h.mu.Unlock()
 	if !h.headerWritten {
 		h.headerWritten = true
-		// Diagnostic hook boundary markers are best-effort and must not abort hook execution.
-		_, _ = io.WriteString(h.w, h.header)
+		h.writeMarkerLocked(h.header)
 	}
 	n, err := h.w.Write(p)
 	if n > 0 {
@@ -322,15 +325,15 @@ func (h *hookStreamWriter) Finish(footer string) {
 	}
 	if !h.headerWritten {
 		h.headerWritten = true
-		_, _ = io.WriteString(h.w, h.header)
+		h.writeMarkerLocked(h.header)
 		if len(h.header) > 0 {
 			h.lastByte = h.header[len(h.header)-1]
 		}
 	}
 	if h.wroteBody && h.lastByte != '\n' {
-		_, _ = io.WriteString(h.w, "\n")
+		h.writeMarkerLocked("\n")
 	}
-	_, _ = io.WriteString(h.w, footer)
+	h.writeMarkerLocked(footer)
 }
 
 func (m *Manager) runCustomHook(ctx context.Context, phase string, h config.CustomHookConfig, stdout, stderr io.Writer) error {
@@ -467,17 +470,23 @@ func noRedirectHTTPClient(base *http.Client, hookName string) *http.Client {
 	return &client
 }
 
-func (m *Manager) doHTTPRead(ctx context.Context, hookName, method, targetURL, caCert string, insecure bool, timeout config.Duration, maxBytes int64) ([]byte, error) {
+func (m *Manager) newHookHTTPClient(hookName, caCert string, insecure bool, timeout config.Duration) (*http.Client, error) {
 	baseClient, err := m.httpFactory(caCert, insecure, timeout.Duration)
 	if err != nil {
 		return nil, err
 	}
-	httpClient := noRedirectHTTPClient(baseClient, hookName)
+	return noRedirectHTTPClient(baseClient, hookName), nil
+}
+
+func doHTTPRequestWithClient(ctx context.Context, client *http.Client, method, targetURL string, maxBytes int64, configureReq func(*http.Request)) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, method, targetURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create request %q: %w", targetURL, err)
 	}
-	resp, err := httpClient.Do(req)
+	if configureReq != nil {
+		configureReq(req)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("call %q: %w", targetURL, err)
 	}
@@ -492,6 +501,12 @@ func (m *Manager) doHTTPRead(ctx context.Context, hookName, method, targetURL, c
 		return nil, fmt.Errorf("%s returned status %d: %s", targetURL, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
+	if maxBytes <= 0 {
+		// Draining the response body allows HTTP connection reuse.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+		return nil, nil
+	}
+
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read response from %q: %w", targetURL, err)
@@ -502,33 +517,13 @@ func (m *Manager) doHTTPRead(ctx context.Context, hookName, method, targetURL, c
 	return body, nil
 }
 
-func (m *Manager) doSimpleHTTP(ctx context.Context, hookName, method, targetURL, caCert string, insecure bool, timeout config.Duration) error {
-	baseClient, err := m.httpFactory(caCert, insecure, timeout.Duration)
+func (m *Manager) doHTTPRead(ctx context.Context, hookName, method, targetURL, caCert string, insecure bool, timeout config.Duration, maxBytes int64) ([]byte, error) {
+	httpClient, err := m.newHookHTTPClient(hookName, caCert, insecure, timeout)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	httpClient := noRedirectHTTPClient(baseClient, hookName)
-	req, err := http.NewRequestWithContext(ctx, method, targetURL, nil)
-	if err != nil {
-		return fmt.Errorf("create request %q: %w", targetURL, err)
-	}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("call %q: %w", targetURL, err)
-	}
-	defer func() {
-		// Ignore close error because the function already read or failed on the response body.
-		_ = resp.Body.Close()
-	}()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// Error body reading is best-effort for diagnostic context.
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
-		return fmt.Errorf("%s returned status %d: %s", targetURL, resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	// Draining the response body allows HTTP connection reuse.
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
-	return nil
+	defer httpClient.CloseIdleConnections()
+	return doHTTPRequestWithClient(ctx, httpClient, method, targetURL, maxBytes, nil)
 }
 
 func decodeSingleJSON(raw []byte, dst any) error {

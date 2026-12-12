@@ -156,13 +156,10 @@ func TestDefaultSleep(t *testing.T) {
 		t.Fatalf("zero delay with canceled context got %v want context.Canceled", err)
 	}
 
-	ctx, cancelLater := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(5 * time.Millisecond)
-		cancelLater()
-	}()
-	if err := DefaultSleep(ctx, time.Minute); !errors.Is(err, context.Canceled) {
-		t.Fatalf("active sleep cancel got %v want context.Canceled", err)
+	ctx, cancelLater := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	defer cancelLater()
+	if err := DefaultSleep(ctx, time.Minute); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("active sleep cancel got %v want context.DeadlineExceeded", err)
 	}
 }
 
@@ -552,14 +549,10 @@ func TestRunMCRetries(t *testing.T) {
 	})
 
 	t.Run("canceled during real non-zero DefaultSleep retry delay", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
 		defer cancel()
 		sr := &stubRunner{
 			fn: func(_ int, _ runner.CommandSpec) (int, error) {
-				go func() {
-					time.Sleep(20 * time.Millisecond)
-					cancel()
-				}()
 				return 2, errors.New("transient failure")
 			},
 		}
@@ -570,8 +563,8 @@ func TestRunMCRetries(t *testing.T) {
 		start := time.Now()
 		code, err := Run(ctx, sr, cfg, nil, nil, nil)
 		elapsed := time.Since(start)
-		if code != 2 || !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected code 2 and context.Canceled, got code=%d err=%v", code, err)
+		if code != 2 || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected code 2 and context.DeadlineExceeded, got code=%d err=%v", code, err)
 		}
 		if len(sr.calls) != 1 {
 			t.Fatalf("expected 1 call before cancel during sleep, got %d", len(sr.calls))
@@ -606,6 +599,7 @@ func TestRunMCRetries(t *testing.T) {
 
 func TestRunExecRunnerIntegration(t *testing.T) {
 	if runtime.GOOS == "windows" {
+		// Skip this test on Windows because the shell stub requires POSIX /bin/sh.
 		t.Skip("POSIX shell stub required")
 	}
 

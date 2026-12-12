@@ -180,7 +180,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "count((time() - last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[90d])) > on(host) group_left() (max by (host) (last_over_time(restic_expected_max_age_seconds{job=\"restic-ops\", operation=~\"backup(-.*)?\"}[90d])) or (last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[90d]) * 0 + 93600))) or vector(0)",
+          "expr": "count((time() - last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[90d])) > on(host) group_left() (max by (host) (last_over_time(restic_expected_max_age_seconds{job=\"restic-ops\", operation=~\"backup(-.*)?\"}[90d])) or (max by (host) (last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[90d])) * 0 + 93600))) or vector(0)",
           "instant": true,
           "legendFormat": "Overdue Hosts",
           "refId": "A"
@@ -380,7 +380,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "max by (host) (last_over_time(restic_expected_max_age_seconds{job=\"restic-ops\", host=~\"$host\", operation=~\"backup(-.*)?\"}[90d])) or (last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[90d]) * 0 + 93600)",
+          "expr": "max by (host) (last_over_time(restic_expected_max_age_seconds{job=\"restic-ops\", host=~\"$host\", operation=~\"backup(-.*)?\"}[90d])) or (max by (host) (last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[90d])) * 0 + 93600)",
           "format": "table",
           "instant": true,
           "refId": "B"
@@ -388,7 +388,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_VICTORIAMETRICS}" },
           "editorMode": "code",
-          "expr": "(time() - last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[90d])) / on(host) group_left() (max by (host) (last_over_time(restic_expected_max_age_seconds{job=\"restic-ops\", host=~\"$host\", operation=~\"backup(-.*)?\"}[90d])) or (last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[90d]) * 0 + 93600))",
+          "expr": "(time() - last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[90d])) / on(host) group_left() (max by (host) (last_over_time(restic_expected_max_age_seconds{job=\"restic-ops\", host=~\"$host\", operation=~\"backup(-.*)?\"}[90d])) or (max by (host) (last_over_time(restic_last_snap{job=\"restic-ops\", host=~\"$host\"}[90d])) * 0 + 93600))",
           "format": "table",
           "instant": true,
           "refId": "C"
@@ -728,7 +728,7 @@
         },
         "overrides": [
           {
-            "matcher": { "id": "byName", "options": "Status" },
+            "matcher": { "id": "byRegexp", "options": "/^(Hook|Tool) Status$/" },
             "properties": [{ "id": "custom.cellOptions", "value": { "type": "color-background" } }]
           }
         ]
@@ -739,7 +739,7 @@
         "cellHeight": "sm",
         "footer": { "countRows": false, "fields": "", "reducer": ["sum"], "show": false },
         "showHeader": true,
-        "sortBy": [{ "desc": true, "displayName": "Status" }]
+        "sortBy": [{ "desc": true, "displayName": "Hook Status" }]
       },
       "targets": [
         {

@@ -91,7 +91,7 @@ func SuggestConfig(cfg *config.Config, host Result) []Suggestion {
 	if host.Template == "proxmox" && !cfg.Hooks.Proxmox.Enabled {
 		out = append(out, Suggestion{
 			Category: "hook",
-			Title:    "Proxmox VE was detected on this host, but hooks.proxmox is disabled.",
+			Title:    "This host runs Proxmox VE, but hooks.proxmox is disabled.",
 			Snippet:  "[hooks.proxmox]\nenabled = true",
 		})
 	}
@@ -106,7 +106,7 @@ func SuggestConfig(cfg *config.Config, host Result) []Suggestion {
 	if cfg.Repository.AutoUpdate && cfg.Tools.Managed {
 		out = append(out, Suggestion{
 			Category: "config",
-			Title:    "repository.auto_update is ignored when tools.managed is true. Set repository.auto_update = false.",
+			Title:    "restic-ops ignores repository.auto_update when tools.managed is true. Set repository.auto_update = false.",
 			Snippet:  "[repository]\nauto_update = false",
 		})
 	}

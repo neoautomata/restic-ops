@@ -3,10 +3,13 @@ package restic
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/neoautomata/restic-ops/internal/config"
@@ -190,10 +193,142 @@ func TestDetectCacheDirWithDeps(t *testing.T) {
 			t.Fatalf("got %q, want %q", got, defaultUnixRootCacheDir)
 		}
 	})
+
+	t.Run("safe temp fallback creates and reuses private dir and avoids symlink, wrong mode, and wrong owner", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			// Skip on Windows because POSIX mode bits and UID ownership checks do not apply.
+			t.Skip("POSIX mode and ownership checks required")
+		}
+
+		euid := os.Geteuid()
+		if euid == 0 {
+			// Use darwin so euid 0 exercises the temp fallback instead of defaultUnixRootCacheDir.
+			euid = 0
+		}
+		goos := "linux"
+		if euid == 0 {
+			goos = "darwin"
+		}
+		newDeps := func(tmp string, uid int) cacheDetectDeps {
+			return cacheDetectDeps{
+				goos:    goos,
+				getenv:  func(string) string { return "" },
+				geteuid: func() int { return uid },
+				currentUser: func() (*user.User, error) {
+					return nil, errors.New("passwd unavailable")
+				},
+				tempDir: func() string { return tmp },
+			}
+		}
+
+		assertPrivateDir := func(t *testing.T, got, tmp, forbidden string, uid int) {
+			t.Helper()
+			if got == "" {
+				t.Fatalf("expected non-empty fallback cache dir")
+			}
+			if got == forbidden {
+				t.Fatalf("fallback must avoid unsafe predictable path %q", forbidden)
+			}
+			if filepath.Dir(got) != tmp {
+				t.Fatalf("fallback %q must reside under %q", got, tmp)
+			}
+			wantPrefix := fmt.Sprintf("restic-ops-cache-%d-", uid)
+			if !strings.HasPrefix(filepath.Base(got), wantPrefix) {
+				t.Fatalf("fallback base %q missing prefix %q", filepath.Base(got), wantPrefix)
+			}
+			info, err := os.Lstat(got)
+			if err != nil {
+				t.Fatalf("lstat fallback %q: %v", got, err)
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				t.Fatalf("fallback %q must be a real directory, got mode %v", got, info.Mode())
+			}
+			if info.Mode().Perm()&0o077 != 0 {
+				t.Fatalf("fallback %q must be private (0700), got mode %o", got, info.Mode().Perm())
+			}
+		}
+
+		t.Run("creates and reuses safe predictable directory", func(t *testing.T) {
+			tmp := t.TempDir()
+			want := filepath.Join(tmp, fmt.Sprintf("restic-ops-cache-%d", euid))
+
+			first := detectCacheDirWithDeps("", newDeps(tmp, euid))
+			if first != want {
+				t.Fatalf("first fallback = %q, want %q", first, want)
+			}
+			info, err := os.Lstat(first)
+			if err != nil {
+				t.Fatalf("lstat %q: %v", first, err)
+			}
+			if !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
+				t.Fatalf("expected private directory, got mode %v", info.Mode())
+			}
+
+			second := detectCacheDirWithDeps("", newDeps(tmp, euid))
+			if second != want {
+				t.Fatalf("second fallback = %q, want %q", second, want)
+			}
+		})
+
+		t.Run("rejects pre-created symlink", func(t *testing.T) {
+			tmp := t.TempDir()
+			target := filepath.Join(tmp, "attacker-dir")
+			if err := os.Mkdir(target, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			predictable := filepath.Join(tmp, fmt.Sprintf("restic-ops-cache-%d", euid))
+			if err := os.Symlink(target, predictable); err != nil {
+				t.Fatal(err)
+			}
+
+			got := detectCacheDirWithDeps("", newDeps(tmp, euid))
+			assertPrivateDir(t, got, tmp, predictable, euid)
+		})
+
+		t.Run("rejects pre-created group or world accessible directory", func(t *testing.T) {
+			for _, badMode := range []os.FileMode{0o755, 0o770, 0o701} {
+				tmp := t.TempDir()
+				predictable := filepath.Join(tmp, fmt.Sprintf("restic-ops-cache-%d", euid))
+				if err := os.Mkdir(predictable, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(predictable, badMode); err != nil {
+					t.Fatal(err)
+				}
+
+				got := detectCacheDirWithDeps("", newDeps(tmp, euid))
+				assertPrivateDir(t, got, tmp, predictable, euid)
+			}
+		})
+
+		t.Run("rejects pre-created regular file", func(t *testing.T) {
+			tmp := t.TempDir()
+			predictable := filepath.Join(tmp, fmt.Sprintf("restic-ops-cache-%d", euid))
+			if err := os.WriteFile(predictable, []byte("not-a-dir"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			got := detectCacheDirWithDeps("", newDeps(tmp, euid))
+			assertPrivateDir(t, got, tmp, predictable, euid)
+		})
+
+		t.Run("rejects directory owned by different UID", func(t *testing.T) {
+			tmp := t.TempDir()
+			otherUID := euid + 1
+			predictable := filepath.Join(tmp, fmt.Sprintf("restic-ops-cache-%d", otherUID))
+			if err := os.Mkdir(predictable, 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			got := detectCacheDirWithDeps("", newDeps(tmp, otherUID))
+			assertPrivateDir(t, got, tmp, predictable, otherUID)
+		})
+	})
 }
 
 func TestClientSubprocessCacheDirInjection(t *testing.T) {
 	if runtime.GOOS == "windows" {
+		// Skip on Windows because the test executes a POSIX shell stub.
 		t.Skip("POSIX shell stub required")
 	}
 

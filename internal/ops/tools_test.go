@@ -34,6 +34,7 @@ const (
 
 func TestManagedToolsBackupInstallCooldownAndFailurePolicy(t *testing.T) {
 	if runtime.GOOS == "windows" {
+		// Skip on Windows because this test uses a Linux bzip2 binary fixture.
 		t.Skip("linux bzip2 fixture test")
 	}
 
@@ -245,6 +246,7 @@ func newTestResticToolServer(t *testing.T, ver string, fail *atomic.Bool) *httpt
 
 func TestManagedToolsEdgeCasesAndSecurity(t *testing.T) {
 	if runtime.GOOS == "windows" {
+		// Skip on Windows because this test uses Linux managed tool fixtures.
 		t.Skip("linux managed tools fixture test")
 	}
 
@@ -634,6 +636,54 @@ func TestManagedToolsEdgeCasesAndSecurity(t *testing.T) {
 		code, err = svc.SyncTools(context.Background(), "borg", false)
 		if code != 1 || err == nil || !strings.Contains(err.Error(), "unsupported tool") {
 			t.Fatalf("expected unsupported tool error, got code=%d err=%v", code, err)
+		}
+	})
+
+	t.Run("SyncTools propagates tools lock release error", func(t *testing.T) {
+		srv := newTestResticToolServer(t, "0.17.3", nil)
+		defer srv.Close()
+
+		cfg, dir := newTestConfig(t)
+		toolsDir := filepath.Join(dir, "managed-bin")
+		cfg.Tools.Managed = true
+		cfg.Tools.Dir = toolsDir
+		cfg.Repository.ResticBinary = cfg.Tools.BinaryPath("restic")
+
+		tm := &tools.Manager{
+			Dir:        toolsDir,
+			GOOS:       "linux",
+			GOARCH:     "amd64",
+			Timeout:    10 * time.Second,
+			HTTPClient: srv.Client(),
+			Endpoints: tools.Endpoints{
+				ResticAPI:      srv.URL,
+				ResticDownload: srv.URL,
+			},
+		}
+
+		releaseErr := errors.New("tools unlock failed")
+		locker := &scriptedLocker{
+			acquireFn: func(_ context.Context, name string, _ time.Duration, _ bool) (lock.ReleaseFunc, error) {
+				if name == toolsLock {
+					return func() error { return releaseErr }, nil
+				}
+				return func() error { return nil }, nil
+			},
+		}
+
+		var errBuf bytes.Buffer
+		svc := NewService(Dependencies{
+			Config:     cfg,
+			Locker:     locker,
+			Tools:      tm,
+			ConsoleErr: &errBuf,
+		})
+		code, err := svc.SyncTools(context.Background(), "restic", false)
+		if code != 1 || !errors.Is(err, releaseErr) {
+			t.Fatalf("expected SyncTools to fail with releaseErr, got code=%d err=%v", code, err)
+		}
+		if !strings.Contains(errBuf.String(), "ERROR: release tools lock failed: tools unlock failed") {
+			t.Fatalf("expected release tools lock error in stderr, got %q", errBuf.String())
 		}
 	})
 }

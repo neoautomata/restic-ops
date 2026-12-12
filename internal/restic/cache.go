@@ -25,67 +25,74 @@ type cacheEnv struct {
 
 // resolveCacheDir returns the RESTIC_CACHE_DIR value to inject, or empty when restic can use the ambient environment.
 func resolveCacheDir(e cacheEnv) string {
+	dir, _ := resolveCacheDirCandidate(e)
+	return dir
+}
+
+func resolveCacheDirCandidate(e cacheEnv) (string, bool) {
 	if configured := strings.TrimSpace(e.configuredDir); configured != "" {
-		return filepath.Clean(configured)
+		return filepath.Clean(configured), false
 	}
 	if strings.TrimSpace(e.resticCacheDir) != "" {
-		return ""
+		return "", false
 	}
 
 	switch e.goos {
 	case "windows":
 		if strings.TrimSpace(e.localAppData) != "" {
-			return ""
+			return "", false
 		}
 		if tmp := strings.TrimSpace(e.tempDir); tmp != "" {
-			return filepath.Join(tmp, "restic-ops-cache")
+			return filepath.Join(tmp, "restic-ops-cache"), true
 		}
-		return ""
+		return "", false
 
 	case "darwin":
 		if strings.TrimSpace(e.xdgCacheHome) != "" || strings.TrimSpace(e.home) != "" {
-			return ""
+			return "", false
 		}
 		if home := strings.TrimSpace(e.passwdHome); home != "" {
-			return filepath.Join(home, "Library", "Caches", "restic")
+			return filepath.Join(home, "Library", "Caches", "restic"), false
 		}
 		if tmp := strings.TrimSpace(e.tempDir); tmp != "" {
-			return filepath.Join(tmp, fmt.Sprintf("restic-ops-cache-%d", e.euid))
+			return filepath.Join(tmp, fmt.Sprintf("restic-ops-cache-%d", e.euid)), true
 		}
-		return ""
+		return "", false
 
 	default:
 		if strings.TrimSpace(e.xdgCacheHome) != "" || strings.TrimSpace(e.home) != "" {
-			return ""
+			return "", false
 		}
 		if e.euid == 0 {
-			return defaultUnixRootCacheDir
+			return defaultUnixRootCacheDir, false
 		}
 		if home := strings.TrimSpace(e.passwdHome); home != "" {
-			return filepath.Join(home, ".cache", "restic")
+			return filepath.Join(home, ".cache", "restic"), false
 		}
 		if tmp := strings.TrimSpace(e.tempDir); tmp != "" {
-			return filepath.Join(tmp, fmt.Sprintf("restic-ops-cache-%d", e.euid))
+			return filepath.Join(tmp, fmt.Sprintf("restic-ops-cache-%d", e.euid)), true
 		}
-		return ""
+		return "", false
 	}
 }
 
 type cacheDetectDeps struct {
-	goos        string
-	getenv      func(string) string
-	geteuid     func() int
-	currentUser func() (*user.User, error)
-	tempDir     func() string
+	goos           string
+	getenv         func(string) string
+	geteuid        func() int
+	currentUser    func() (*user.User, error)
+	tempDir        func() string
+	prepareTempDir func(tmpDir string, euid int) string
 }
 
 func detectCacheDir(configuredDir string) string {
 	return detectCacheDirWithDeps(configuredDir, cacheDetectDeps{
-		goos:        runtime.GOOS,
-		getenv:      os.Getenv,
-		geteuid:     os.Geteuid,
-		currentUser: user.Current,
-		tempDir:     os.TempDir,
+		goos:           runtime.GOOS,
+		getenv:         os.Getenv,
+		geteuid:        os.Geteuid,
+		currentUser:    user.Current,
+		tempDir:        os.TempDir,
+		prepareTempDir: prepareTempCacheDir,
 	})
 }
 
@@ -116,7 +123,15 @@ func detectCacheDirWithDeps(configuredDir string, deps cacheDetectDeps) string {
 			env.tempDir = deps.tempDir()
 		}
 	}
-	return resolveCacheDir(env)
+	dir, isTempFallback := resolveCacheDirCandidate(env)
+	if !isTempFallback {
+		return dir
+	}
+	prep := deps.prepareTempDir
+	if prep == nil {
+		prep = prepareTempCacheDir
+	}
+	return prep(strings.TrimSpace(env.tempDir), env.euid)
 }
 
 func hasBlankAmbientCacheDir() bool {
