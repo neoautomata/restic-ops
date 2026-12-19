@@ -41,7 +41,7 @@ func isSafeOwnedDir(path string, euid int) bool {
 	if err != nil {
 		return false
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+	if !isRegularDirMode(info.Mode()) {
 		return false
 	}
 	if info.Mode().Perm()&0o077 != 0 {

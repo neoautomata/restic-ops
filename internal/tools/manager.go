@@ -160,7 +160,7 @@ func (m *Manager) Status(tool string, interval time.Duration) StatusEntry {
 	}
 	dir := filepath.Clean(m.Dir)
 	dirInfo, dirErr := os.Lstat(dir)
-	dirSafe := dirErr == nil && dirInfo.Mode()&os.ModeSymlink == 0 && dirInfo.IsDir()
+	dirSafe := dirErr == nil && isRegularDirMode(dirInfo.Mode())
 
 	binPath := m.BinaryPath(tool)
 	info, err := os.Lstat(binPath)
@@ -199,7 +199,7 @@ func (m *Manager) NeedsWork(tool string, autoUpdate bool, interval time.Duration
 	}
 	dir := filepath.Clean(m.Dir)
 	dirInfo, err := os.Lstat(dir)
-	if err != nil || dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+	if err != nil || !isRegularDirMode(dirInfo.Mode()) {
 		return true
 	}
 	binPath := m.BinaryPath(tool)
@@ -481,17 +481,28 @@ func finalizeTempBinary(tmpPath, destPath string) error {
 	return nil
 }
 
+func isRegularDirMode(mode os.FileMode) bool {
+	return mode&os.ModeType == os.ModeDir
+}
+
+func checkSafeDirMode(dir string, mode os.FileMode) error {
+	if mode&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: managed tools directory %q must not be a symbolic link", ErrUnsafePath, dir)
+	}
+	if mode&os.ModeType != os.ModeDir {
+		if mode.IsDir() {
+			return fmt.Errorf("%w: managed tools directory %q must not be a symbolic link or junction", ErrUnsafePath, dir)
+		}
+		return fmt.Errorf("%w: managed tools path %q is not a directory", ErrUnsafePath, dir)
+	}
+	return nil
+}
+
 func ensureSafeDir(dir string) error {
 	dir = filepath.Clean(dir)
 	info, err := os.Lstat(dir)
 	if err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%w: managed tools directory %q must not be a symbolic link", ErrUnsafePath, dir)
-		}
-		if !info.IsDir() {
-			return fmt.Errorf("%w: managed tools path %q is not a directory", ErrUnsafePath, dir)
-		}
-		return nil
+		return checkSafeDirMode(dir, info.Mode())
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("inspect managed tools directory %q: %w", dir, err)

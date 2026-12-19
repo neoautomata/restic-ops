@@ -585,6 +585,9 @@ main() {
 
   setup_traps
 
+  reject_unsafe_dir_dest "${PREFIX}"
+  reject_unsafe_file_dest "${PREFIX}/restic-ops"
+
   # Add /usr/local/go/bin when root PATH omits Go.
   if [[ "${SKIP_BUILD}" -eq 0 ]]; then
     if ! command -v go >/dev/null 2>&1 && [[ -x "/usr/local/go/bin/go" ]]; then

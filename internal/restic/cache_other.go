@@ -17,7 +17,7 @@ func prepareTempCacheDir(tmpDir string, _ int) string {
 		return predictable
 	}
 	if errors.Is(err, os.ErrExist) {
-		if info, lerr := os.Lstat(predictable); lerr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+		if info, lerr := os.Lstat(predictable); lerr == nil && isRegularDirMode(info.Mode()) {
 			return predictable
 		}
 	}

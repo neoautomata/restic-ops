@@ -1166,4 +1166,55 @@ func TestSecurityBoundaryCapsAndSpecialFiles(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("directory mode checks reject NTFS junctions and non-directories", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			mode     os.FileMode
+			wantSafe bool
+			wantErr  string
+		}{
+			{
+				name:     "regular directory",
+				mode:     os.ModeDir | 0o755,
+				wantSafe: true,
+			},
+			{
+				name:     "NTFS directory junction",
+				mode:     os.ModeDir | os.ModeIrregular | 0o755,
+				wantSafe: false,
+				wantErr:  "must not be a symbolic link or junction",
+			},
+			{
+				name:     "symbolic link",
+				mode:     os.ModeSymlink | 0o777,
+				wantSafe: false,
+				wantErr:  "must not be a symbolic link",
+			},
+			{
+				name:     "regular file",
+				mode:     0o644,
+				wantSafe: false,
+				wantErr:  "is not a directory",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := isRegularDirMode(tc.mode); got != tc.wantSafe {
+					t.Fatalf("isRegularDirMode(%v) = %v, want %v", tc.mode, got, tc.wantSafe)
+				}
+				err := checkSafeDirMode("/tmp/tools", tc.mode)
+				if tc.wantSafe {
+					if err != nil {
+						t.Fatalf("checkSafeDirMode(%v) unexpected error: %v", tc.mode, err)
+					}
+					return
+				}
+				if !errors.Is(err, ErrUnsafePath) || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("checkSafeDirMode(%v) = %v, want ErrUnsafePath containing %q", tc.mode, err, tc.wantErr)
+				}
+			})
+		}
+	})
 }

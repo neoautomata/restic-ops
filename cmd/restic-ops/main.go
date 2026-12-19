@@ -622,15 +622,15 @@ func runValidateForOS(cfg *config.Config, goos string, stdout, stderr io.Writer)
 	if cfg.Tools.Managed {
 		toolsDir := filepath.Clean(cfg.Tools.Dir)
 		if info, err := os.Lstat(toolsDir); err == nil {
-			if info.Mode()&os.ModeSymlink != 0 {
-				errs = append(errs, fmt.Errorf("tools.dir %q must not be a symbolic link", cfg.Tools.Dir))
-			} else if !info.IsDir() {
-				errs = append(errs, fmt.Errorf("tools.dir %q is not a directory", cfg.Tools.Dir))
+			if modeErr := checkToolsDirMode(cfg.Tools.Dir, info.Mode()); modeErr != nil {
+				errs = append(errs, modeErr)
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, fmt.Errorf("tools.dir %q: %w", cfg.Tools.Dir, err))
 		}
 	}
+
+	stdoutFailed := false
 
 	checkBin := func(label, bin string) bool {
 		if strings.TrimSpace(bin) == "" {
@@ -652,7 +652,9 @@ func runValidateForOS(cfg *config.Config, goos string, stdout, stderr io.Writer)
 					return false
 				}
 			} else if errors.Is(err, os.ErrNotExist) {
-				writeStdout(stdout, stderr, fmt.Sprintf("NOTE: managed %s binary %q does not exist yet. Run \"restic-ops tools sync\" or start a backup to install it.\n", tool, bin))
+				if !writeStdout(stdout, stderr, fmt.Sprintf("NOTE: managed %s binary %q does not exist yet. Run \"restic-ops tools sync\" or start a backup to install it.\n", tool, bin)) {
+					stdoutFailed = true
+				}
 				return false
 			}
 		}
@@ -729,6 +731,9 @@ func runValidateForOS(cfg *config.Config, goos string, stdout, stderr io.Writer)
 		}
 		return 1
 	}
+	if stdoutFailed {
+		return 1
+	}
 
 	summary := fmt.Sprintf("Configuration is valid (host=%s, log_dir=%s, lock_dir=%s, auto_update=%t)\n",
 		cfg.Runtime.Hostname, cfg.Runtime.LogDir, cfg.Runtime.LockDir, cfg.Repository.AutoUpdate)
@@ -736,6 +741,19 @@ func runValidateForOS(cfg *config.Config, goos string, stdout, stderr io.Writer)
 		return 1
 	}
 	return 0
+}
+
+func checkToolsDirMode(rawDir string, mode os.FileMode) error {
+	if mode&os.ModeSymlink != 0 {
+		return fmt.Errorf("tools.dir %q must not be a symbolic link", rawDir)
+	}
+	if mode&os.ModeType != os.ModeDir {
+		if mode.IsDir() {
+			return fmt.Errorf("tools.dir %q must not be a symbolic link or junction", rawDir)
+		}
+		return fmt.Errorf("tools.dir %q is not a directory", rawDir)
+	}
+	return nil
 }
 
 func sortedProfileNames(profiles map[string]config.BackupProfile) []string {

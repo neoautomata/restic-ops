@@ -38,25 +38,21 @@ func (m *Manager) runSQLiteBackup(ctx context.Context, cfg config.SQLiteHookConf
 	if err != nil {
 		return fmt.Errorf("resolve sqlite source %q: %w", cfg.SourceDB, err)
 	}
-	srcInfo, err := os.Stat(srcPath)
-	if err != nil {
-		return fmt.Errorf("stat sqlite source %q: %w", srcPath, err)
-	}
-	if !srcInfo.Mode().IsRegular() {
-		return fmt.Errorf("sqlite source %q is not a regular file", srcPath)
-	}
-	if srcInfo.Size() == 0 {
-		return fmt.Errorf("sqlite source %q is empty", srcPath)
+	if _, err := validateSafeSQLiteSource(srcPath); err != nil {
+		return err
 	}
 
-	cleanDir := filepath.Clean(cfg.BackupDir)
-	if err := os.MkdirAll(cleanDir, 0o750); err != nil {
-		return fmt.Errorf("create backup directory %q: %w", cleanDir, err)
+	cleanDir, err := filepath.Abs(cfg.BackupDir)
+	if err != nil {
+		return fmt.Errorf("resolve backup directory %q: %w", cfg.BackupDir, err)
 	}
 
 	dateStr := m.now().Format("2006-01-02")
 	dest := filepath.Join(cleanDir, cfg.FilePrefix+dateStr+cfg.FileSuffix)
 	if err := validateSQLiteDest(dest); err != nil {
+		return err
+	}
+	if err := ensureSafeSQLiteBackupDir(cleanDir); err != nil {
 		return err
 	}
 
@@ -194,4 +190,107 @@ func validateSQLiteDest(path string) error {
 		}
 	}
 	return nil
+}
+
+func pathPrefixes(absPath string) []string {
+	cleaned := filepath.Clean(absPath)
+	vol := filepath.VolumeName(cleaned)
+	rest := cleaned[len(vol):]
+	sep := string(filepath.Separator)
+	root := vol + sep
+	trimmed := strings.TrimPrefix(rest, sep)
+	if trimmed == "" {
+		return []string{root}
+	}
+	parts := strings.Split(trimmed, sep)
+	prefixes := make([]string, 0, len(parts)+1)
+	prefixes = append(prefixes, root)
+	cur := root
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		prefixes = append(prefixes, cur)
+	}
+	return prefixes
+}
+
+func checkRealDirMode(label, path string, mode os.FileMode) error {
+	if mode&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s %q must not be a symbolic link", label, path)
+	}
+	if mode&os.ModeType != os.ModeDir {
+		if mode.IsDir() {
+			return fmt.Errorf("%s %q must not be a symbolic link or junction", label, path)
+		}
+		return fmt.Errorf("%s %q is not a directory", label, path)
+	}
+	return nil
+}
+
+func validateSafeSQLiteSource(srcPath string) (os.FileInfo, error) {
+	prefixes := pathPrefixes(srcPath)
+	for _, cur := range prefixes[:len(prefixes)-1] {
+		info, err := os.Lstat(cur)
+		if err != nil {
+			return nil, fmt.Errorf("stat sqlite source %q: %w", cur, err)
+		}
+		if err := checkRealDirMode("sqlite source ancestor", cur, info.Mode()); err != nil {
+			return nil, err
+		}
+	}
+	srcInfo, err := os.Lstat(srcPath)
+	if err != nil {
+		return nil, fmt.Errorf("stat sqlite source %q: %w", srcPath, err)
+	}
+	if srcInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("sqlite source %q must not be a symbolic link", srcPath)
+	}
+	if !srcInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("sqlite source %q is not a regular file", srcPath)
+	}
+	if srcInfo.Size() == 0 {
+		return nil, fmt.Errorf("sqlite source %q is empty", srcPath)
+	}
+	return srcInfo, nil
+}
+
+func ensureSafeSQLiteBackupDir(dir string) error {
+	prefixes := pathPrefixes(dir)
+	for _, cur := range prefixes {
+		label := "sqlite backup directory ancestor"
+		if cur == dir {
+			label = "sqlite backup directory"
+		}
+		info, err := os.Lstat(cur)
+		if err == nil {
+			if err := checkRealDirMode(label, cur, info.Mode()); err != nil {
+				return err
+			}
+			continue
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("stat backup directory %q: %w", cur, err)
+		}
+		mkErr := os.Mkdir(cur, 0o750)
+		if mkErr != nil {
+			if errors.Is(mkErr, os.ErrExist) {
+				reInfo, lerr := os.Lstat(cur)
+				if lerr != nil {
+					return fmt.Errorf("stat backup directory %q: %w", cur, lerr)
+				}
+				if err := checkRealDirMode(label, cur, reInfo.Mode()); err != nil {
+					return err
+				}
+				continue
+			}
+			return fmt.Errorf("create backup directory %q: %w", cur, mkErr)
+		}
+	}
+	finalInfo, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("stat backup directory %q: %w", dir, err)
+	}
+	return checkRealDirMode("sqlite backup directory", dir, finalInfo.Mode())
 }

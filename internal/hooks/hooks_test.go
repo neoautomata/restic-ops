@@ -483,6 +483,153 @@ func TestSQLiteHookValidationSymlinkRejectionAndFailFast(t *testing.T) {
 			t.Fatalf("expected fail-fast after 1 call, got %d calls", len(fr.calls))
 		}
 	})
+
+	t.Run("rejects symlinked source_db and ancestor directories", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			// Skip symlink tests on Windows because symlink creation requires elevated privileges.
+			t.Skip("symlink tests require Unix permissions")
+		}
+
+		realParent := filepath.Join(dir, "real-src-parent")
+		realNested := filepath.Join(realParent, "nested")
+		if err := os.MkdirAll(realNested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		realDB := filepath.Join(realNested, "app.db")
+		if err := os.WriteFile(realDB, []byte(sqliteHeader+"payload"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		symFile := filepath.Join(dir, "symlink-app.db")
+		if err := os.Symlink(realDB, symFile); err != nil {
+			t.Fatal(err)
+		}
+		symParent := filepath.Join(dir, "symlink-src-parent")
+		if err := os.Symlink(realNested, symParent); err != nil {
+			t.Fatal(err)
+		}
+		symGrandparent := filepath.Join(dir, "symlink-src-grandparent")
+		if err := os.Symlink(realParent, symGrandparent); err != nil {
+			t.Fatal(err)
+		}
+
+		symBackupTarget := filepath.Join(dir, "real-backup-target")
+		if err := os.MkdirAll(symBackupTarget, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		symBackupDir := filepath.Join(dir, "symlink-backup-dir")
+		if err := os.Symlink(symBackupTarget, symBackupDir); err != nil {
+			t.Fatal(err)
+		}
+
+		fileAsBackupDir := filepath.Join(dir, "file-not-dir")
+		if err := os.WriteFile(fileAsBackupDir, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cases := []struct {
+			name      string
+			sourceDB  string
+			backupDir string
+			wantErr   string
+		}{
+			{
+				name:      "symlinked source_db file",
+				sourceDB:  symFile,
+				backupDir: filepath.Join(dir, "out-sym-src"),
+				wantErr:   "must not be a symbolic link",
+			},
+			{
+				name:      "symlinked source_db parent directory",
+				sourceDB:  filepath.Join(symParent, "app.db"),
+				backupDir: filepath.Join(dir, "out-sym-parent"),
+				wantErr:   "must not be a symbolic link",
+			},
+			{
+				name:      "symlinked source_db grandparent directory",
+				sourceDB:  filepath.Join(symGrandparent, "nested", "app.db"),
+				backupDir: filepath.Join(dir, "out-sym-grandparent"),
+				wantErr:   "must not be a symbolic link",
+			},
+			{
+				name:      "symlinked backup_dir",
+				sourceDB:  validDB,
+				backupDir: symBackupDir,
+				wantErr:   "must not be a symbolic link",
+			},
+			{
+				name:      "symlinked ancestor of non-existent backup_dir",
+				sourceDB:  validDB,
+				backupDir: filepath.Join(symBackupDir, "nested", "child"),
+				wantErr:   "must not be a symbolic link",
+			},
+			{
+				name:      "regular file at backup_dir",
+				sourceDB:  validDB,
+				backupDir: fileAsBackupDir,
+				wantErr:   "is not a directory",
+			},
+			{
+				name:      "regular file at backup_dir ancestor",
+				sourceDB:  validDB,
+				backupDir: filepath.Join(fileAsBackupDir, "child"),
+				wantErr:   "is not a directory",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fr := &fakeRunner{}
+				mgr := NewManager(fr, func() time.Time { return time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC) }, true, nil)
+				err := mgr.RunPre(context.Background(), config.HooksConfig{
+					SQLite: []config.SQLiteHookConfig{{
+						Name:       tc.name,
+						SourceDB:   tc.sourceDB,
+						BackupDir:  tc.backupDir,
+						FilePrefix: "snap-",
+						FileSuffix: ".db",
+					}},
+				}, nil, nil)
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("got err=%v want substring %q", err, tc.wantErr)
+				}
+				if len(fr.calls) != 0 {
+					t.Fatalf("expected runner not to run, got %d calls", len(fr.calls))
+				}
+			})
+		}
+
+		if _, err := os.Lstat(filepath.Join(symBackupTarget, "nested")); !os.IsNotExist(err) {
+			t.Fatalf("expected no subdirectory created through symlinked backup_dir ancestor")
+		}
+	})
+
+	t.Run("checkRealDirMode rejects NTFS directory junction mode", func(t *testing.T) {
+		modeCases := []struct {
+			name    string
+			mode    os.FileMode
+			wantErr string
+		}{
+			{name: "regular directory", mode: os.ModeDir | 0o750},
+			{name: "symbolic link", mode: os.ModeSymlink | 0o777, wantErr: "must not be a symbolic link"},
+			{name: "NTFS directory junction", mode: os.ModeDir | os.ModeIrregular | 0o755, wantErr: "must not be a symbolic link or junction"},
+			{name: "regular file", mode: 0o600, wantErr: "is not a directory"},
+		}
+		for _, tc := range modeCases {
+			t.Run(tc.name, func(t *testing.T) {
+				err := checkRealDirMode("sqlite backup directory", "/tmp/example", tc.mode)
+				if tc.wantErr == "" {
+					if err != nil {
+						t.Fatalf("unexpected error: %v", err)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("got err=%v want substring %q", err, tc.wantErr)
+				}
+			})
+		}
+	})
 }
 
 func createTestSQLiteDB(t *testing.T, sqliteBin, path, rowValue string) {

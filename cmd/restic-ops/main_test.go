@@ -2124,3 +2124,87 @@ targets = ["` + filepath.ToSlash(dir) + `"]
 		}
 	})
 }
+
+type failFirstWriteWriter struct {
+	failed bool
+	err    error
+	buf    bytes.Buffer
+}
+
+func (w *failFirstWriteWriter) Write(p []byte) (int, error) {
+	if !w.failed {
+		w.failed = true
+		return 0, w.err
+	}
+	return w.buf.Write(p)
+}
+
+func TestCheckToolsDirModeAndValidateManagedNoteStdoutError(t *testing.T) {
+	t.Run("checkToolsDirMode rejects NTFS junctions and non-directories", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			mode    os.FileMode
+			wantErr string
+		}{
+			{name: "regular directory", mode: os.ModeDir | 0o755},
+			{name: "NTFS directory junction", mode: os.ModeDir | os.ModeIrregular | 0o755, wantErr: "must not be a symbolic link or junction"},
+			{name: "symbolic link", mode: os.ModeSymlink | 0o777, wantErr: "must not be a symbolic link"},
+			{name: "regular file", mode: 0o644, wantErr: "is not a directory"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				err := checkToolsDirMode("/tmp/tools", tc.mode)
+				if tc.wantErr == "" {
+					if err != nil {
+						t.Fatalf("unexpected error: %v", err)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("got err=%v want substring %q", err, tc.wantErr)
+				}
+			})
+		}
+	})
+
+	t.Run("validate returns exit 1 when managed binary NOTE stdout write fails", func(t *testing.T) {
+		dir := t.TempDir()
+		passFile := filepath.Join(dir, "pass")
+		if err := os.WriteFile(passFile, []byte("secret\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		toolsDir := filepath.Join(dir, "empty-tools")
+		if err := os.MkdirAll(toolsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		cfgPath := filepath.Join(dir, "managed-missing.toml")
+		body := `
+[repository]
+uri = "local:/tmp/repo"
+password_file = "` + filepath.ToSlash(passFile) + `"
+
+[tools]
+managed = true
+dir = "` + filepath.ToSlash(toolsDir) + `"
+
+[backup]
+targets = ["` + filepath.ToSlash(dir) + `"]
+`
+		if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		out := &failFirstWriteWriter{err: errors.New("stdout closed")}
+		var errBuf bytes.Buffer
+		if code := run([]string{"--config", cfgPath, "validate"}, nil, out, &errBuf); code != 1 {
+			t.Fatalf("expected exit 1 on NOTE stdout write failure, got code=%d out=%q err=%q", code, out.buf.String(), errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "stdout closed") {
+			t.Fatalf("expected stdout write error on stderr, got %q", errBuf.String())
+		}
+		if strings.Contains(out.buf.String(), "Configuration is valid") {
+			t.Fatalf("expected validate not to print valid summary after stdout write failure, got %q", out.buf.String())
+		}
+	})
+}

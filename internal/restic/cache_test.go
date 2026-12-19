@@ -442,3 +442,24 @@ env > "$TEST_ENV_FILE"
 		}
 	})
 }
+
+func TestIsRegularDirModeRejectsJunctions(t *testing.T) {
+	cases := []struct {
+		name string
+		mode os.FileMode
+		want bool
+	}{
+		{name: "regular directory", mode: os.ModeDir | 0o700, want: true},
+		{name: "NTFS directory junction", mode: os.ModeDir | os.ModeIrregular | 0o755, want: false},
+		{name: "symbolic link", mode: os.ModeSymlink | 0o777, want: false},
+		{name: "regular file", mode: 0o600, want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isRegularDirMode(tc.mode); got != tc.want {
+				t.Fatalf("isRegularDirMode(%v) = %v, want %v", tc.mode, got, tc.want)
+			}
+		})
+	}
+}

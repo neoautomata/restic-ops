@@ -138,3 +138,7 @@ func hasBlankAmbientCacheDir() bool {
 	val, ok := os.LookupEnv("RESTIC_CACHE_DIR")
 	return ok && strings.TrimSpace(val) == ""
 }
+
+func isRegularDirMode(mode os.FileMode) bool {
+	return mode&os.ModeType == os.ModeDir
+}
