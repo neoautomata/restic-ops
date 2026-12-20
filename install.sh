@@ -15,9 +15,11 @@ INSTALL_SYSTEMD=""
 SYSTEMD_CLIENT=0
 SYSTEMD_SERVER=0
 SKIP_BUILD=0
+VERSION=""
 PREFIX_SET=0
 CONFIG_DIR_SET=0
 TEMPLATE_SET=0
+VERSION_SET=0
 DEFERRED_TIMERS=()
 STAGING_DIR=""
 INFLIGHT_TMP_FILE=""
@@ -31,6 +33,7 @@ Options:
   --prefix <dir>          Binary directory (default: /usr/local/bin)
   --config-dir <dir>      Configuration directory (default: /etc/restic)
   --template <name>       Starter template: auto, client, proxmox, services, server (default: auto)
+  --version <string>      Build version override (default: YYYY.MM.DD_HHMM-<commit> or YYYY.MM.DD_HHMM)
   --systemd-client        Install and enable daily client backup timer
   --systemd-server        Install and enable server timers (daily, optional nas, export-metrics, unlock-stale)
   --skip-build            Install prebuilt ./restic-ops instead of building with Go
@@ -84,6 +87,36 @@ strip_trailing_slash() {
     p="${p%/}"
   done
   printf '%s' "${p}"
+}
+
+validate_version_arg() {
+  local val="$1"
+  if [[ -z "${val}" || ! "${val}" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+    echo "ERROR: Option --version must match ^[A-Za-z0-9._+-]+$." >&2
+    exit 2
+  fi
+}
+
+resolve_build_version() {
+  local explicit="${1-}"
+  local repo_dir="${2:-${SCRIPT_DIR}}"
+  local stamp="${3-}"
+  if [[ -n "${explicit}" ]]; then
+    printf '%s' "${explicit}"
+    return 0
+  fi
+  if [[ -z "${stamp}" ]]; then
+    stamp="$(date -u +%Y.%m.%d_%H%M)"
+  fi
+  local commit=""
+  if command -v git >/dev/null 2>&1; then
+    commit="$(git -C "${repo_dir}" rev-parse --short=7 HEAD 2>/dev/null || true)"
+  fi
+  if [[ "${commit}" =~ ^[0-9a-fA-F]+$ ]]; then
+    printf '%s-%s' "${stamp}" "${commit}"
+  else
+    printf '%s' "${stamp}"
+  fi
 }
 
 reject_symlink_ancestors() {
@@ -488,9 +521,11 @@ parse_args() {
   SYSTEMD_CLIENT=0
   SYSTEMD_SERVER=0
   SKIP_BUILD=0
+  VERSION=""
   PREFIX_SET=0
   CONFIG_DIR_SET=0
   TEMPLATE_SET=0
+  VERSION_SET=0
   DEFERRED_TIMERS=()
 
   while [[ "$#" -gt 0 ]]; do
@@ -526,6 +561,17 @@ parse_args() {
         require_option_value "$1" "$#" "${2-}"
         TEMPLATE="$2"
         TEMPLATE_SET=1
+        shift 2
+        ;;
+      --version)
+        if [[ "${VERSION_SET}" -ne 0 ]]; then
+          echo "ERROR: Pass --version only once." >&2
+          usage >&2
+          exit 2
+        fi
+        require_option_value "$1" "$#" "${2-}"
+        VERSION="$2"
+        VERSION_SET=1
         shift 2
         ;;
       --systemd-client)
@@ -570,6 +616,9 @@ parse_args() {
 
   validate_path_arg "--prefix" "${PREFIX}"
   validate_path_arg "--config-dir" "${CONFIG_DIR}"
+  if [[ "${VERSION_SET}" -ne 0 ]]; then
+    validate_version_arg "${VERSION}"
+  fi
   PREFIX="$(strip_trailing_slash "${PREFIX}")"
   CONFIG_DIR="$(strip_trailing_slash "${CONFIG_DIR}")"
   CONFIG_FILE="${CONFIG_DIR}/config.toml"
@@ -616,10 +665,12 @@ main() {
   if [[ "${SKIP_BUILD}" -eq 0 ]]; then
     ensure_staging_dir
     build_bin="${STAGING_DIR}/restic-ops"
-    echo "Building static restic-ops binary..."
+    local build_version
+    build_version="$(resolve_build_version "${VERSION}" "${SCRIPT_DIR}")"
+    echo "Building static restic-ops binary (${build_version})..."
     (
       cd -- "${SCRIPT_DIR}"
-      CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "${build_bin}" ./cmd/restic-ops
+      CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${build_version}" -o "${build_bin}" ./cmd/restic-ops
     )
   else
     build_bin="${SCRIPT_DIR}/restic-ops"

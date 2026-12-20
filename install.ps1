@@ -20,7 +20,7 @@ Install a prebuilt restic-ops.exe from the script directory instead of building 
 Register or update a daily scheduled task under NT AUTHORITY\SYSTEM.
 
 .PARAMETER Version
-Optional version string embedded into restic-ops.exe during build.
+Optional version override embedded into restic-ops.exe during build. When omitted, the installer builds YYYY.MM.DD_HHMM-<commit_hash> (or YYYY.MM.DD_HHMM when no Git commit hash is available).
 #>
 
 [CmdletBinding()]
@@ -214,6 +214,34 @@ function Assert-GoVersion {
     }
 }
 
+function Resolve-BuildVersion {
+    param(
+        [string]$ExplicitVersion = "",
+        [Parameter(Mandatory = $true)]
+        [string]$RepoDir
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitVersion)) {
+        return $ExplicitVersion.Trim()
+    }
+
+    $stamp = (Get-Date).ToUniversalTime().ToString("yyyy.MM.dd_HHmm")
+    $commit = ""
+    if (Get-Command git -ErrorAction SilentlyContinue) {
+        $rawCommit = & git -C $RepoDir rev-parse --short=7 HEAD 2>$null
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($rawCommit)) {
+            $candidate = ([string]$rawCommit).Trim()
+            if ($candidate -match '^[0-9a-fA-F]+\z') {
+                $commit = $candidate
+            }
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($commit)) {
+        return "$stamp-$commit"
+    }
+    return $stamp
+}
+
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     throw "InstallDir must not be empty."
 }
@@ -282,16 +310,14 @@ try {
             }
         }
 
-        $LdFlags = "-s -w"
-        if (-not [string]::IsNullOrWhiteSpace($Version)) {
-            $LdFlags = "-s -w -X main.version=$Version"
-        }
+        $EffectiveVersion = Resolve-BuildVersion -ExplicitVersion $Version -RepoDir $ScriptDir
+        $LdFlags = "-s -w -X main.version=$EffectiveVersion"
 
         $StagingDir = Join-Path ([System.IO.Path]::GetTempPath()) ("restic-ops-build-" + [System.Guid]::NewGuid().ToString("N"))
         New-Item -ItemType Directory -Path $StagingDir -Force | Out-Null
         $BuiltBin = Join-Path $StagingDir "restic-ops.exe"
 
-        Write-Host "Building static binary restic-ops.exe for Windows ($TargetArch)..."
+        Write-Host "Building static binary restic-ops.exe ($EffectiveVersion) for Windows ($TargetArch)..."
         $PrevCGO = $env:CGO_ENABLED
         $PrevGOOS = $env:GOOS
         $PrevGOARCH = $env:GOARCH

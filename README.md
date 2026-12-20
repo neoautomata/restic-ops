@@ -161,6 +161,7 @@ Import `examples/windows/restic-ops-task.xml` in Task Scheduler, or configure th
 | `--prefix <dir>`     | `/usr/local/bin` | Installs `restic-ops` into `<dir>` and updates `ExecStart` paths in systemd units.                         |
 | `--config-dir <dir>` | `/etc/restic`    | Stores `config.toml`, `conf.d/`, and `secrets/` in `<dir>` and updates systemd units.                      |
 | `--template <name>`  | `auto`           | Selects `auto`, `client`, `proxmox`, `services`, or `server`.                                              |
+| `--version <string>` | Auto             | Overrides `main.version`. Defaults to `YYYY.MM.DD_HHMM-<commit>` in Git, or `YYYY.MM.DD_HHMM` otherwise.   |
 | `--systemd-client`   | Off              | Installs and enables the daily client backup service and timer.                                            |
 | `--systemd-server`   | Off              | Installs and enables server timers (`daily`, `export-metrics`, `unlock-stale`, and `nas` when configured). |
 | `--skip-build`       | Off              | Installs a prebuilt `./restic-ops` binary instead of compiling with Go.                                    |
@@ -168,12 +169,12 @@ Import `examples/windows/restic-ops-task.xml` in Task Scheduler, or configure th
 
 ### Windows (`install.ps1`)
 
-| Parameter           | Default     | Behavior                                                                                                             |
-| ------------------- | ----------- | -------------------------------------------------------------------------------------------------------------------- |
-| `-InstallDir <dir>` | `C:\restic` | Sets the target directory and passes `--config-dir <dir>` to `init-config`. Rejects wildcard characters in the path. |
-| `-SkipBuild`        | Off         | Installs a prebuilt `restic-ops.exe` from the script directory instead of compiling.                                 |
-| `-RegisterTask`     | Off         | Creates or updates the daily `restic-ops Daily Backup` task under `NT AUTHORITY\SYSTEM`.                             |
-| `-Version <string>` | `""`        | Embeds `main.version` into the compiled `restic-ops.exe` binary via `-ldflags`.                                      |
+| Parameter           | Default     | Behavior                                                                                                                |
+| ------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `-InstallDir <dir>` | `C:\restic` | Sets the target directory and passes `--config-dir <dir>` to `init-config`. Rejects wildcard characters in the path.    |
+| `-SkipBuild`        | Off         | Installs a prebuilt `restic-ops.exe` from the script directory instead of compiling.                                    |
+| `-RegisterTask`     | Off         | Creates or updates the daily `restic-ops Daily Backup` task under `NT AUTHORITY\SYSTEM`.                                |
+| `-Version <string>` | Auto        | Overrides `main.version` via `-ldflags`. Defaults to `YYYY.MM.DD_HHMM-<commit>` in Git, or `YYYY.MM.DD_HHMM` otherwise. |
 
 ## CLI Reference
 
@@ -423,7 +424,7 @@ go test -race -count=1 ./...
 go vet ./...
 ```
 
-Cross-compile static binaries for Linux and Windows:
+Cross-compile static binaries for Linux and Windows (Go stamps Git VCS metadata as `YYYY.MM.DD_HHMM-<commit>` automatically, or pass `-X main.version=...` for builds outside Git):
 
 ```bash
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o restic-ops ./cmd/restic-ops

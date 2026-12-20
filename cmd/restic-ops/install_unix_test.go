@@ -176,6 +176,73 @@ func TestInstallShCheckGoVersion(t *testing.T) {
 	}
 }
 
+func TestInstallShResolveBuildVersion(t *testing.T) {
+	installSh, _ := locateInstallSh(t)
+
+	t.Run("explicit override takes precedence", func(t *testing.T) {
+		code, out, errOut := runBash(t, `source "$1"; resolve_build_version "2026.12.20_1324-custom" "$2" "2026.01.01_0000"`, nil, installSh, t.TempDir())
+		if code != 0 || out != "2026.12.20_1324-custom" {
+			t.Fatalf("resolve_build_version explicit = code %d out=%q err=%q", code, out, errOut)
+		}
+	})
+
+	t.Run("non-git directory formats YYYY.MM.DD_HHMM", func(t *testing.T) {
+		code, out, errOut := runBash(t, `source "$1"; resolve_build_version "" "$2" "2026.12.20_1324"`, nil, installSh, t.TempDir())
+		if code != 0 || out != "2026.12.20_1324" {
+			t.Fatalf("resolve_build_version non-git = code %d out=%q err=%q", code, out, errOut)
+		}
+	})
+
+	t.Run("git repository formats YYYY.MM.DD_HHMM-commit", func(t *testing.T) {
+		if _, err := exec.LookPath("git"); err != nil {
+			// Skip when git is absent from PATH because this subtest initializes a real repository.
+			t.Skip("git is not installed in PATH")
+		}
+		repoDir := t.TempDir()
+		setup := `
+set -euo pipefail
+git -C "$1" init -q
+git -C "$1" config user.email "test@example.com"
+git -C "$1" config user.name "Test"
+printf 'hello\n' > "$1/file.txt"
+git -C "$1" add file.txt
+git -C "$1" commit -q -m "initial"
+git -C "$1" rev-parse --short=7 HEAD
+`
+		code, hashOut, errOut := runBash(t, setup, nil, repoDir)
+		if code != 0 {
+			t.Fatalf("git init/commit failed: code=%d err=%q", code, errOut)
+		}
+		wantHash := strings.TrimSpace(hashOut)
+		code, out, errOut := runBash(t, `source "$1"; resolve_build_version "" "$2" "2026.12.20_1324"`, nil, installSh, repoDir)
+		want := "2026.12.20_1324-" + wantHash
+		if code != 0 || out != want {
+			t.Fatalf("resolve_build_version git = code %d out=%q, want %q (err=%q)", code, out, want, errOut)
+		}
+	})
+
+	t.Run("parse_args validates --version", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			args     string
+			wantCode int
+		}{
+			{name: "valid version", args: `--version 2026.12.20_1324-abc1234`, wantCode: 0},
+			{name: "duplicate version", args: `--version 1.0 --version 2.0`, wantCode: 2},
+			{name: "invalid whitespace", args: `--version "1.0 bad"`, wantCode: 2},
+			{name: "missing value", args: `--version`, wantCode: 2},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				code, _, errOut := runBash(t, `source "$1"; parse_args `+tc.args, nil, installSh)
+				if code != tc.wantCode {
+					t.Fatalf("parse_args %s = code %d, want %d (err=%q)", tc.args, code, tc.wantCode, errOut)
+				}
+			})
+		}
+	})
+}
+
 func TestInstallShDestinationSafetyChecks(t *testing.T) {
 	installSh, _ := locateInstallSh(t)
 	dir := t.TempDir()

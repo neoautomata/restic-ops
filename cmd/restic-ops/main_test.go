@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -278,9 +279,100 @@ func TestPureParsersAndSingleUseFlags(t *testing.T) {
 	})
 }
 
+func TestResolveVersion(t *testing.T) {
+	tests := []struct {
+		name     string
+		explicit string
+		info     *debug.BuildInfo
+		hasInfo  bool
+		want     string
+	}{
+		{
+			name:     "explicit ldflags overrides BuildInfo",
+			explicit: "2026.12.20_1324-abc1234",
+			info: &debug.BuildInfo{
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.time", Value: "2026-01-01T00:00:00Z"},
+					{Key: "vcs.revision", Value: "ffffffffffffffff"},
+				},
+			},
+			hasInfo: true,
+			want:    "2026.12.20_1324-abc1234",
+		},
+		{
+			name:     "explicit ldflags trims whitespace",
+			explicit: "  2026.12.20_1324  ",
+			want:     "2026.12.20_1324",
+		},
+		{
+			name: "vcs time and full revision formats YYYY.MM.DD_HHMM-short7",
+			info: &debug.BuildInfo{
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.time", Value: "2026-12-20T15:24:57+02:00"},
+					{Key: "vcs.revision", Value: "0123456789abcdef0123456789abcdef01234567"},
+				},
+			},
+			hasInfo: true,
+			want:    "2026.12.20_1324-0123456",
+		},
+		{
+			name: "vcs time with short revision preserves revision",
+			info: &debug.BuildInfo{
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.time", Value: "2026-12-20T13:24:00Z"},
+					{Key: "vcs.revision", Value: "abc12"},
+				},
+			},
+			hasInfo: true,
+			want:    "2026.12.20_1324-abc12",
+		},
+		{
+			name: "vcs time without revision omits commit hash",
+			info: &debug.BuildInfo{
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.time", Value: "2026-12-20T13:24:00Z"},
+				},
+			},
+			hasInfo: true,
+			want:    "2026.12.20_1324",
+		},
+		{
+			name: "invalid vcs time with revision falls back to dev-hash",
+			info: &debug.BuildInfo{
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.time", Value: "not-a-time"},
+					{Key: "vcs.revision", Value: "deadbeefcafebabe"},
+				},
+			},
+			hasInfo: true,
+			want:    "dev-deadbee",
+		},
+		{
+			name:    "no build info falls back to dev",
+			hasInfo: false,
+			want:    "dev",
+		},
+		{
+			name:    "empty build settings falls back to dev",
+			info:    &debug.BuildInfo{},
+			hasInfo: true,
+			want:    "dev",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveVersion(tc.explicit, tc.info, tc.hasInfo)
+			if got != tc.want {
+				t.Fatalf("resolveVersion(%q) = %q, want %q", tc.explicit, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestCLIVersionHelpAndStrictSubcommandParsing(t *testing.T) {
 	var out, errBuf bytes.Buffer
-	if code := run([]string{"--version"}, nil, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "restic-ops "+version+" ") {
+	if code := run([]string{"--version"}, nil, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "restic-ops "+effectiveVersion()+" ") {
 		t.Fatalf("--version failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
 

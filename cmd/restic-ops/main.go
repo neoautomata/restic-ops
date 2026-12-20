@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,7 +31,54 @@ import (
 
 const resticMinUnlockAge = 30 * time.Minute
 
-var version = "2026.12.05_2"
+// version stores an optional build-time override set via -ldflags="-X main.version=...".
+var version = ""
+
+func effectiveVersion() string {
+	info, ok := debug.ReadBuildInfo()
+	return resolveVersion(version, info, ok)
+}
+
+func resolveVersion(explicit string, info *debug.BuildInfo, hasInfo bool) string {
+	if v := strings.TrimSpace(explicit); v != "" {
+		return v
+	}
+	if !hasInfo || info == nil {
+		return "dev"
+	}
+
+	var vcsTime, vcsRev string
+	for _, setting := range info.Settings {
+		switch setting.Key {
+		case "vcs.time":
+			vcsTime = strings.TrimSpace(setting.Value)
+		case "vcs.revision":
+			vcsRev = strings.TrimSpace(setting.Value)
+		}
+	}
+
+	if len(vcsRev) > 7 {
+		vcsRev = vcsRev[:7]
+	}
+
+	var stamp string
+	if vcsTime != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, vcsTime); err == nil {
+			stamp = parsed.UTC().Format("2006.01.02_1504")
+		}
+	}
+
+	switch {
+	case stamp != "" && vcsRev != "":
+		return stamp + "-" + vcsRev
+	case stamp != "":
+		return stamp
+	case vcsRev != "":
+		return "dev-" + vcsRev
+	default:
+		return "dev"
+	}
+}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
@@ -165,7 +213,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			writeErrf(stderr, "ERROR: --version does not accept arguments: %s\n", strings.Join(globalFlags.Args(), " "))
 			return 2
 		}
-		if !writeStdout(stdout, stderr, fmt.Sprintf("restic-ops %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)) {
+		if !writeStdout(stdout, stderr, fmt.Sprintf("restic-ops %s (%s/%s)\n", effectiveVersion(), runtime.GOOS, runtime.GOARCH)) {
 			return 1
 		}
 		return 0
@@ -1166,7 +1214,7 @@ func buildService(cfg *config.Config, quiet bool, stdout, stderr io.Writer) (*op
 
 	return ops.NewService(ops.Dependencies{
 		Config:     cfg,
-		Version:    version,
+		Version:    effectiveVersion(),
 		Metrics:    metricsClient,
 		Logs:       logShipper,
 		ConsoleOut: consoleOut,
