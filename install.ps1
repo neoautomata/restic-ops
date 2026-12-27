@@ -113,22 +113,96 @@ function Assert-NotReparsePoint {
     }
 }
 
-function Assert-NoReparseDescendants {
+function Invoke-SetAclWithRecovery {
     param(
         [Parameter(Mandatory = $true)]
-        [string]$Path
+        [string]$Path,
+        [Parameter(Mandatory = $true)]
+        [System.Security.AccessControl.FileSystemSecurity]$Acl
+    )
+
+    try {
+        Set-Acl -LiteralPath $Path -AclObject $Acl
+    } catch {
+        $ex = $_.Exception
+        $isAccessDenied = ($ex -is [System.UnauthorizedAccessException]) -or
+            ($null -ne $ex.InnerException -and $ex.InnerException -is [System.UnauthorizedAccessException])
+        if (-not $isAccessDenied) {
+            throw
+        }
+
+        # Take ownership as Administrators when a restrictive DACL blocks Set-Acl.
+        & takeown /F $Path /A | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "takeown failed on $Path."
+        }
+        Set-Acl -LiteralPath $Path -AclObject $Acl
+    }
+}
+
+function Set-RestrictedFileAcl {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+        [switch]$AllowUsersRead
+    )
+
+    Assert-NotReparsePoint -Path $Path -ExpectedType File
+
+    $acl = New-Object System.Security.AccessControl.FileSecurity
+    $acl.SetAccessRuleProtection($true, $false)
+
+    $noInherit = [System.Security.AccessControl.InheritanceFlags]::None
+    $noProp = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+    $full = [System.Security.AccessControl.FileSystemRights]::FullControl
+    $readExec = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute
+
+    $sysSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18")
+    $adminSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid, $full, $noInherit, $noProp, $allow)))
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, $full, $noInherit, $noProp, $allow)))
+    if ($AllowUsersRead) {
+        $usersSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-545")
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usersSid, $readExec, $noInherit, $noProp, $allow)))
+    }
+
+    Invoke-SetAclWithRecovery -Path $Path -Acl $acl
+}
+
+function Set-RestrictedDirectoryAcl {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+        [switch]$AllowUsersRead,
+        [switch]$Recurse
     )
 
     $fullPath = [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
-    $rootAttrs = Get-ExistingAttributes -Path $fullPath
-    if ($null -eq $rootAttrs) {
+    Assert-NotReparsePoint -Path $fullPath -ExpectedType Directory
+
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+
+    $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    $noProp = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+    $full = [System.Security.AccessControl.FileSystemRights]::FullControl
+    $readExec = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute
+
+    $sysSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18")
+    $adminSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid, $full, $inherit, $noProp, $allow)))
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminSid, $full, $inherit, $noProp, $allow)))
+    if ($AllowUsersRead) {
+        $usersSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-545")
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usersSid, $readExec, $inherit, $noProp, $allow)))
+    }
+
+    Invoke-SetAclWithRecovery -Path $fullPath -Acl $acl
+
+    if (-not $Recurse) {
         return
-    }
-    if (($rootAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw "Path $fullPath must not be a symlink or junction."
-    }
-    if (($rootAttrs -band [System.IO.FileAttributes]::Directory) -eq 0) {
-        throw "Path $fullPath must be a directory."
     }
 
     $pending = New-Object System.Collections.Generic.Queue[string]
@@ -137,13 +211,20 @@ function Assert-NoReparseDescendants {
     while ($pending.Count -gt 0) {
         $cur = $pending.Dequeue()
         foreach ($entry in [System.IO.Directory]::EnumerateFileSystemEntries($cur)) {
-            # Check reparse attributes on each direct child before descending into subdirectories.
+            # Check reparse attributes on each direct child before modifying its ACL or descending.
             $attrs = [System.IO.File]::GetAttributes($entry)
             if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
                 throw "Descendant path $entry must not be a symlink or junction."
             }
             if (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) {
+                $childDirAcl = New-Object System.Security.AccessControl.DirectorySecurity
+                $childDirAcl.SetAccessRuleProtection($false, $false)
+                Invoke-SetAclWithRecovery -Path $entry -Acl $childDirAcl
                 $pending.Enqueue($entry)
+            } else {
+                $childFileAcl = New-Object System.Security.AccessControl.FileSecurity
+                $childFileAcl.SetAccessRuleProtection($false, $false)
+                Invoke-SetAclWithRecovery -Path $entry -Acl $childFileAcl
             }
         }
     }
@@ -374,12 +455,9 @@ try {
     }
 
     # Restrict InstallDir immediately so standard users cannot replace restic-ops.exe or config.toml.
-    # Universal SIDs: *S-1-5-18 (SYSTEM), *S-1-5-32-544 (Administrators), *S-1-5-32-545 (Users).
+    # Universal SIDs: S-1-5-18 (SYSTEM), S-1-5-32-544 (Administrators), S-1-5-32-545 (Users).
     Write-Host "Restricting NTFS permissions on $InstallDir..."
-    & icacls $InstallDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /L | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "icacls failed on $InstallDir."
-    }
+    Set-RestrictedDirectoryAcl -Path $InstallDir -AllowUsersRead
 
     foreach ($dir in @($ConfDDir, $SecretsDir, $LogsDir, $LocksDir)) {
         Assert-NotReparsePoint -Path $dir -ExpectedType Directory
@@ -398,10 +476,7 @@ try {
     if (-not [string]::Equals($ResolvedSrc, $ResolvedDest, [System.StringComparison]::OrdinalIgnoreCase)) {
         $InFlightTempBinary = Join-Path $InstallDir ("restic-ops.exe.tmp." + [System.Guid]::NewGuid().ToString("N"))
         Copy-Item -LiteralPath $BuiltBin -Destination $InFlightTempBinary -Force
-        & icacls $InFlightTempBinary /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" /L | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "icacls failed on $InFlightTempBinary."
-        }
+        Set-RestrictedFileAcl -Path $InFlightTempBinary -AllowUsersRead
         Assert-NotReparsePoint -Path $BinaryDest -ExpectedType File
         Move-Item -LiteralPath $InFlightTempBinary -Destination $BinaryDest -Force
         $InFlightTempBinary = $null
@@ -409,30 +484,17 @@ try {
     } else {
         Write-Host "Binary is already at $BinaryDest."
         # Restrict the binary itself so pre-existing files cannot retain loose write permissions.
-        & icacls $BinaryDest /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" /L | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "icacls failed on $BinaryDest."
-        }
+        Set-RestrictedFileAcl -Path $BinaryDest -AllowUsersRead
     }
 
     # Allow standard users to read conf.d for restic-ops inspect. Restrict writes to SYSTEM and Administrators.
-    Assert-NotReparsePoint -Path $ConfDDir -ExpectedType Directory
-    Assert-NoReparseDescendants -Path $ConfDDir
     Write-Host "Restricting NTFS permissions on $ConfDDir..."
-    & icacls $ConfDDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /T /L | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "icacls failed on $ConfDDir."
-    }
+    Set-RestrictedDirectoryAcl -Path $ConfDDir -AllowUsersRead -Recurse
 
     # Restrict secrets, logs, and locks to SYSTEM and Administrators only.
     foreach ($privDir in @($SecretsDir, $LogsDir, $LocksDir)) {
-        Assert-NotReparsePoint -Path $privDir -ExpectedType Directory
-        Assert-NoReparseDescendants -Path $privDir
         Write-Host "Restricting NTFS permissions on $privDir..."
-        & icacls $privDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /T /L | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "icacls failed on $privDir."
-        }
+        Set-RestrictedDirectoryAcl -Path $privDir -Recurse
     }
 
     foreach ($sec in $SecretNames) {
@@ -455,11 +517,7 @@ try {
         Write-Host "Keeping existing configuration at $ConfigFile."
     }
 
-    Assert-NotReparsePoint -Path $ConfigFile -ExpectedType File
-    & icacls $ConfigFile /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" /L | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "icacls failed on $ConfigFile."
-    }
+    Set-RestrictedFileAcl -Path $ConfigFile -AllowUsersRead
 
     if (Test-Path -LiteralPath $ResticBin -PathType Container) {
         throw "The restic binary path $ResticBin must be a file, not a directory."
