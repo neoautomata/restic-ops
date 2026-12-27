@@ -94,16 +94,17 @@ Pass `-SkipBuild` to install a prebuilt `restic-ops.exe` binary beside `install.
 
 1. Save the Windows `restic` release executable as `C:\restic\restic.exe`.
 
-1. Run `install.ps1` in an elevated PowerShell session:
+1. Run `install.ps1` in an elevated PowerShell session.
+   Pass `-ExecutionPolicy Bypass` so PowerShell runs the unsigned script once without changing the system execution policy:
 
    ```powershell
-   .\install.ps1 -RegisterTask
+   powershell -ExecutionPolicy Bypass -File .\install.ps1 -RegisterTask
    ```
 
    To install a prebuilt `restic-ops.exe` beside `install.ps1`, pass `-SkipBuild`:
 
    ```powershell
-   .\install.ps1 -SkipBuild -RegisterTask
+   powershell -ExecutionPolicy Bypass -File .\install.ps1 -SkipBuild -RegisterTask
    ```
 
    `install.ps1` validates the Go version against `go.mod` when building and rejects wildcard characters in `-InstallDir`.
