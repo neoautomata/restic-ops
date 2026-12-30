@@ -111,9 +111,9 @@ func (m *Metadata) Validate() error {
 		return fmt.Errorf("unsupported self-update template %q", m.Template)
 	}
 	switch m.Systemd {
-	case "", "client", "server":
+	case "client", "server", "none":
 	default:
-		return fmt.Errorf("unsupported self-update systemd mode %q", m.Systemd)
+		return fmt.Errorf("unsupported self-update systemd mode %q (want client, server, or none)", m.Systemd)
 	}
 	return nil
 }
@@ -138,7 +138,7 @@ func (m *Metadata) InstallArgs() []string {
 		args = append(args, "--systemd-client")
 	case "server":
 		args = append(args, "--systemd-server")
-	default:
+	case "none":
 		args = append(args, "--no-systemd")
 	}
 	return args

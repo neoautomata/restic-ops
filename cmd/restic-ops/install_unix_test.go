@@ -154,7 +154,7 @@ func TestInstallShCLIOptionParsing(t *testing.T) {
 	}{
 		{name: "systemd client", flag: "--systemd-client", want: "client"},
 		{name: "systemd server", flag: "--systemd-server", want: "server"},
-		{name: "no systemd", flag: "--no-systemd", want: ""},
+		{name: "no systemd", flag: "--no-systemd", want: "none"},
 	}
 	for _, tc := range validSystemdCases {
 		t.Run("accept_"+tc.name, func(t *testing.T) {
@@ -174,8 +174,9 @@ func TestInstallShCLIOptionParsing(t *testing.T) {
 		}{
 			{name: "saved client", content: "repo_dir = \"/opt/repo\"\nsystemd = \"client\"\n", want: "client"},
 			{name: "saved server", content: "repo_dir = \"/opt/repo\"\nsystemd = \"server\"\n", want: "server"},
-			{name: "saved empty", content: "repo_dir = \"/opt/repo\"\nsystemd = \"\"\n", want: ""},
+			{name: "saved none", content: "repo_dir = \"/opt/repo\"\nsystemd = \"none\"\n", want: "none"},
 			{name: "saved single-quoted", content: "repo_dir = '/opt/repo'\nsystemd = 'client'\n", want: "client"},
+			{name: "saved empty", content: "repo_dir = \"/opt/repo\"\nsystemd = \"\"\n", wantErr: 2},
 			{name: "missing systemd key", content: "repo_dir = \"/opt/repo\"\n", wantErr: 2},
 			{name: "invalid systemd value", content: "repo_dir = \"/opt/repo\"\nsystemd = \"both\"\n", wantErr: 2},
 		}

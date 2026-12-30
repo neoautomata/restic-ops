@@ -405,7 +405,7 @@ install_tmpfiles_entry() {
   local tmpfiles_dir="/etc/tmpfiles.d"
   local tmpfiles_conf="${tmpfiles_dir}/restic-ops.conf"
 
-  if [[ ! -d "${tmpfiles_dir}" && ! -L "${tmpfiles_dir}" && -z "${INSTALL_SYSTEMD}" ]]; then
+  if [[ ! -d "${tmpfiles_dir}" && ! -L "${tmpfiles_dir}" && ( -z "${INSTALL_SYSTEMD}" || "${INSTALL_SYSTEMD}" == "none" ) ]]; then
     return 0
   fi
 
@@ -513,7 +513,7 @@ read_saved_systemd_mode() {
   fi
 
   case "${val}" in
-    ""|client|server)
+    client|server|none)
       printf '%s' "${val}"
       return 0
       ;;
@@ -751,7 +751,7 @@ parse_args() {
         ;;
       --no-systemd)
         SYSTEMD_NONE=1
-        INSTALL_SYSTEMD=""
+        INSTALL_SYSTEMD="none"
         shift
         ;;
       --skip-build)
@@ -811,7 +811,7 @@ parse_args() {
       case "${saved_systemd}" in
         client) SYSTEMD_CLIENT=1 ;;
         server) SYSTEMD_SERVER=1 ;;
-        "") SYSTEMD_NONE=1 ;;
+        none) SYSTEMD_NONE=1 ;;
       esac
     else
       echo "ERROR: Pass one of --systemd-client, --systemd-server, or --no-systemd." >&2
@@ -830,7 +830,7 @@ main() {
   fi
 
   if [[ "${SYSTEMD_FROM_SELF_UPDATE}" -eq 1 ]]; then
-    echo "Using saved systemd mode from ${CONFIG_DIR}/self-update.toml (${INSTALL_SYSTEMD:-none})."
+    echo "Using saved systemd mode from ${CONFIG_DIR}/self-update.toml (${INSTALL_SYSTEMD})."
   fi
 
   setup_traps
@@ -931,7 +931,7 @@ main() {
   install_tmpfiles_entry
   install_self_update_metadata "${SCRIPT_DIR}"
 
-  if [[ -n "${INSTALL_SYSTEMD}" ]]; then
+  if [[ "${INSTALL_SYSTEMD}" == "client" || "${INSTALL_SYSTEMD}" == "server" ]]; then
     install_systemd_units "${INSTALL_SYSTEMD}"
   fi
 

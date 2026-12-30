@@ -73,19 +73,14 @@ systemd = "server"
 		}
 	})
 
-	t.Run("empty systemd mode passes --no-systemd", func(t *testing.T) {
-		for _, raw := range []string{
-			"repo_dir = \"/srv/restic-ops\"\n",
-			"repo_dir = \"/srv/restic-ops\"\nsystemd = \"\"\n",
-		} {
-			meta, err := ParseMetadata([]byte(raw))
-			if err != nil {
-				t.Fatalf("ParseMetadata(%q) failed: %v", raw, err)
-			}
-			wantArgs := []string{"--no-systemd"}
-			if got := meta.InstallArgs(); !reflect.DeepEqual(got, wantArgs) {
-				t.Fatalf("InstallArgs() = %#v, want %#v", got, wantArgs)
-			}
+	t.Run("none systemd mode passes --no-systemd", func(t *testing.T) {
+		meta, err := ParseMetadata([]byte("repo_dir = \"/srv/restic-ops\"\nsystemd = \"none\"\n"))
+		if err != nil {
+			t.Fatalf("ParseMetadata failed: %v", err)
+		}
+		wantArgs := []string{"--no-systemd"}
+		if got := meta.InstallArgs(); !reflect.DeepEqual(got, wantArgs) {
+			t.Fatalf("InstallArgs() = %#v, want %#v", got, wantArgs)
 		}
 	})
 
@@ -93,14 +88,16 @@ systemd = "server"
 		name string
 		raw  string
 	}{
-		{name: "missing repo_dir", raw: `prefix = "/usr/local/bin"`},
-		{name: "relative repo_dir", raw: `repo_dir = "relative/path"`},
-		{name: "relative prefix", raw: "repo_dir = \"/opt/repo\"\nprefix = \"bin\"\n"},
-		{name: "relative config_dir", raw: "repo_dir = \"/opt/repo\"\nconfig_dir = \"etc\"\n"},
-		{name: "relative bash_completion_dir", raw: "repo_dir = \"/opt/repo\"\nbash_completion_dir = \"comp\"\n"},
-		{name: "invalid template", raw: "repo_dir = \"/opt/repo\"\ntemplate = \"windows\"\n"},
+		{name: "missing repo_dir", raw: "prefix = \"/usr/local/bin\"\nsystemd = \"none\"\n"},
+		{name: "relative repo_dir", raw: "repo_dir = \"relative/path\"\nsystemd = \"none\"\n"},
+		{name: "relative prefix", raw: "repo_dir = \"/opt/repo\"\nprefix = \"bin\"\nsystemd = \"none\"\n"},
+		{name: "relative config_dir", raw: "repo_dir = \"/opt/repo\"\nconfig_dir = \"etc\"\nsystemd = \"none\"\n"},
+		{name: "relative bash_completion_dir", raw: "repo_dir = \"/opt/repo\"\nbash_completion_dir = \"comp\"\nsystemd = \"none\"\n"},
+		{name: "invalid template", raw: "repo_dir = \"/opt/repo\"\ntemplate = \"windows\"\nsystemd = \"none\"\n"},
+		{name: "missing systemd", raw: "repo_dir = \"/opt/repo\"\n"},
+		{name: "empty systemd", raw: "repo_dir = \"/opt/repo\"\nsystemd = \"\"\n"},
 		{name: "invalid systemd", raw: "repo_dir = \"/opt/repo\"\nsystemd = \"both\"\n"},
-		{name: "unknown key", raw: "repo_dir = \"/opt/repo\"\nextra = \"nope\"\n"},
+		{name: "unknown key", raw: "repo_dir = \"/opt/repo\"\nsystemd = \"none\"\nextra = \"nope\"\n"},
 		{name: "invalid toml", raw: "repo_dir = [unclosed"},
 	}
 	for _, tc := range invalidCases {
@@ -123,7 +120,7 @@ func TestLoadMetadataSecurityChecks(t *testing.T) {
 	})
 
 	validFile := filepath.Join(dir, "valid.toml")
-	if err := os.WriteFile(validFile, []byte("repo_dir = \"/opt/restic-ops\"\n"), 0o644); err != nil {
+	if err := os.WriteFile(validFile, []byte("repo_dir = \"/opt/restic-ops\"\nsystemd = \"none\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if meta, err := LoadMetadata(validFile); err != nil || meta.RepoDir != "/opt/restic-ops" {
@@ -143,7 +140,7 @@ func TestLoadMetadataSecurityChecks(t *testing.T) {
 
 		t.Run("reject world-writable file", func(t *testing.T) {
 			loose := filepath.Join(dir, "loose.toml")
-			if err := os.WriteFile(loose, []byte("repo_dir = \"/opt/restic-ops\"\n"), 0o666); err != nil {
+			if err := os.WriteFile(loose, []byte("repo_dir = \"/opt/restic-ops\"\nsystemd = \"none\"\n"), 0o666); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.Chmod(loose, 0o666); err != nil {
@@ -446,6 +443,7 @@ git clone -q "` + remoteDir + `" "` + cloneDir + `"
 		ConfigDir:         "/etc/restic",
 		BashCompletionDir: "/usr/share/bash-completion/completions",
 		Template:          "auto",
+		Systemd:           "none",
 	}
 	u := &Updater{
 		Runner: runner.ExecRunner{},

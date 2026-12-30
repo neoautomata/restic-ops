@@ -67,7 +67,7 @@ func TestEnsureSelfUpdateCooldownAndErrorHandling(t *testing.T) {
 	})
 
 	metaPath := selfupdate.MetadataPath(cfgPath)
-	if err := os.WriteFile(metaPath, []byte("repo_dir = \"/opt/restic-ops\"\n"), 0o644); err != nil {
+	if err := os.WriteFile(metaPath, []byte("repo_dir = \"/opt/restic-ops\"\nsystemd = \"none\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
