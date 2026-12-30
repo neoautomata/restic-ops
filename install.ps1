@@ -4,7 +4,7 @@
 Install restic-ops on Windows hosts.
 
 .DESCRIPTION
-This script builds or copies restic-ops.exe into the target directory.
+This script installs a prebuilt restic-ops.exe from the script directory when present, or builds it with Go.
 It creates the conf.d, secrets, logs, and locks subdirectories.
 It restricts directory permissions with universal Windows SIDs.
 It generates config.toml when absent.
@@ -14,7 +14,7 @@ When you pass -RegisterTask, it registers a daily scheduled task under NT AUTHOR
 Target directory for restic-ops.exe and config.toml. The default path is C:\restic.
 
 .PARAMETER SkipBuild
-Install a prebuilt restic-ops.exe from the script directory instead of building with Go.
+Require a prebuilt restic-ops.exe in the script directory and fail if absent.
 
 .PARAMETER RegisterTask
 Register or update a daily scheduled task under NT AUTHORITY\SYSTEM.
@@ -369,9 +369,15 @@ $SecretNames = @("repo", "repo_pass", "access_key", "secret_key")
 $StagingDir = $null
 $InFlightTempBinary = $null
 try {
-    if (-not $SkipBuild) {
+    $UsePrebuilt = $SkipBuild.IsPresent
+    if (-not $UsePrebuilt -and (Test-Path -LiteralPath $BuiltBin -PathType Leaf)) {
+        $UsePrebuilt = $true
+        Write-Host "Found prebuilt binary at $BuiltBin. Skipping Go build."
+    }
+
+    if (-not $UsePrebuilt) {
         if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
-            throw "PATH does not contain go. Install Go or pass -SkipBuild."
+            throw "PATH does not contain go. Install Go or place restic-ops.exe beside install.ps1."
         }
         Assert-GoVersion -GoModPath (Join-Path $ScriptDir "go.mod")
 
@@ -436,6 +442,10 @@ try {
     }
     if (-not (Test-Path -LiteralPath $BuiltBin -PathType Leaf)) {
         throw "The binary does not exist at $BuiltBin."
+    }
+    $BuiltAttrs = Get-ExistingAttributes -Path $BuiltBin
+    if ($null -ne $BuiltAttrs -and ($BuiltAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "The binary path $BuiltBin must not be a symlink or junction."
     }
 
     # Check all managed paths and ancestors before creating directories or modifying ACLs.

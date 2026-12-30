@@ -89,8 +89,31 @@ Pass `--skip-build` to install a prebuilt `./restic-ops` binary without Go.
 
 ### Windows
 
-Building from source requires `Go 1.27.4+`.
-Pass `-SkipBuild` to install a prebuilt `restic-ops.exe` binary beside `install.ps1`.
+`install.ps1` detects a prebuilt `restic-ops.exe` in the same directory and installs it without Go.
+When `restic-ops.exe` is absent, `install.ps1` builds from source with `Go 1.27.4+`.
+
+#### Cross-Compile for Windows
+
+Build `restic-ops.exe` on a Linux or macOS host with `Go 1.27.4+` when the Windows host does not have Go:
+
+```bash
+# 64-bit x86 Windows (amd64)
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o restic-ops.exe ./cmd/restic-ops
+
+# 64-bit ARM Windows (arm64)
+CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o restic-ops.exe ./cmd/restic-ops
+```
+
+Go embeds Git VCS metadata automatically as `YYYY.MM.DD_HHMM-<commit>`.
+Outside a Git checkout, pass `-X main.version=<version>` inside `-ldflags`:
+
+```bash
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.version=$(date -u +%Y.%m.%d_%H%M)" -o restic-ops.exe ./cmd/restic-ops
+```
+
+Copy `restic-ops.exe` and `install.ps1` into the same directory on the Windows host.
+
+#### Install on Windows
 
 1. Save the Windows `restic` release executable as `C:\restic\restic.exe`.
 
@@ -101,7 +124,8 @@ Pass `-SkipBuild` to install a prebuilt `restic-ops.exe` binary beside `install.
    powershell -ExecutionPolicy Bypass -File .\install.ps1 -RegisterTask
    ```
 
-   To install a prebuilt `restic-ops.exe` beside `install.ps1`, pass `-SkipBuild`:
+   When `restic-ops.exe` is beside `install.ps1`, the installer uses it and skips the Go build.
+   Pass `-SkipBuild` to require a prebuilt `restic-ops.exe` and fail if it is absent:
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\install.ps1 -SkipBuild -RegisterTask
@@ -170,12 +194,12 @@ Import `examples/windows/restic-ops-task.xml` in Task Scheduler, or configure th
 
 ### Windows (`install.ps1`)
 
-| Parameter           | Default     | Behavior                                                                                                                |
-| ------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `-InstallDir <dir>` | `C:\restic` | Sets the target directory and passes `--config-dir <dir>` to `init-config`. Rejects wildcard characters in the path.    |
-| `-SkipBuild`        | Off         | Installs a prebuilt `restic-ops.exe` from the script directory instead of compiling.                                    |
-| `-RegisterTask`     | Off         | Creates or updates the daily `restic-ops Daily Backup` task under `NT AUTHORITY\SYSTEM`.                                |
-| `-Version <string>` | Auto        | Overrides `main.version` via `-ldflags`. Defaults to `YYYY.MM.DD_HHMM-<commit>` in Git, or `YYYY.MM.DD_HHMM` otherwise. |
+| Parameter           | Default     | Behavior                                                                                                                                                                    |
+| ------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `-InstallDir <dir>` | `C:\restic` | Sets the target directory and passes `--config-dir <dir>` to `init-config`. Rejects wildcard characters in the path.                                                        |
+| `-SkipBuild`        | Off         | Requires a prebuilt `restic-ops.exe` in the script directory and fails if absent. Without this flag, `install.ps1` still installs a prebuilt `restic-ops.exe` when present. |
+| `-RegisterTask`     | Off         | Creates or updates the daily `restic-ops Daily Backup` task under `NT AUTHORITY\SYSTEM`.                                                                                    |
+| `-Version <string>` | Auto        | Overrides `main.version` via `-ldflags`. Defaults to `YYYY.MM.DD_HHMM-<commit>` in Git, or `YYYY.MM.DD_HHMM` otherwise.                                                     |
 
 ## CLI Reference
 
