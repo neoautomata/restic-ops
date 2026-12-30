@@ -452,11 +452,12 @@ func runWithService(
 		writeErrf(stderr, "ERROR: %v\n", err)
 		return 1
 	}
-	return runWithLoadedService(cfg, quiet, stdout, stderr, action)
+	return runWithLoadedService(cfg, configPath, quiet, stdout, stderr, action)
 }
 
 func runWithLoadedService(
 	cfg *config.Config,
+	configPath string,
 	quiet bool,
 	stdout, stderr io.Writer,
 	action func(ctx context.Context, svc *ops.Service) (int, error),
@@ -464,7 +465,7 @@ func runWithLoadedService(
 	ctx, stop, getSignal := notifyShutdownContext(context.Background())
 	defer stop()
 
-	svc, err := buildService(cfg, quiet, stdout, stderr)
+	svc, err := buildService(cfg, configPath, quiet, stdout, stderr)
 	if err != nil {
 		writeErrf(stderr, "ERROR: initialize service: %v\n", err)
 		return 1
@@ -622,6 +623,21 @@ func runUpdateCommand(configPath string, args []string, stdout, stderr io.Writer
 	res, err := u.Run(ctx, meta, selfupdate.Options{Force: forceFlag.value})
 	if err != nil {
 		return finish(1, err, getSignal(), stderr)
+	}
+	if cfg, cfgErr := config.Load(configPath); cfgErr == nil {
+		statePath := selfupdate.StatePath(cfg.Runtime.LogDir)
+		prevState, _ := selfupdate.LoadState(statePath)
+		now := time.Now().UTC()
+		nextState := selfupdate.State{
+			VCS:       res.VCS,
+			Revision:  res.AfterRev,
+			CheckedAt: now,
+			UpdatedAt: prevState.UpdatedAt,
+		}
+		if res.Reinstalled {
+			nextState.UpdatedAt = now
+		}
+		_ = selfupdate.SaveState(statePath, nextState)
 	}
 	if !res.Reinstalled {
 		if !writeStdout(stdout, stderr, fmt.Sprintf("restic-ops is already up to date (%s %s).\n", res.VCS, res.AfterRev)) {
@@ -1249,7 +1265,7 @@ func runCheckCommand(configPath string, quiet bool, args []string, stdout, stder
 		}
 	}
 
-	return runWithLoadedService(cfg, quiet, stdout, stderr, func(ctx context.Context, svc *ops.Service) (int, error) {
+	return runWithLoadedService(cfg, configPath, quiet, stdout, stderr, func(ctx context.Context, svc *ops.Service) (int, error) {
 		if subsetFlag.set {
 			return svc.Check(ctx, subsetNum, subsetCount, extra)
 		}
@@ -1349,7 +1365,7 @@ func runToolsCommand(configPath string, quiet bool, args []string, stdout, stder
 	}
 }
 
-func buildService(cfg *config.Config, quiet bool, stdout, stderr io.Writer) (*ops.Service, error) {
+func buildService(cfg *config.Config, configPath string, quiet bool, stdout, stderr io.Writer) (*ops.Service, error) {
 	var consoleOut, consoleErr io.Writer
 	if !quiet {
 		consoleOut = runner.NewSyncWriter(stdout)
@@ -1403,6 +1419,7 @@ func buildService(cfg *config.Config, quiet bool, stdout, stderr io.Writer) (*op
 
 	return ops.NewService(ops.Dependencies{
 		Config:     cfg,
+		ConfigPath: configPath,
 		Version:    effectiveVersion(),
 		Metrics:    metricsClient,
 		Logs:       logShipper,

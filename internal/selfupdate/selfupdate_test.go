@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/neoautomata/restic-ops/internal/runner"
 )
@@ -477,5 +478,59 @@ git -C "` + workDir + `" push -q origin HEAD
 	gotArgs := strings.Split(strings.TrimSpace(string(gotArgsRaw)), "\n")
 	if !reflect.DeepEqual(gotArgs, meta.InstallArgs()) {
 		t.Fatalf("install.sh received args %v, want %v", gotArgs, meta.InstallArgs())
+	}
+}
+
+func TestStateLoadSaveAndCooldown(t *testing.T) {
+	dir := t.TempDir()
+	path := StatePath(dir)
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	st, err := LoadState(path)
+	if err != nil {
+		t.Fatalf("LoadState missing failed: %v", err)
+	}
+	if !NeedsCheck(st, now, 24*time.Hour, false) {
+		t.Fatal("expected zero state to need check")
+	}
+
+	saved := State{
+		VCS:       "jj",
+		Revision:  "abc1234",
+		CheckedAt: now,
+		UpdatedAt: now,
+	}
+	if err := SaveState(path, saved); err != nil {
+		t.Fatalf("SaveState failed: %v", err)
+	}
+	loaded, err := LoadState(path)
+	if err != nil {
+		t.Fatalf("LoadState failed: %v", err)
+	}
+	if loaded.VCS != "jj" || loaded.Revision != "abc1234" || !loaded.CheckedAt.Equal(now) {
+		t.Fatalf("loaded state mismatch: %+v", loaded)
+	}
+
+	if NeedsCheck(loaded, now.Add(23*time.Hour), 24*time.Hour, false) {
+		t.Fatal("expected cooldown to skip check before interval elapses")
+	}
+	if !NeedsCheck(loaded, now.Add(24*time.Hour), 24*time.Hour, false) {
+		t.Fatal("expected check to be due at interval boundary")
+	}
+	if !NeedsCheck(loaded, now.Add(time.Minute), 24*time.Hour, true) {
+		t.Fatal("expected force=true to bypass cooldown")
+	}
+
+	if runtime.GOOS != "windows" {
+		sym := filepath.Join(dir, "sym-state.json")
+		if err := os.Symlink(path, sym); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadState(sym); err == nil {
+			t.Fatal("expected LoadState to reject symlink")
+		}
+		if err := SaveState(sym, saved); err == nil {
+			t.Fatal("expected SaveState to reject symlink")
+		}
 	}
 }

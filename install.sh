@@ -26,7 +26,7 @@ VERSION_SET=0
 DEFERRED_TIMERS=()
 STAGING_DIR=""
 INFLIGHT_TMP_FILE=""
-SCRIPT_DIR="$(CDPATH="" cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH="" cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 
 usage() {
   cat <<'EOF'
@@ -435,18 +435,35 @@ install_bash_completion() {
 
 detect_vcs_repo() {
   local repo_dir="${1:-${SCRIPT_DIR}}"
-  if [[ -d "${repo_dir}/.jj" ]]; then
-    printf 'jj'
-    return 0
-  fi
+  local cur="${repo_dir}"
+  while true; do
+    if [[ -d "${cur}/.jj" ]]; then
+      printf 'jj'
+      return 0
+    fi
+    if [[ "${cur}" == "/" || -z "${cur}" ]]; then
+      break
+    fi
+    cur="${cur%/*}"
+    [[ -z "${cur}" ]] && cur="/"
+  done
   if command -v jj >/dev/null 2>&1 && jj --repository "${repo_dir}" root >/dev/null 2>&1; then
     printf 'jj'
     return 0
   fi
-  if [[ -e "${repo_dir}/.git" ]]; then
-    printf 'git'
-    return 0
-  fi
+
+  cur="${repo_dir}"
+  while true; do
+    if [[ -e "${cur}/.git" ]]; then
+      printf 'git'
+      return 0
+    fi
+    if [[ "${cur}" == "/" || -z "${cur}" ]]; then
+      break
+    fi
+    cur="${cur%/*}"
+    [[ -z "${cur}" ]] && cur="/"
+  done
   if command -v git >/dev/null 2>&1 && git -c "safe.directory=${repo_dir}" -C "${repo_dir}" rev-parse --show-toplevel >/dev/null 2>&1; then
     printf 'git'
     return 0
@@ -470,12 +487,14 @@ install_self_update_metadata() {
       reject_unsafe_file_dest "${meta_file}"
       rm -f -- "${meta_file}"
     fi
+    echo "Disabled restic-ops self-update (--no-self-update)."
     return 0
   fi
 
   local vcs=""
   vcs="$(detect_vcs_repo "${repo_dir}" || true)"
   if [[ -z "${vcs}" ]]; then
+    echo "Skipping restic-ops self-update: no jj or git repository found at ${repo_dir}."
     return 0
   fi
 
@@ -492,7 +511,7 @@ install_self_update_metadata() {
     printf 'systemd = "%s"\n' "$(toml_escape_basic "${INSTALL_SYSTEMD}")"
   } > "${tmp_meta}"
   atomic_install_file "${tmp_meta}" "${meta_file}" 0644
-  echo "Configured restic-ops self-update (${vcs} repo at ${repo_dir})."
+  echo "Configured restic-ops self-update (${vcs} repo at ${repo_dir}) at ${meta_file}."
 }
 
 render_systemd_unit() {

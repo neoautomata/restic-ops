@@ -51,42 +51,46 @@ type StreamFactory func(logDir, operation string, ship telemetry.LogShipper, con
 
 // Service coordinates backup, maintenance, mirror, and telemetry operations.
 type Service struct {
-	cfg          *config.Config
-	version      string
-	locker       lock.Locker
-	metrics      telemetry.MetricsClient
-	logs         telemetry.LogShipper
-	runner       runner.Runner
-	restic       *restic.Client
-	hooks        *hooks.Manager
-	tools        *tools.Manager
-	now          func() time.Time
-	sleep        mirror.SleepFunc
-	networkProbe NetworkProbeFunc
-	chown        ChownFunc
-	newStreams   StreamFactory
-	consoleOut   io.Writer
-	consoleErr   io.Writer
+	cfg           *config.Config
+	configPath    string
+	version       string
+	locker        lock.Locker
+	metrics       telemetry.MetricsClient
+	logs          telemetry.LogShipper
+	runner        runner.Runner
+	restic        *restic.Client
+	hooks         *hooks.Manager
+	tools         *tools.Manager
+	selfUpdateRun SelfUpdateRunner
+	now           func() time.Time
+	sleep         mirror.SleepFunc
+	networkProbe  NetworkProbeFunc
+	chown         ChownFunc
+	newStreams    StreamFactory
+	consoleOut    io.Writer
+	consoleErr    io.Writer
 }
 
 // Dependencies holds injectable dependencies for Service.
 type Dependencies struct {
-	Config       *config.Config
-	Version      string
-	Locker       lock.Locker
-	Metrics      telemetry.MetricsClient
-	Logs         telemetry.LogShipper
-	Runner       runner.Runner
-	Restic       *restic.Client
-	Hooks        *hooks.Manager
-	Tools        *tools.Manager
-	Now          func() time.Time
-	Sleep        mirror.SleepFunc
-	NetworkProbe NetworkProbeFunc
-	Chown        ChownFunc
-	NewStreams   StreamFactory
-	ConsoleOut   io.Writer
-	ConsoleErr   io.Writer
+	Config        *config.Config
+	ConfigPath    string
+	Version       string
+	Locker        lock.Locker
+	Metrics       telemetry.MetricsClient
+	Logs          telemetry.LogShipper
+	Runner        runner.Runner
+	Restic        *restic.Client
+	Hooks         *hooks.Manager
+	Tools         *tools.Manager
+	SelfUpdateRun SelfUpdateRunner
+	Now           func() time.Time
+	Sleep         mirror.SleepFunc
+	NetworkProbe  NetworkProbeFunc
+	Chown         ChownFunc
+	NewStreams    StreamFactory
+	ConsoleOut    io.Writer
+	ConsoleErr    io.Writer
 }
 
 // NewService constructs a Service and applies defaults for omitted dependencies.
@@ -141,22 +145,24 @@ func NewService(d Dependencies) *Service {
 		tm.Now = now
 	}
 	return &Service{
-		cfg:          cfg,
-		version:      strings.TrimSpace(d.Version),
-		locker:       lk,
-		metrics:      mc,
-		logs:         ls,
-		runner:       r,
-		restic:       rc,
-		hooks:        hm,
-		tools:        tm,
-		now:          now,
-		sleep:        d.Sleep,
-		networkProbe: probe,
-		chown:        chownFn,
-		newStreams:   newStreams,
-		consoleOut:   runner.NewSyncWriter(d.ConsoleOut),
-		consoleErr:   runner.NewSyncWriter(d.ConsoleErr),
+		cfg:           cfg,
+		configPath:    strings.TrimSpace(d.ConfigPath),
+		version:       strings.TrimSpace(d.Version),
+		locker:        lk,
+		metrics:       mc,
+		logs:          ls,
+		runner:        r,
+		restic:        rc,
+		hooks:         hm,
+		tools:         tm,
+		selfUpdateRun: d.SelfUpdateRun,
+		now:           now,
+		sleep:         d.Sleep,
+		networkProbe:  probe,
+		chown:         chownFn,
+		newStreams:    newStreams,
+		consoleOut:    runner.NewSyncWriter(d.ConsoleOut),
+		consoleErr:    runner.NewSyncWriter(d.ConsoleErr),
 	}
 }
 
@@ -389,6 +395,9 @@ func (s *Service) Backup(ctx context.Context, profileName string) (int, error) {
 				}, stderr)
 			}
 		}
+		if err := s.ensureSelfUpdate(ctx, eff.Operation, stdout, stderr); err != nil {
+			return 1, err
+		}
 		if err := s.ensureManagedRestic(ctx, eff.Operation, stdout, stderr); err != nil {
 			return 1, err
 		}
@@ -594,6 +603,9 @@ func (s *Service) SelfUpdate(ctx context.Context) (int, error) {
 func (s *Service) Forget(ctx context.Context) (int, error) {
 	extra := []lockSpec{{name: repoMaintenanceLock, exclusive: true}}
 	return s.runWrappedWithLocks(ctx, "forget", extra, true, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+		if err := s.ensureSelfUpdate(ctx, "forget", stdout, stderr); err != nil {
+			return 1, err
+		}
 		if err := s.ensureManagedRestic(ctx, "forget", stdout, stderr); err != nil {
 			return 1, err
 		}
@@ -648,6 +660,9 @@ func (s *Service) Check(ctx context.Context, subsetNum, subsetCount int, extraAr
 		s.pushMetricBestEffort("restic_expected_max_age_seconds", checkMaxAgeSeconds, map[string]string{
 			"operation": operation,
 		}, stderr)
+		if err := s.ensureSelfUpdate(ctx, operation, stdout, stderr); err != nil {
+			return 1, err
+		}
 		if err := s.ensureManagedRestic(ctx, operation, stdout, stderr); err != nil {
 			return 1, err
 		}
@@ -920,6 +935,9 @@ func (s *Service) Daily(ctx context.Context) (code int, retErr error) {
 func (s *Service) ExportMetrics(ctx context.Context) (int, error) {
 	const opName = "last-snap-export"
 	return s.runWrapped(ctx, opName, true, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+		if err := s.ensureSelfUpdate(ctx, opName, stdout, stderr); err != nil {
+			return 1, err
+		}
 		if err := s.ensureManagedRestic(ctx, opName, stdout, stderr); err != nil {
 			return 1, err
 		}
@@ -1045,6 +1063,9 @@ func (s *Service) ExportMetrics(ctx context.Context) (int, error) {
 func (s *Service) UnlockStale(ctx context.Context) (int, error) {
 	const opName = "rm_stale_locks"
 	return s.runWrapped(ctx, opName, true, func(ctx context.Context, stdout, stderr io.Writer) (int, error) {
+		if err := s.ensureSelfUpdate(ctx, opName, stdout, stderr); err != nil {
+			return 1, err
+		}
 		if err := s.ensureManagedRestic(ctx, opName, stdout, stderr); err != nil {
 			return 1, err
 		}

@@ -662,6 +662,14 @@ func TestInstallShSelfUpdateMetadata(t *testing.T) {
 		if code, out, errOut := runBash(t, `source "$1"; detect_vcs_repo "$2"`, nil, installSh, colocatedRepo); code != 0 || out != "jj" {
 			t.Fatalf("colocated repo detect_vcs_repo = code %d out=%q err=%q", code, out, errOut)
 		}
+
+		subDir := filepath.Join(colocatedRepo, "nested", "sub")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if code, out, errOut := runBash(t, `source "$1"; detect_vcs_repo "$2"`, nil, installSh, subDir); code != 0 || out != "jj" {
+			t.Fatalf("nested subdir detect_vcs_repo = code %d out=%q err=%q", code, out, errOut)
+		}
 	})
 
 	t.Run("writes parseable self-update.toml inside repo and skips non-repo", func(t *testing.T) {
