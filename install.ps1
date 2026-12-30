@@ -20,7 +20,7 @@ Require a prebuilt restic-ops.exe in the script directory and fail if absent.
 Register or update a daily scheduled task under NT AUTHORITY\SYSTEM.
 
 .PARAMETER Version
-Optional version override embedded into restic-ops.exe during build. When omitted, the installer builds YYYY.MM.DD_HHMM-<commit_hash> (or YYYY.MM.DD_HHMM when no Git commit hash is available).
+Optional version override embedded into restic-ops.exe during build. When omitted, the installer embeds the Git commit UTC timestamp and 7-character hash as YYYY.MM.DD_HHMM-<commit> (or the current UTC timestamp YYYY.MM.DD_HHMM outside Git).
 #>
 
 [CmdletBinding()]
@@ -306,21 +306,19 @@ function Resolve-BuildVersion {
         return $ExplicitVersion.Trim()
     }
 
-    $stamp = (Get-Date).ToUniversalTime().ToString("yyyy.MM.dd_HHmm")
-    $commit = ""
     if (Get-Command git -ErrorAction SilentlyContinue) {
-        $rawCommit = & git -C $RepoDir rev-parse --short=7 HEAD 2>$null
-        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($rawCommit)) {
-            $candidate = ([string]$rawCommit).Trim()
-            if ($candidate -match '^[0-9a-fA-F]+\z') {
-                $commit = $candidate
+        $rawMeta = & git -C $RepoDir log -1 --format="%ct %H" 2>$null
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($rawMeta)) {
+            $candidate = ([string]$rawMeta).Trim()
+            if ($candidate -match '^(\d+)\s+([0-9a-fA-F]{7,})\z') {
+                $epoch = [int64]$Matches[1]
+                $commit = $Matches[2].Substring(0, 7).ToLowerInvariant()
+                $stamp = [DateTimeOffset]::FromUnixTimeSeconds($epoch).UtcDateTime.ToString("yyyy.MM.dd_HHmm")
+                return "$stamp-$commit"
             }
         }
     }
-    if (-not [string]::IsNullOrWhiteSpace($commit)) {
-        return "$stamp-$commit"
-    }
-    return $stamp
+    return (Get-Date).ToUniversalTime().ToString("yyyy.MM.dd_HHmm")
 }
 
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {

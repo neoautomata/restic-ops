@@ -181,16 +181,17 @@ Import `examples/windows/restic-ops-task.xml` in Task Scheduler, or configure th
 
 ### Linux (`install.sh`)
 
-| Option               | Default          | Behavior                                                                                                   |
-| -------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------- |
-| `--prefix <dir>`     | `/usr/local/bin` | Installs `restic-ops` into `<dir>` and updates `ExecStart` paths in systemd units.                         |
-| `--config-dir <dir>` | `/etc/restic`    | Stores `config.toml`, `conf.d/`, and `secrets/` in `<dir>` and updates systemd units.                      |
-| `--template <name>`  | `auto`           | Selects `auto`, `client`, `proxmox`, `services`, or `server`.                                              |
-| `--version <string>` | Auto             | Overrides `main.version`. Defaults to `YYYY.MM.DD_HHMM-<commit>` in Git, or `YYYY.MM.DD_HHMM` otherwise.   |
-| `--systemd-client`   | Off              | Installs and enables the daily client backup service and timer.                                            |
-| `--systemd-server`   | Off              | Installs and enables server timers (`daily`, `export-metrics`, `unlock-stale`, and `nas` when configured). |
-| `--skip-build`       | Off              | Installs a prebuilt `./restic-ops` binary instead of compiling with Go.                                    |
-| `-h`, `--help`       | —                | Prints installer usage and exits `0`.                                                                      |
+| Option                        | Default                                  | Behavior                                                                                                                                       |
+| ----------------------------- | ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--prefix <dir>`              | `/usr/local/bin`                         | Installs `restic-ops` into `<dir>` and updates `ExecStart` paths in systemd units.                                                             |
+| `--config-dir <dir>`          | `/etc/restic`                            | Stores `config.toml`, `conf.d/`, and `secrets/` in `<dir>` and updates systemd units.                                                          |
+| `--bash-completion-dir <dir>` | `/usr/share/bash-completion/completions` | Installs the `restic-ops` Bash completion script into `<dir>/restic-ops`.                                                                      |
+| `--template <name>`           | `auto`                                   | Selects `auto`, `client`, `proxmox`, `services`, or `server`.                                                                                  |
+| `--version <string>`          | Auto                                     | Overrides `main.version`. Uses the Git commit UTC timestamp `YYYY.MM.DD_HHMM-<commit>` in Git, or the current UTC `YYYY.MM.DD_HHMM` otherwise. |
+| `--systemd-client`            | Off                                      | Installs and enables the daily client backup service and timer.                                                                                |
+| `--systemd-server`            | Off                                      | Installs and enables server timers (`daily`, `export-metrics`, `unlock-stale`, and `nas` when configured).                                     |
+| `--skip-build`                | Off                                      | Installs a prebuilt `./restic-ops` binary instead of compiling with Go.                                                                        |
+| `-h`, `--help`                | —                                        | Prints installer usage and exits `0`.                                                                                                          |
 
 ### Windows (`install.ps1`)
 
@@ -199,7 +200,7 @@ Import `examples/windows/restic-ops-task.xml` in Task Scheduler, or configure th
 | `-InstallDir <dir>` | `C:\restic` | Sets the target directory and passes `--config-dir <dir>` to `init-config`. Rejects wildcard characters in the path.                                                        |
 | `-SkipBuild`        | Off         | Requires a prebuilt `restic-ops.exe` in the script directory and fails if absent. Without this flag, `install.ps1` still installs a prebuilt `restic-ops.exe` when present. |
 | `-RegisterTask`     | Off         | Creates or updates the daily `restic-ops Daily Backup` task under `NT AUTHORITY\SYSTEM`.                                                                                    |
-| `-Version <string>` | Auto        | Overrides `main.version` via `-ldflags`. Defaults to `YYYY.MM.DD_HHMM-<commit>` in Git, or `YYYY.MM.DD_HHMM` otherwise.                                                     |
+| `-Version <string>` | Auto        | Overrides `main.version` via `-ldflags`. Uses the Git commit UTC timestamp `YYYY.MM.DD_HHMM-<commit>` in Git, or the current UTC `YYYY.MM.DD_HHMM` otherwise.               |
 
 ## CLI Reference
 
@@ -231,6 +232,7 @@ All other subcommands reject positional arguments with exit code `2`.
 | `inspect [--profile <name>] [--json] [--has-target <path>] [--has-hook <name>] [--has-dropin <file>]` | Lists or asserts effective targets, hooks, and drop-ins without root access or secrets. With `--profile <name>`, `inspect` reports `run_hooks` and lists hooks only when `run_hooks` is `true`. Assertion flags repeat and exit `0` only when all match.                                                                                                                                                                                                                                                                                                                                                              |
 | `validate [--suggest]`                                                                                | Validates configuration syntax, non-empty secret files, secret and `conf.d` permissions, CA certificate files in PEM format, and required binaries. Validates that `backup.exclude_files` and profile `exclude_files` exist and are readable regular files. Fails on Windows when `maintenance.chown.enabled` or any `post_chown.enabled` is `true`. Warns when `auto_update = true` on a `restic` binary without `self-update`, or when stale-lock thresholds are under `30m`. Pass `--suggest` to report missing recommended keys, detected non-empty directories not in `backup.targets`, and configuration hints. |
 | `init-config [--template <name>] [--detect] [--config-dir <dir>] [--output <path>]`                   | Prints or writes a starter `config.toml` with optional host detection and path rewriting for the configuration directory. Rejects `--output -` with exit code `2` (omit `--output` to write to `stdout`).                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `completion bash`                                                                                     | Prints the Bash tab-completion script to `stdout` covering all subcommands, flags, and config-backed dynamic values (`--profile`, `--target`, `--has-target`, `--has-hook`, `--has-dropin`).                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `help`                                                                                                | Prints CLI usage to `stdout` and exits `0`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 ## Exit Codes

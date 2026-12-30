@@ -8,6 +8,7 @@ set -euo pipefail
 PREFIX="/usr/local/bin"
 CONFIG_DIR="/etc/restic"
 CONFIG_FILE="${CONFIG_DIR}/config.toml"
+BASH_COMPLETION_DIR="/usr/share/bash-completion/completions"
 LOG_DIR="/var/log/restic"
 LOCK_DIR="/run/lock/restic-ops"
 TEMPLATE="auto"
@@ -18,6 +19,7 @@ SKIP_BUILD=0
 VERSION=""
 PREFIX_SET=0
 CONFIG_DIR_SET=0
+BASH_COMPLETION_DIR_SET=0
 TEMPLATE_SET=0
 VERSION_SET=0
 DEFERRED_TIMERS=()
@@ -30,14 +32,15 @@ usage() {
 Usage: ./install.sh [options]
 
 Options:
-  --prefix <dir>          Binary directory (default: /usr/local/bin)
-  --config-dir <dir>      Configuration directory (default: /etc/restic)
-  --template <name>       Starter template: auto, client, proxmox, services, server (default: auto)
-  --version <string>      Build version override (default: YYYY.MM.DD_HHMM-<commit> or YYYY.MM.DD_HHMM)
-  --systemd-client        Install and enable daily client backup timer
-  --systemd-server        Install and enable server timers (daily, optional nas, export-metrics, unlock-stale)
-  --skip-build            Install prebuilt ./restic-ops instead of building with Go
-  -h, --help              Show this help text
+  --prefix <dir>               Binary directory (default: /usr/local/bin)
+  --config-dir <dir>           Configuration directory (default: /etc/restic)
+  --bash-completion-dir <dir>  Bash completion directory (default: /usr/share/bash-completion/completions)
+  --template <name>            Starter template: auto, client, proxmox, services, server (default: auto)
+  --version <string>           Build version override (default: commit UTC YYYY.MM.DD_HHMM-<commit> in Git, or UTC YYYY.MM.DD_HHMM)
+  --systemd-client             Install and enable daily client backup timer
+  --systemd-server             Install and enable server timers (daily, optional nas, export-metrics, unlock-stale)
+  --skip-build                 Install prebuilt ./restic-ops instead of building with Go
+  -h, --help                   Show this help text
 EOF
 }
 
@@ -105,18 +108,21 @@ resolve_build_version() {
     printf '%s' "${explicit}"
     return 0
   fi
+  if command -v git >/dev/null 2>&1; then
+    local line=""
+    line="$(TZ=UTC0 git -C "${repo_dir}" log -1 --format='%cd %H' --date='format-local:%Y.%m.%d_%H%M' 2>/dev/null || true)"
+    if [[ "${line}" =~ ^([0-9]{4}\.[0-9]{2}\.[0-9]{2}_[0-9]{4})[[:space:]]+([0-9a-fA-F]{7,})$ ]]; then
+      local ts="${BASH_REMATCH[1]}"
+      local commit="${BASH_REMATCH[2]:0:7}"
+      commit="$(printf '%s' "${commit}" | tr '[:upper:]' '[:lower:]')"
+      printf '%s-%s' "${ts}" "${commit}"
+      return 0
+    fi
+  fi
   if [[ -z "${stamp}" ]]; then
     stamp="$(date -u +%Y.%m.%d_%H%M)"
   fi
-  local commit=""
-  if command -v git >/dev/null 2>&1; then
-    commit="$(git -C "${repo_dir}" rev-parse --short=7 HEAD 2>/dev/null || true)"
-  fi
-  if [[ "${commit}" =~ ^[0-9a-fA-F]+$ ]]; then
-    printf '%s-%s' "${stamp}" "${commit}"
-  else
-    printf '%s' "${stamp}"
-  fi
+  printf '%s' "${stamp}"
 }
 
 reject_symlink_ancestors() {
@@ -410,6 +416,21 @@ install_tmpfiles_entry() {
   fi
 }
 
+install_bash_completion() {
+  local bin_path="${1:-${PREFIX}/restic-ops}"
+  local comp_dir="${BASH_COMPLETION_DIR}"
+  local comp_file="${comp_dir}/restic-ops"
+
+  reject_unsafe_dir_dest "${comp_dir}"
+  reject_unsafe_file_dest "${comp_file}"
+  install -d -m 0755 "${comp_dir}"
+
+  ensure_staging_dir
+  local tmp_comp="${STAGING_DIR}/restic-ops.bash"
+  "${bin_path}" completion bash > "${tmp_comp}"
+  atomic_install_file "${tmp_comp}" "${comp_file}" 0644
+}
+
 render_systemd_unit() {
   local src="$1"
   local dst="$2"
@@ -516,6 +537,7 @@ install_systemd_units() {
 parse_args() {
   PREFIX="/usr/local/bin"
   CONFIG_DIR="/etc/restic"
+  BASH_COMPLETION_DIR="/usr/share/bash-completion/completions"
   TEMPLATE="auto"
   INSTALL_SYSTEMD=""
   SYSTEMD_CLIENT=0
@@ -524,6 +546,7 @@ parse_args() {
   VERSION=""
   PREFIX_SET=0
   CONFIG_DIR_SET=0
+  BASH_COMPLETION_DIR_SET=0
   TEMPLATE_SET=0
   VERSION_SET=0
   DEFERRED_TIMERS=()
@@ -550,6 +573,17 @@ parse_args() {
         require_option_value "$1" "$#" "${2-}"
         CONFIG_DIR="$2"
         CONFIG_DIR_SET=1
+        shift 2
+        ;;
+      --bash-completion-dir)
+        if [[ "${BASH_COMPLETION_DIR_SET}" -ne 0 ]]; then
+          echo "ERROR: Pass --bash-completion-dir only once." >&2
+          usage >&2
+          exit 2
+        fi
+        require_option_value "$1" "$#" "${2-}"
+        BASH_COMPLETION_DIR="$2"
+        BASH_COMPLETION_DIR_SET=1
         shift 2
         ;;
       --template)
@@ -616,11 +650,13 @@ parse_args() {
 
   validate_path_arg "--prefix" "${PREFIX}"
   validate_path_arg "--config-dir" "${CONFIG_DIR}"
+  validate_path_arg "--bash-completion-dir" "${BASH_COMPLETION_DIR}"
   if [[ "${VERSION_SET}" -ne 0 ]]; then
     validate_version_arg "${VERSION}"
   fi
   PREFIX="$(strip_trailing_slash "${PREFIX}")"
   CONFIG_DIR="$(strip_trailing_slash "${CONFIG_DIR}")"
+  BASH_COMPLETION_DIR="$(strip_trailing_slash "${BASH_COMPLETION_DIR}")"
   CONFIG_FILE="${CONFIG_DIR}/config.toml"
 }
 
@@ -685,6 +721,9 @@ main() {
   reject_unsafe_file_dest "${PREFIX}/restic-ops"
   install -d -m 0755 "${PREFIX}"
   atomic_install_file "${build_bin}" "${PREFIX}/restic-ops" 0755
+
+  echo "Installing bash completion to ${BASH_COMPLETION_DIR}/restic-ops..."
+  install_bash_completion "${PREFIX}/restic-ops"
 
   echo "Preparing directories (${CONFIG_DIR}, ${CONFIG_DIR}/conf.d, ${CONFIG_DIR}/secrets, ${LOG_DIR}, ${LOCK_DIR})..."
   local managed_dir

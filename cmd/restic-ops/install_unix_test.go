@@ -117,9 +117,12 @@ func TestInstallShCLIOptionParsing(t *testing.T) {
 		{name: "missing prefix value", args: []string{"--prefix"}},
 		{name: "option-like prefix value", args: []string{"--prefix", "--skip-build"}},
 		{name: "missing config-dir value", args: []string{"--config-dir"}},
+		{name: "missing bash-completion-dir value", args: []string{"--bash-completion-dir"}},
 		{name: "missing template value", args: []string{"--template"}},
 		{name: "duplicate prefix", args: []string{"--prefix", "/opt/a", "--prefix", "/opt/b"}},
 		{name: "duplicate config-dir", args: []string{"--config-dir", "/etc/a", "--config-dir", "/etc/b"}},
+		{name: "duplicate bash-completion-dir", args: []string{"--bash-completion-dir", "/etc/a", "--bash-completion-dir", "/etc/b"}},
+		{name: "invalid bash-completion-dir relative", args: []string{"--bash-completion-dir", "relative/dir"}},
 		{name: "duplicate template", args: []string{"--template", "client", "--template", "server"}},
 		{name: "systemd conflict", args: []string{"--systemd-client", "--systemd-server"}},
 		{name: "windows template on Linux", args: []string{"--template", "windows"}},
@@ -193,7 +196,7 @@ func TestInstallShResolveBuildVersion(t *testing.T) {
 		}
 	})
 
-	t.Run("git repository formats YYYY.MM.DD_HHMM-commit", func(t *testing.T) {
+	t.Run("git repository uses deterministic commit UTC timestamp and short hash", func(t *testing.T) {
 		if _, err := exec.LookPath("git"); err != nil {
 			// Skip when git is absent from PATH because this subtest initializes a real repository.
 			t.Skip("git is not installed in PATH")
@@ -206,16 +209,17 @@ git -C "$1" config user.email "test@example.com"
 git -C "$1" config user.name "Test"
 printf 'hello\n' > "$1/file.txt"
 git -C "$1" add file.txt
-git -C "$1" commit -q -m "initial"
-git -C "$1" rev-parse --short=7 HEAD
+GIT_AUTHOR_DATE="2025-06-15T08:30:00Z" GIT_COMMITTER_DATE="2025-06-15T08:30:00Z" git -C "$1" commit -q -m "initial"
+git -C "$1" rev-parse HEAD
 `
 		code, hashOut, errOut := runBash(t, setup, nil, repoDir)
 		if code != 0 {
 			t.Fatalf("git init/commit failed: code=%d err=%q", code, errOut)
 		}
-		wantHash := strings.TrimSpace(hashOut)
+		wantHash := strings.ToLower(strings.TrimSpace(hashOut)[:7])
+		// Pass a different fallback stamp to prove the Git commit timestamp takes precedence.
 		code, out, errOut := runBash(t, `source "$1"; resolve_build_version "" "$2" "2026.12.20_1324"`, nil, installSh, repoDir)
-		want := "2026.12.20_1324-" + wantHash
+		want := "2025.06.15_0830-" + wantHash
 		if code != 0 || out != want {
 			t.Fatalf("resolve_build_version git = code %d out=%q, want %q (err=%q)", code, out, want, errOut)
 		}
@@ -579,5 +583,52 @@ wait "$!"
 				t.Fatalf("INFLIGHT_TMP_FILE %q was not removed after %s (stat err=%v)", inflightFile, tc.name, err)
 			}
 		})
+	}
+}
+
+func TestInstallShInstallBashCompletion(t *testing.T) {
+	installSh, _ := locateInstallSh(t)
+	dir := t.TempDir()
+
+	fakeBin := filepath.Join(dir, "restic-ops")
+	fakeScript := "#!/usr/bin/env bash\nprintf '# fake completion\\ncomplete -F _restic_ops restic-ops\\n'\n"
+	if err := os.WriteFile(fakeBin, []byte(fakeScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	compDir := filepath.Join(dir, "completions")
+	script := `
+source "$1"
+setup_traps
+BASH_COMPLETION_DIR="$2"
+install_bash_completion "$3"
+`
+	if code, _, errOut := runBash(t, script, nil, installSh, compDir, fakeBin); code != 0 {
+		t.Fatalf("install_bash_completion failed: code=%d err=%q", code, errOut)
+	}
+
+	dst := filepath.Join(compDir, "restic-ops")
+	info, err := os.Stat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o644 {
+		t.Fatalf("completion file mode = %o, want 0644", info.Mode().Perm())
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), "complete -F _restic_ops restic-ops") {
+		t.Fatalf("unexpected completion file content: %q", string(got))
+	}
+
+	// Reject symlink destination.
+	symDir := filepath.Join(dir, "sym-completions")
+	if err := os.Symlink(compDir, symDir); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := runBash(t, script, nil, installSh, symDir, fakeBin); code != 1 {
+		t.Fatalf("expected symlink completion dir rejection with code 1, got %d", code)
 	}
 }

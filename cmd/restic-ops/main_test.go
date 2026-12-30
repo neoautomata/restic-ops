@@ -2300,3 +2300,193 @@ targets = ["` + filepath.ToSlash(dir) + `"]
 		}
 	})
 }
+
+func TestCompletionCommand(t *testing.T) {
+	t.Run("completion bash prints script", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		if code := run([]string{"completion", "bash"}, nil, &out, &errBuf); code != 0 {
+			t.Fatalf("completion bash failed: code=%d err=%q", code, errBuf.String())
+		}
+		if !strings.Contains(out.String(), "_restic_ops()") || !strings.Contains(out.String(), "complete -F _restic_ops restic-ops") {
+			t.Fatalf("unexpected completion bash output: %q", out.String())
+		}
+		if errBuf.Len() != 0 {
+			t.Fatalf("unexpected stderr: %q", errBuf.String())
+		}
+	})
+
+	t.Run("completion help exits 0", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"completion", "--help"},
+			{"completion", "-h"},
+			{"completion", "bash", "--help"},
+		} {
+			var out, errBuf bytes.Buffer
+			if code := run(args, nil, &out, &errBuf); code != 0 {
+				t.Fatalf("run(%v) = %d, want 0 (err=%q)", args, code, errBuf.String())
+			}
+		}
+	})
+
+	t.Run("completion invalid args exit 2", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"completion"},
+			{"completion", "zsh"},
+			{"completion", "bash", "extra"},
+			{"completion", "bash", "--bogus"},
+		} {
+			var out, errBuf bytes.Buffer
+			if code := run(args, nil, &out, &errBuf); code != 2 {
+				t.Fatalf("run(%v) = %d, want 2 (out=%q err=%q)", args, code, out.String(), errBuf.String())
+			}
+		}
+	})
+
+	t.Run("completion bash stdout write error returns exit 1", func(t *testing.T) {
+		var errBuf bytes.Buffer
+		if code := run([]string{"completion", "bash"}, nil, failWriter{err: errors.New("broken pipe")}, &errBuf); code != 1 {
+			t.Fatalf("expected exit 1 on stdout error, got %d", code)
+		}
+	})
+}
+
+func TestDynamicCompleteCommand(t *testing.T) {
+	dir := t.TempDir()
+	dropInDir := filepath.Join(dir, "conf.d")
+	if err := os.MkdirAll(dropInDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dropInFile := filepath.Join(dropInDir, "10-app.toml")
+	dropInBody := `
+[backup]
+targets = ["/srv/app"]
+
+[[hooks.pre]]
+name = "app-dump"
+command = "/bin/true"
+`
+	if err := os.WriteFile(dropInFile, []byte(dropInBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := filepath.Join(dir, "config.toml")
+	cfgBody := `
+[repository]
+uri = "local:/tmp/repo"
+password_file = "/nonexistent/secret-not-read"
+
+[runtime]
+hostname = "test-host"
+dropin_dir = "` + filepath.ToSlash(dropInDir) + `"
+
+[backup]
+targets = ["/etc", "/var/lib/data"]
+
+[backup.profiles.nas]
+targets = ["/mnt/nas"]
+run_hooks = false
+
+[backup.profiles.photos]
+targets = ["/mnt/photos"]
+run_hooks = true
+
+[mirrors.b2]
+enabled = true
+type = "rclone"
+source = "/srv/repo"
+destination = "b2:bucket"
+
+[mirrors.disabled-mirror]
+enabled = false
+type = "rclone"
+source = "/srv/repo"
+destination = "s3:bucket"
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "profiles",
+			args: []string{"--config", cfgPath, "__complete", "profiles"},
+			want: "nas\nphotos\n",
+		},
+		{
+			name: "enabled mirrors only",
+			args: []string{"--config", cfgPath, "__complete", "mirrors"},
+			want: "b2\n",
+		},
+		{
+			name: "default targets include dropin",
+			args: []string{"--config", cfgPath, "__complete", "targets"},
+			want: "/etc\n/srv/app\n/var/lib/data\n",
+		},
+		{
+			name: "profile targets",
+			args: []string{"--config", cfgPath, "__complete", "targets", "nas"},
+			want: "/mnt/nas\n",
+		},
+		{
+			name: "default hooks",
+			args: []string{"--config", cfgPath, "__complete", "hooks"},
+			want: "app-dump\n",
+		},
+		{
+			name: "profile hooks skipped when run_hooks is false",
+			args: []string{"--config", cfgPath, "__complete", "hooks", "nas"},
+			want: "",
+		},
+		{
+			name: "profile hooks included when run_hooks is true",
+			args: []string{"--config", cfgPath, "__complete", "hooks", "photos"},
+			want: "app-dump\n",
+		},
+		{
+			name: "dropins",
+			args: []string{"--config", cfgPath, "__complete", "dropins"},
+			want: "10-app.toml\n",
+		},
+		{
+			name: "unknown kind prints nothing",
+			args: []string{"--config", cfgPath, "__complete", "unknown"},
+			want: "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errBuf bytes.Buffer
+			if code := run(tc.args, nil, &out, &errBuf); code != 0 {
+				t.Fatalf("run(%v) = %d, want 0 (err=%q)", tc.args, code, errBuf.String())
+			}
+			if out.String() != tc.want {
+				t.Fatalf("run(%v) stdout = %q, want %q", tc.args, out.String(), tc.want)
+			}
+		})
+	}
+
+	t.Run("missing config exits 1 quietly", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		if code := run([]string{"--config", filepath.Join(dir, "missing.toml"), "__complete", "profiles"}, nil, &out, &errBuf); code != 1 {
+			t.Fatalf("expected exit 1 for missing config, got %d", code)
+		}
+		if out.Len() != 0 || errBuf.Len() != 0 {
+			t.Fatalf("expected silent failure, got out=%q err=%q", out.String(), errBuf.String())
+		}
+	})
+
+	t.Run("invalid arity exits 2", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		if code := run([]string{"--config", cfgPath, "__complete"}, nil, &out, &errBuf); code != 2 {
+			t.Fatalf("expected exit 2 for missing kind, got %d", code)
+		}
+		if code := run([]string{"--config", cfgPath, "__complete", "a", "b", "c"}, nil, &out, &errBuf); code != 2 {
+			t.Fatalf("expected exit 2 for too many args, got %d", code)
+		}
+	})
+}

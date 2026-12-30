@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/neoautomata/restic-ops/examples"
+	"github.com/neoautomata/restic-ops/internal/completion"
 	"github.com/neoautomata/restic-ops/internal/config"
 	"github.com/neoautomata/restic-ops/internal/detect"
 	"github.com/neoautomata/restic-ops/internal/ops"
@@ -242,6 +243,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	case "init-config":
 		return runInitConfig(subArgs, stdout, stderr)
+
+	case "completion":
+		return runCompletionCommand(subArgs, stdout, stderr)
+
+	case "__complete":
+		return runDynamicComplete(configPath, subArgs, stdout, stderr)
 
 	case "validate":
 		suggestFlag := &onceBoolFlag{name: "suggest"}
@@ -545,6 +552,130 @@ func runInitConfig(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+func runCompletionCommand(args []string, stdout, stderr io.Writer) int {
+	const usage = "Usage: restic-ops completion <bash>"
+	if len(args) == 0 {
+		writeErrf(stderr, "%s\n", usage)
+		return 2
+	}
+	if args[0] == "-h" || args[0] == "-help" || args[0] == "--help" {
+		writeErrf(stderr, "%s\n\nShells:\n  bash  Print Bash tab-completion script to stdout\n", usage)
+		return 0
+	}
+
+	shell := args[0]
+	shellArgs := args[1:]
+
+	switch shell {
+	case "bash":
+		if _, code, ok := parseSubcommandFlags("completion bash", "Usage: restic-ops completion bash", shellArgs, nil, false, stderr); !ok {
+			return code
+		}
+		if !writeStdout(stdout, stderr, completion.Bash(examples.TemplateNames())) {
+			return 1
+		}
+		return 0
+	default:
+		writeErrf(stderr, "ERROR: unsupported completion shell %q (expected bash)\n%s\n", shell, usage)
+		return 2
+	}
+}
+
+func runDynamicComplete(configPath string, args []string, stdout, stderr io.Writer) int {
+	if len(args) < 1 || len(args) > 2 {
+		return 2
+	}
+	kind := args[0]
+	profile := ""
+	if len(args) == 2 {
+		profile = args[1]
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return 1
+	}
+
+	items := dynamicCompleteItems(cfg, kind, profile)
+	if len(items) == 0 {
+		return 0
+	}
+	var b strings.Builder
+	for _, item := range items {
+		b.WriteString(item)
+		b.WriteByte('\n')
+	}
+	if !writeStdout(stdout, stderr, b.String()) {
+		return 1
+	}
+	return 0
+}
+
+func dynamicCompleteItems(cfg *config.Config, kind, profile string) []string {
+	switch kind {
+	case "profiles":
+		return sortedProfileNames(cfg.Backup.Profiles)
+	case "mirrors":
+		names := make([]string, 0, len(cfg.Mirrors))
+		for name, m := range cfg.Mirrors {
+			if m.Enabled {
+				names = append(names, name)
+			}
+		}
+		sort.Strings(names)
+		return names
+	case "targets":
+		report, err := cfg.BuildInspectReport(profile)
+		if err != nil {
+			return nil
+		}
+		return uniqueSortedStrings(report.Targets)
+	case "hooks":
+		report, err := cfg.BuildInspectReport(profile)
+		if err != nil {
+			return nil
+		}
+		names := make([]string, 0, len(report.Hooks))
+		for _, h := range report.Hooks {
+			names = append(names, h.Name)
+		}
+		return uniqueSortedStrings(names)
+	case "dropins":
+		report, err := cfg.BuildInspectReport("")
+		if err != nil {
+			return nil
+		}
+		names := make([]string, 0, len(report.DropIns))
+		for _, d := range report.DropIns {
+			names = append(names, d.Name)
+		}
+		return uniqueSortedStrings(names)
+	default:
+		return nil
+	}
+}
+
+func uniqueSortedStrings(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		val := strings.TrimSpace(raw)
+		if val == "" {
+			continue
+		}
+		if _, exists := seen[val]; exists {
+			continue
+		}
+		seen[val] = struct{}{}
+		out = append(out, val)
+	}
+	sort.Strings(out)
+	return out
 }
 
 type syncWriteCloser interface {
@@ -1272,6 +1403,8 @@ Subcommands:
       Validate configuration, secret files, CA certificates, exclude files, and binaries (and optionally suggest improvements)
   init-config [--template <name>] [--detect] [--config-dir <dir>] [--output <path>]
       Print or write an embedded starter config.toml
+  completion <bash>
+      Print shell tab-completion script to stdout
   help
       Print this usage summary
 `, config.DefaultConfigPath())
