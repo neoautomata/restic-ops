@@ -591,17 +591,34 @@ render_systemd_unit() {
   atomic_install_file "${tmp_unit}" "${dst}" 0644
 }
 
+unit_in_list() {
+  local needle="$1"
+  shift
+  local item
+  for item in "$@"; do
+    if [[ "${item}" == "${needle}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 install_systemd_units() {
   local mode="$1"
-  local unit_dir="/etc/systemd/system"
+  local unit_dir="${2:-/etc/systemd/system}"
   local src_dir="${SCRIPT_DIR}/examples/systemd"
-
-  if ! command -v systemctl >/dev/null 2>&1; then
-    echo "ERROR: PATH does not contain systemctl. Install cron or anacron jobs manually." >&2
-    exit 1
-  fi
-
-  reject_unsafe_dir_dest "${unit_dir}"
+  local all_managed_units=(
+    restic-ops-backup.service
+    restic-ops-backup.timer
+    restic-ops-backup@.service
+    restic-ops-backup-nas.timer
+    restic-ops-daily.service
+    restic-ops-daily.timer
+    restic-ops-export-metrics.service
+    restic-ops-export-metrics.timer
+    restic-ops-unlock-stale.service
+    restic-ops-unlock-stale.timer
+  )
 
   local units=()
   local timers=()
@@ -633,14 +650,71 @@ install_systemd_units() {
       echo "ERROR: restic-ops inspect failed for profile \"nas\": ${inspect_err}." >&2
       exit 1
     fi
+  elif [[ "${mode}" != "none" ]]; then
+    echo "ERROR: Unsupported systemd mode: ${mode}." >&2
+    exit 1
   fi
 
+  local has_systemctl=0
+  if command -v systemctl >/dev/null 2>&1; then
+    has_systemctl=1
+  fi
+
+  if [[ "${mode}" == "none" ]]; then
+    if [[ ! -e "${unit_dir}" && ! -L "${unit_dir}" ]]; then
+      return 0
+    fi
+    local has_existing=0
+    local u
+    for u in "${all_managed_units[@]}"; do
+      if [[ -e "${unit_dir}/${u}" || -L "${unit_dir}/${u}" ]]; then
+        has_existing=1
+        break
+      fi
+    done
+    if [[ "${has_existing}" -eq 0 ]]; then
+      return 0
+    fi
+  elif [[ "${has_systemctl}" -ne 1 ]]; then
+    echo "ERROR: PATH does not contain systemctl. Install cron or anacron jobs manually." >&2
+    exit 1
+  fi
+
+  reject_unsafe_dir_dest "${unit_dir}"
+
   local u
-  for u in "${units[@]}"; do
+  for u in "${units[@]+"${units[@]}"}"; do
     render_systemd_unit "${src_dir}/${u}" "${unit_dir}/${u}"
   done
 
-  systemctl daemon-reload
+  local removed_units=()
+  for u in "${all_managed_units[@]}"; do
+    if unit_in_list "${u}" "${units[@]+"${units[@]}"}"; then
+      continue
+    fi
+    local obsolete_path="${unit_dir}/${u}"
+    if [[ ! -e "${obsolete_path}" && ! -L "${obsolete_path}" ]]; then
+      continue
+    fi
+    reject_unsafe_file_dest "${obsolete_path}"
+    if [[ "${u}" == *.timer && "${has_systemctl}" -eq 1 ]]; then
+      systemctl disable --now "${u}" >/dev/null 2>&1 || systemctl disable "${u}" >/dev/null 2>&1 || true
+    fi
+    rm -f -- "${obsolete_path}"
+    removed_units+=("${u}")
+  done
+
+  if [[ "${#removed_units[@]}" -gt 0 ]]; then
+    echo "Removed obsolete systemd units: ${removed_units[*]}."
+  fi
+
+  if [[ "${has_systemctl}" -eq 1 && ( "${#units[@]}" -gt 0 || "${#removed_units[@]}" -gt 0 ) ]]; then
+    systemctl daemon-reload
+  fi
+
+  if [[ "${#timers[@]}" -eq 0 ]]; then
+    return 0
+  fi
 
   local t
   local validate_out=""
@@ -931,9 +1005,7 @@ main() {
   install_tmpfiles_entry
   install_self_update_metadata "${SCRIPT_DIR}"
 
-  if [[ "${INSTALL_SYSTEMD}" == "client" || "${INSTALL_SYSTEMD}" == "server" ]]; then
-    install_systemd_units "${INSTALL_SYSTEMD}"
-  fi
+  install_systemd_units "${INSTALL_SYSTEMD}"
 
   cat <<EOF
 

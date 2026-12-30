@@ -90,6 +90,7 @@ Pass `--skip-build` to install a prebuilt `./restic-ops` binary without Go.
    ```
 
    `install.sh` installs `systemd` units atomically.
+   When you switch between `--systemd-client`, `--systemd-server`, and `--no-systemd` (or remove the `nas` profile), `install.sh` disables and removes obsolete managed `systemd` units while keeping custom `.d/` drop-in overrides intact.
    All `systemd` service units set `CacheDirectory=restic-ops` and `Environment=RESTIC_CACHE_DIR=/var/cache/restic-ops`.
    `restic-ops-export-metrics.service` and `restic-ops-unlock-stale.service` also set `TimeoutStopSec=1m`, `NoNewPrivileges=true`, `PrivateTmp=true`, `ProtectSystem=full`, and `ProtectHome=read-only`.
    For local repositories under `/home` or `/root`, override `ProtectHome` on `restic-ops-unlock-stale.service` so `restic unlock` can remove locks.

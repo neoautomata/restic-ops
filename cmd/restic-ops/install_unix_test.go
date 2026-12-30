@@ -586,6 +586,199 @@ render_systemd_unit "$4" "$5"
 	}
 }
 
+func TestInstallShReconcilesSystemdUnits(t *testing.T) {
+	installSh, _ := locateInstallSh(t)
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "bin")
+	cfgDir := filepath.Join(tmp, "etc")
+	unitDir := filepath.Join(tmp, "systemd")
+	logFile := filepath.Join(tmp, "systemctl.log")
+	nasFlagFile := filepath.Join(tmp, "has-nas")
+
+	for _, d := range []string{binDir, cfgDir, unitDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Fake systemctl logs every invocation.
+	fakeSystemctl := filepath.Join(binDir, "systemctl")
+	if err := os.WriteFile(fakeSystemctl, []byte("#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \""+logFile+"\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fake restic-ops supports validate and inspect --profile nas.
+	fakeResticOps := filepath.Join(binDir, "restic-ops")
+	fakeResticOpsScript := `#!/usr/bin/env bash
+for arg in "$@"; do
+  if [[ "${arg}" == "validate" ]]; then
+    exit 0
+  fi
+  if [[ "${arg}" == "nas" ]]; then
+    if [[ -f "` + nasFlagFile + `" ]]; then
+      exit 0
+    fi
+    echo "ERROR: unknown backup profile \"nas\"" >&2
+    exit 1
+  fi
+done
+exit 0
+`
+	if err := os.WriteFile(fakeResticOps, []byte(fakeResticOpsScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	runInstallUnits := func(mode string, withSystemctl bool) (int, string, string) {
+		t.Helper()
+		_ = os.Remove(logFile)
+		pathEnv := binDir + ":" + os.Getenv("PATH")
+		if !withSystemctl {
+			// Build a PATH that has standard utilities (awk, cp, mv, rm, mktemp) but not fakeSystemctl.
+			noSysBin := filepath.Join(tmp, "no-sys-bin")
+			_ = os.MkdirAll(noSysBin, 0o755)
+			for _, tool := range []string{"awk", "basename", "chmod", "cp", "dirname", "id", "mktemp", "mv", "rm"} {
+				if p, err := exec.LookPath(tool); err == nil {
+					_ = os.Symlink(p, filepath.Join(noSysBin, tool))
+				}
+			}
+			pathEnv = noSysBin
+		}
+		script := `
+source "$1"
+setup_traps
+PREFIX="$2"
+CONFIG_DIR="$3"
+CONFIG_FILE="${CONFIG_DIR}/config.toml"
+install_systemd_units "$4" "$5"
+`
+		return runBash(t, script, []string{"PATH=" + pathEnv}, installSh, binDir, cfgDir, mode, unitDir)
+	}
+
+	listUnitFiles := func() map[string]bool {
+		t.Helper()
+		entries, err := os.ReadDir(unitDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := make(map[string]bool, len(entries))
+		for _, e := range entries {
+			got[e.Name()] = true
+		}
+		return got
+	}
+
+	readLog := func() string {
+		data, err := os.ReadFile(logFile)
+		if err != nil {
+			return ""
+		}
+		return string(data)
+	}
+
+	// Preserve a user drop-in directory across all transitions.
+	dropInDir := filepath.Join(unitDir, "restic-ops-unlock-stale.service.d")
+	if err := os.MkdirAll(dropInDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dropInFile := filepath.Join(dropInDir, "override.conf")
+	if err := os.WriteFile(dropInFile, []byte("[Service]\nProtectHome=false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Install client mode.
+	if code, _, errOut := runInstallUnits("client", true); code != 0 {
+		t.Fatalf("client install failed: code=%d err=%q", code, errOut)
+	}
+	units := listUnitFiles()
+	if !units["restic-ops-backup.service"] || !units["restic-ops-backup.timer"] {
+		t.Fatalf("expected client units, got %v", units)
+	}
+
+	// 2. Switch client -> server (with nas profile).
+	if err := os.WriteFile(nasFlagFile, []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errOut := runInstallUnits("server", true); code != 0 {
+		t.Fatalf("client->server failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	units = listUnitFiles()
+	if units["restic-ops-backup.service"] || units["restic-ops-backup.timer"] {
+		t.Fatalf("client units were not removed on switch to server: %v", units)
+	}
+	if !units["restic-ops-daily.timer"] || !units["restic-ops-backup-nas.timer"] {
+		t.Fatalf("expected server + nas units, got %v", units)
+	}
+	if log := readLog(); !strings.Contains(log, "disable --now restic-ops-backup.timer") || !strings.Contains(log, "daemon-reload") {
+		t.Fatalf("expected disable --now for client timer and daemon-reload, got:\n%s", log)
+	}
+
+	// 3. Re-run server after removing nas profile: nas timer must be removed.
+	if err := os.Remove(nasFlagFile); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errOut := runInstallUnits("server", true); code != 0 {
+		t.Fatalf("server without nas failed: code=%d err=%q", code, errOut)
+	}
+	units = listUnitFiles()
+	if units["restic-ops-backup-nas.timer"] {
+		t.Fatalf("restic-ops-backup-nas.timer was not removed when nas profile disappeared: %v", units)
+	}
+	if log := readLog(); !strings.Contains(log, "disable --now restic-ops-backup-nas.timer") {
+		t.Fatalf("expected disable --now for nas timer, got:\n%s", log)
+	}
+
+	// 4. Switch server -> client: all server units must be removed.
+	if code, _, errOut := runInstallUnits("client", true); code != 0 {
+		t.Fatalf("server->client failed: code=%d err=%q", code, errOut)
+	}
+	units = listUnitFiles()
+	for _, obsolete := range []string{
+		"restic-ops-backup@.service",
+		"restic-ops-daily.service",
+		"restic-ops-daily.timer",
+		"restic-ops-export-metrics.service",
+		"restic-ops-export-metrics.timer",
+		"restic-ops-unlock-stale.service",
+		"restic-ops-unlock-stale.timer",
+	} {
+		if units[obsolete] {
+			t.Fatalf("obsolete server unit %s remained after switching to client", obsolete)
+		}
+	}
+	if !units["restic-ops-backup.service"] || !units["restic-ops-backup.timer"] {
+		t.Fatalf("expected client units after switch, got %v", units)
+	}
+
+	// 5. Switch client -> none: all managed units must be removed, drop-in preserved.
+	if code, _, errOut := runInstallUnits("none", true); code != 0 {
+		t.Fatalf("client->none failed: code=%d err=%q", code, errOut)
+	}
+	units = listUnitFiles()
+	if units["restic-ops-backup.service"] || units["restic-ops-backup.timer"] {
+		t.Fatalf("client units were not removed on --no-systemd: %v", units)
+	}
+	if _, err := os.Stat(dropInFile); err != nil {
+		t.Fatalf("user drop-in file was not preserved: %v", err)
+	}
+	if log := readLog(); !strings.Contains(log, "disable --now restic-ops-backup.timer") || !strings.Contains(log, "daemon-reload") {
+		t.Fatalf("expected disable --now and daemon-reload on --no-systemd, got:\n%s", log)
+	}
+
+	// 6. Mode none with no existing units succeeds without systemctl in PATH.
+	if code, _, errOut := runInstallUnits("none", false); code != 0 {
+		t.Fatalf("none mode without systemctl failed: code=%d err=%q", code, errOut)
+	}
+
+	// 7. Reject symlinked obsolete unit file (fail closed).
+	symUnit := filepath.Join(unitDir, "restic-ops-daily.timer")
+	if err := os.Symlink(dropInFile, symUnit); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := runInstallUnits("none", true); code != 1 {
+		t.Fatalf("expected symlinked obsolete unit rejection with code 1, got %d", code)
+	}
+}
+
 func TestInstallShCDPATHIsolation(t *testing.T) {
 	installSh, repoRoot := locateInstallSh(t)
 	code, out, errOut := runBash(
