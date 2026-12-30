@@ -15,6 +15,7 @@ TEMPLATE="auto"
 INSTALL_SYSTEMD=""
 SYSTEMD_CLIENT=0
 SYSTEMD_SERVER=0
+SYSTEMD_NONE=0
 SKIP_BUILD=0
 NO_SELF_UPDATE=0
 VERSION=""
@@ -30,7 +31,12 @@ SCRIPT_DIR="$(CDPATH="" cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 
 usage() {
   cat <<'EOF'
-Usage: ./install.sh [options]
+Usage: ./install.sh (--systemd-client | --systemd-server | --no-systemd) [options]
+
+Required (choose one):
+  --systemd-client             Install and enable daily client backup timer
+  --systemd-server             Install and enable server timers (daily, optional nas, export-metrics, unlock-stale)
+  --no-systemd                 Skip systemd timer installation
 
 Options:
   --prefix <dir>               Binary directory (default: /usr/local/bin)
@@ -38,8 +44,6 @@ Options:
   --bash-completion-dir <dir>  Bash completion directory (default: /usr/share/bash-completion/completions)
   --template <name>            Starter template: auto, client, proxmox, services, server (default: auto)
   --version <string>           Build version override (default: commit UTC YYYY.MM.DD_HHMM-<commit> in Git, or UTC YYYY.MM.DD_HHMM)
-  --systemd-client             Install and enable daily client backup timer
-  --systemd-server             Install and enable server timers (daily, optional nas, export-metrics, unlock-stale)
   --skip-build                 Install prebuilt ./restic-ops instead of building with Go
   --no-self-update             Disable restic-ops self-update metadata even inside a jj or git repository
   -h, --help                   Show this help text
@@ -625,6 +629,7 @@ parse_args() {
   INSTALL_SYSTEMD=""
   SYSTEMD_CLIENT=0
   SYSTEMD_SERVER=0
+  SYSTEMD_NONE=0
   SKIP_BUILD=0
   NO_SELF_UPDATE=0
   VERSION=""
@@ -702,6 +707,11 @@ parse_args() {
         INSTALL_SYSTEMD="server"
         shift
         ;;
+      --no-systemd)
+        SYSTEMD_NONE=1
+        INSTALL_SYSTEMD=""
+        shift
+        ;;
       --skip-build)
         SKIP_BUILD=1
         shift
@@ -722,8 +732,14 @@ parse_args() {
     esac
   done
 
-  if [[ "${SYSTEMD_CLIENT}" -eq 1 && "${SYSTEMD_SERVER}" -eq 1 ]]; then
-    echo "ERROR: Use either --systemd-client or --systemd-server, not both." >&2
+  local systemd_choice_count=$((SYSTEMD_CLIENT + SYSTEMD_SERVER + SYSTEMD_NONE))
+  if [[ "${systemd_choice_count}" -eq 0 ]]; then
+    echo "ERROR: Pass one of --systemd-client, --systemd-server, or --no-systemd." >&2
+    usage >&2
+    exit 2
+  fi
+  if [[ "${systemd_choice_count}" -gt 1 ]]; then
+    echo "ERROR: Pass only one of --systemd-client, --systemd-server, or --no-systemd." >&2
     exit 2
   fi
 

@@ -73,6 +73,22 @@ systemd = "server"
 		}
 	})
 
+	t.Run("empty systemd mode passes --no-systemd", func(t *testing.T) {
+		for _, raw := range []string{
+			"repo_dir = \"/srv/restic-ops\"\n",
+			"repo_dir = \"/srv/restic-ops\"\nsystemd = \"\"\n",
+		} {
+			meta, err := ParseMetadata([]byte(raw))
+			if err != nil {
+				t.Fatalf("ParseMetadata(%q) failed: %v", raw, err)
+			}
+			wantArgs := []string{"--no-systemd"}
+			if got := meta.InstallArgs(); !reflect.DeepEqual(got, wantArgs) {
+				t.Fatalf("InstallArgs() = %#v, want %#v", got, wantArgs)
+			}
+		}
+	})
+
 	invalidCases := []struct {
 		name string
 		raw  string

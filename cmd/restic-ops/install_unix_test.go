@@ -115,19 +115,24 @@ func TestInstallShCLIOptionParsing(t *testing.T) {
 		name string
 		args []string
 	}{
-		{name: "unknown option", args: []string{"--bogus"}},
-		{name: "missing prefix value", args: []string{"--prefix"}},
-		{name: "option-like prefix value", args: []string{"--prefix", "--skip-build"}},
-		{name: "missing config-dir value", args: []string{"--config-dir"}},
-		{name: "missing bash-completion-dir value", args: []string{"--bash-completion-dir"}},
-		{name: "missing template value", args: []string{"--template"}},
-		{name: "duplicate prefix", args: []string{"--prefix", "/opt/a", "--prefix", "/opt/b"}},
-		{name: "duplicate config-dir", args: []string{"--config-dir", "/etc/a", "--config-dir", "/etc/b"}},
-		{name: "duplicate bash-completion-dir", args: []string{"--bash-completion-dir", "/etc/a", "--bash-completion-dir", "/etc/b"}},
-		{name: "invalid bash-completion-dir relative", args: []string{"--bash-completion-dir", "relative/dir"}},
-		{name: "duplicate template", args: []string{"--template", "client", "--template", "server"}},
-		{name: "systemd conflict", args: []string{"--systemd-client", "--systemd-server"}},
-		{name: "windows template on Linux", args: []string{"--template", "windows"}},
+		{name: "missing systemd mode", args: []string{}},
+		{name: "missing systemd mode with other flag", args: []string{"--skip-build"}},
+		{name: "unknown option", args: []string{"--no-systemd", "--bogus"}},
+		{name: "missing prefix value", args: []string{"--no-systemd", "--prefix"}},
+		{name: "option-like prefix value", args: []string{"--no-systemd", "--prefix", "--skip-build"}},
+		{name: "missing config-dir value", args: []string{"--no-systemd", "--config-dir"}},
+		{name: "missing bash-completion-dir value", args: []string{"--no-systemd", "--bash-completion-dir"}},
+		{name: "missing template value", args: []string{"--no-systemd", "--template"}},
+		{name: "duplicate prefix", args: []string{"--no-systemd", "--prefix", "/opt/a", "--prefix", "/opt/b"}},
+		{name: "duplicate config-dir", args: []string{"--no-systemd", "--config-dir", "/etc/a", "--config-dir", "/etc/b"}},
+		{name: "duplicate bash-completion-dir", args: []string{"--no-systemd", "--bash-completion-dir", "/etc/a", "--bash-completion-dir", "/etc/b"}},
+		{name: "invalid bash-completion-dir relative", args: []string{"--no-systemd", "--bash-completion-dir", "relative/dir"}},
+		{name: "duplicate template", args: []string{"--no-systemd", "--template", "client", "--template", "server"}},
+		{name: "systemd client and server conflict", args: []string{"--systemd-client", "--systemd-server"}},
+		{name: "systemd client and no-systemd conflict", args: []string{"--systemd-client", "--no-systemd"}},
+		{name: "systemd server and no-systemd conflict", args: []string{"--systemd-server", "--no-systemd"}},
+		{name: "all three systemd flags conflict", args: []string{"--systemd-client", "--systemd-server", "--no-systemd"}},
+		{name: "windows template on Linux", args: []string{"--no-systemd", "--template", "windows"}},
 	}
 
 	for _, tc := range rejectCases {
@@ -136,6 +141,24 @@ func TestInstallShCLIOptionParsing(t *testing.T) {
 			code, _, errOut := runBash(t, `bash "$@"`, nil, allArgs...)
 			if code != 2 {
 				t.Fatalf("args %v returned code=%d, want 2 (stderr=%q)", tc.args, code, errOut)
+			}
+		})
+	}
+
+	validSystemdCases := []struct {
+		name string
+		flag string
+		want string
+	}{
+		{name: "systemd client", flag: "--systemd-client", want: "client"},
+		{name: "systemd server", flag: "--systemd-server", want: "server"},
+		{name: "no systemd", flag: "--no-systemd", want: ""},
+	}
+	for _, tc := range validSystemdCases {
+		t.Run("accept_"+tc.name, func(t *testing.T) {
+			code, out, errOut := runBash(t, `source "$1"; parse_args "$2"; printf '%s' "${INSTALL_SYSTEMD}"`, nil, installSh, tc.flag)
+			if code != 0 || out != tc.want {
+				t.Fatalf("parse_args %s = code %d INSTALL_SYSTEMD=%q, want code 0 %q (stderr=%q)", tc.flag, code, out, tc.want, errOut)
 			}
 		})
 	}
@@ -233,10 +256,10 @@ git -C "$1" rev-parse HEAD
 			args     string
 			wantCode int
 		}{
-			{name: "valid version", args: `--version 2026.12.20_1324-abc1234`, wantCode: 0},
-			{name: "duplicate version", args: `--version 1.0 --version 2.0`, wantCode: 2},
-			{name: "invalid whitespace", args: `--version "1.0 bad"`, wantCode: 2},
-			{name: "missing value", args: `--version`, wantCode: 2},
+			{name: "valid version", args: `--no-systemd --version 2026.12.20_1324-abc1234`, wantCode: 0},
+			{name: "duplicate version", args: `--no-systemd --version 1.0 --version 2.0`, wantCode: 2},
+			{name: "invalid whitespace", args: `--no-systemd --version "1.0 bad"`, wantCode: 2},
+			{name: "missing value", args: `--no-systemd --version`, wantCode: 2},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

@@ -138,6 +138,8 @@ func (m *Metadata) InstallArgs() []string {
 		args = append(args, "--systemd-client")
 	case "server":
 		args = append(args, "--systemd-server")
+	default:
+		args = append(args, "--no-systemd")
 	}
 	return args
 }

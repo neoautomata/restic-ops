@@ -45,10 +45,17 @@ Core guarantees:
 Building from source requires `Go 1.27.4+` (matching `go.mod`).
 Pass `--skip-build` to install a prebuilt `./restic-ops` binary without Go.
 
-1. Run the installer as root:
+1. Run the installer as root and pass one systemd mode (`--systemd-client`, `--systemd-server`, or `--no-systemd`):
 
    ```bash
-   sudo ./install.sh
+   # Linux client (daily persistent timer)
+   sudo ./install.sh --systemd-client
+
+   # Backup server (daily pipeline, optional nas profile, 2m metrics, 30m lock check)
+   sudo ./install.sh --systemd-server
+
+   # Manual, anacron, or cron scheduling (skips systemd units)
+   sudo ./install.sh --no-systemd
    ```
 
    `install.sh` validates the Go version against `go.mod` and builds a static binary in a temporary directory.
@@ -71,7 +78,7 @@ Pass `--skip-build` to install a prebuilt `./restic-ops` binary without Go.
    sudo restic-ops validate
    ```
 
-1. Enable `systemd` timers during installation or later:
+1. If you installed with `--no-systemd`, enable `systemd` timers later or configure another scheduler:
 
    ```bash
    # Linux client (daily persistent timer)
@@ -188,11 +195,14 @@ Import `examples/windows/restic-ops-task.xml` in Task Scheduler, or configure th
 | `--bash-completion-dir <dir>` | `/usr/share/bash-completion/completions` | Installs the `restic-ops` Bash completion script into `<dir>/restic-ops`.                                                                      |
 | `--template <name>`           | `auto`                                   | Selects `auto`, `client`, `proxmox`, `services`, or `server`.                                                                                  |
 | `--version <string>`          | Auto                                     | Overrides `main.version`. Uses the Git commit UTC timestamp `YYYY.MM.DD_HHMM-<commit>` in Git, or the current UTC `YYYY.MM.DD_HHMM` otherwise. |
-| `--systemd-client`            | Off                                      | Installs and enables the daily client backup service and timer.                                                                                |
-| `--systemd-server`            | Off                                      | Installs and enables server timers (`daily`, `export-metrics`, `unlock-stale`, and `nas` when configured).                                     |
+| `--systemd-client`            | Required\*                               | Installs and enables the daily client backup service and timer.                                                                                |
+| `--systemd-server`            | Required\*                               | Installs and enables server timers (`daily`, `export-metrics`, `unlock-stale`, and `nas` when configured).                                     |
+| `--no-systemd`                | Required\*                               | Skips `systemd` unit installation.                                                                                                             |
 | `--skip-build`                | Off                                      | Installs a prebuilt `./restic-ops` binary instead of compiling with Go.                                                                        |
 | `--no-self-update`            | Off                                      | Disables `self-update.toml` generation even when `install.sh` runs inside a `jj` or `git` repository.                                          |
 | `-h`, `--help`                | —                                        | Prints installer usage and exits `0`.                                                                                                          |
+
+\*Pass one of `--systemd-client`, `--systemd-server`, or `--no-systemd`.
 
 ### Windows (`install.ps1`)
 
