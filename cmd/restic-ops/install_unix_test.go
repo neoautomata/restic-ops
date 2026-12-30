@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/neoautomata/restic-ops/internal/selfupdate"
 )
 
 func locateInstallSh(t *testing.T) (scriptPath, repoRoot string) {
@@ -631,4 +633,90 @@ install_bash_completion "$3"
 	if code, _, _ := runBash(t, script, nil, installSh, symDir, fakeBin); code != 1 {
 		t.Fatalf("expected symlink completion dir rejection with code 1, got %d", code)
 	}
+}
+
+func TestInstallShSelfUpdateMetadata(t *testing.T) {
+	installSh, _ := locateInstallSh(t)
+
+	t.Run("detect_vcs_repo prefers jj over git and returns 1 for non-repo", func(t *testing.T) {
+		nonRepo := t.TempDir()
+		if code, _, _ := runBash(t, `source "$1"; detect_vcs_repo "$2"`, nil, installSh, nonRepo); code != 1 {
+			t.Fatalf("non-repo detect_vcs_repo code = %d, want 1", code)
+		}
+
+		gitRepo := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(gitRepo, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if code, out, errOut := runBash(t, `source "$1"; detect_vcs_repo "$2"`, nil, installSh, gitRepo); code != 0 || out != "git" {
+			t.Fatalf("git repo detect_vcs_repo = code %d out=%q err=%q", code, out, errOut)
+		}
+
+		colocatedRepo := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(colocatedRepo, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(colocatedRepo, ".jj"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if code, out, errOut := runBash(t, `source "$1"; detect_vcs_repo "$2"`, nil, installSh, colocatedRepo); code != 0 || out != "jj" {
+			t.Fatalf("colocated repo detect_vcs_repo = code %d out=%q err=%q", code, out, errOut)
+		}
+	})
+
+	t.Run("writes parseable self-update.toml inside repo and skips non-repo", func(t *testing.T) {
+		cfgDir := t.TempDir()
+		repoDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(repoDir, ".jj"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		script := `
+source "$1"
+setup_traps
+PREFIX="/opt/bin"
+CONFIG_DIR="$2"
+BASH_COMPLETION_DIR="/usr/share/bash-completion/completions"
+TEMPLATE="server"
+INSTALL_SYSTEMD="server"
+NO_SELF_UPDATE=0
+install_self_update_metadata "$3"
+`
+		if code, out, errOut := runBash(t, script, nil, installSh, cfgDir, repoDir); code != 0 || !strings.Contains(out, "jj repo") {
+			t.Fatalf("install_self_update_metadata failed: code=%d out=%q err=%q", code, out, errOut)
+		}
+
+		metaPath := filepath.Join(cfgDir, selfupdate.MetadataFileName)
+		meta, err := selfupdate.LoadMetadata(metaPath)
+		if err != nil {
+			t.Fatalf("LoadMetadata failed: %v", err)
+		}
+		if meta.RepoDir != repoDir || meta.Prefix != "/opt/bin" || meta.ConfigDir != cfgDir || meta.Template != "server" || meta.Systemd != "server" {
+			t.Fatalf("unexpected metadata: %+v", meta)
+		}
+
+		// Opt-out removes existing self-update.toml.
+		disableScript := `
+source "$1"
+setup_traps
+CONFIG_DIR="$2"
+NO_SELF_UPDATE=1
+install_self_update_metadata "$3"
+`
+		if code, _, errOut := runBash(t, disableScript, nil, installSh, cfgDir, repoDir); code != 0 {
+			t.Fatalf("disable self-update failed: code=%d err=%q", code, errOut)
+		}
+		if _, err := os.Stat(metaPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected self-update.toml to be removed on --no-self-update, stat err=%v", err)
+		}
+
+		// Non-repo directory leaves self-update.toml absent.
+		nonRepo := t.TempDir()
+		if code, _, errOut := runBash(t, script, nil, installSh, cfgDir, nonRepo); code != 0 {
+			t.Fatalf("non-repo install_self_update_metadata failed: code=%d err=%q", code, errOut)
+		}
+		if _, err := os.Stat(metaPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected no self-update.toml for non-repo, stat err=%v", err)
+		}
+	})
 }

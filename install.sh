@@ -16,6 +16,7 @@ INSTALL_SYSTEMD=""
 SYSTEMD_CLIENT=0
 SYSTEMD_SERVER=0
 SKIP_BUILD=0
+NO_SELF_UPDATE=0
 VERSION=""
 PREFIX_SET=0
 CONFIG_DIR_SET=0
@@ -40,6 +41,7 @@ Options:
   --systemd-client             Install and enable daily client backup timer
   --systemd-server             Install and enable server timers (daily, optional nas, export-metrics, unlock-stale)
   --skip-build                 Install prebuilt ./restic-ops instead of building with Go
+  --no-self-update             Disable restic-ops self-update metadata even inside a jj or git repository
   -h, --help                   Show this help text
 EOF
 }
@@ -431,6 +433,68 @@ install_bash_completion() {
   atomic_install_file "${tmp_comp}" "${comp_file}" 0644
 }
 
+detect_vcs_repo() {
+  local repo_dir="${1:-${SCRIPT_DIR}}"
+  if [[ -d "${repo_dir}/.jj" ]]; then
+    printf 'jj'
+    return 0
+  fi
+  if command -v jj >/dev/null 2>&1 && jj --repository "${repo_dir}" root >/dev/null 2>&1; then
+    printf 'jj'
+    return 0
+  fi
+  if [[ -e "${repo_dir}/.git" ]]; then
+    printf 'git'
+    return 0
+  fi
+  if command -v git >/dev/null 2>&1 && git -c "safe.directory=${repo_dir}" -C "${repo_dir}" rev-parse --show-toplevel >/dev/null 2>&1; then
+    printf 'git'
+    return 0
+  fi
+  return 1
+}
+
+toml_escape_basic() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '%s' "${s}"
+}
+
+install_self_update_metadata() {
+  local repo_dir="${1:-${SCRIPT_DIR}}"
+  local meta_file="${CONFIG_DIR}/self-update.toml"
+
+  if [[ "${NO_SELF_UPDATE}" -eq 1 ]]; then
+    if [[ -e "${meta_file}" || -L "${meta_file}" ]]; then
+      reject_unsafe_file_dest "${meta_file}"
+      rm -f -- "${meta_file}"
+    fi
+    return 0
+  fi
+
+  local vcs=""
+  vcs="$(detect_vcs_repo "${repo_dir}" || true)"
+  if [[ -z "${vcs}" ]]; then
+    return 0
+  fi
+
+  reject_unsafe_file_dest "${meta_file}"
+  ensure_staging_dir
+  local tmp_meta="${STAGING_DIR}/self-update.toml"
+  {
+    printf '# Managed by install.sh for restic-ops update.\n'
+    printf 'repo_dir = "%s"\n' "$(toml_escape_basic "${repo_dir}")"
+    printf 'prefix = "%s"\n' "$(toml_escape_basic "${PREFIX}")"
+    printf 'config_dir = "%s"\n' "$(toml_escape_basic "${CONFIG_DIR}")"
+    printf 'bash_completion_dir = "%s"\n' "$(toml_escape_basic "${BASH_COMPLETION_DIR}")"
+    printf 'template = "%s"\n' "$(toml_escape_basic "${TEMPLATE}")"
+    printf 'systemd = "%s"\n' "$(toml_escape_basic "${INSTALL_SYSTEMD}")"
+  } > "${tmp_meta}"
+  atomic_install_file "${tmp_meta}" "${meta_file}" 0644
+  echo "Configured restic-ops self-update (${vcs} repo at ${repo_dir})."
+}
+
 render_systemd_unit() {
   local src="$1"
   local dst="$2"
@@ -543,6 +607,7 @@ parse_args() {
   SYSTEMD_CLIENT=0
   SYSTEMD_SERVER=0
   SKIP_BUILD=0
+  NO_SELF_UPDATE=0
   VERSION=""
   PREFIX_SET=0
   CONFIG_DIR_SET=0
@@ -620,6 +685,10 @@ parse_args() {
         ;;
       --skip-build)
         SKIP_BUILD=1
+        shift
+        ;;
+      --no-self-update)
+        NO_SELF_UPDATE=1
         shift
         ;;
       -h|--help)
@@ -764,6 +833,7 @@ main() {
   done
 
   install_tmpfiles_entry
+  install_self_update_metadata "${SCRIPT_DIR}"
 
   if [[ -n "${INSTALL_SYSTEMD}" ]]; then
     install_systemd_units "${INSTALL_SYSTEMD}"

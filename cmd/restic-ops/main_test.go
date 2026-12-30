@@ -2490,3 +2490,39 @@ destination = "s3:bucket"
 		}
 	})
 }
+
+func TestUpdateCommand(t *testing.T) {
+	t.Run("update help exits 0", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		if code := run([]string{"update", "--help"}, nil, &out, &errBuf); code != 0 {
+			t.Fatalf("update --help = %d, want 0 (err=%q)", code, errBuf.String())
+		}
+	})
+
+	t.Run("update rejects positional args and duplicate --force", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"update", "extra"},
+			{"update", "--force", "--force"},
+		} {
+			var out, errBuf bytes.Buffer
+			if code := run(args, nil, &out, &errBuf); code != 2 {
+				t.Fatalf("run(%v) = %d, want 2 (err=%q)", args, code, errBuf.String())
+			}
+		}
+	})
+
+	t.Run("update reports not configured when self-update.toml is absent", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Unix-only self-update metadata test")
+		}
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.toml")
+		var out, errBuf bytes.Buffer
+		if code := run([]string{"--config", cfgPath, "update"}, nil, &out, &errBuf); code != 1 {
+			t.Fatalf("expected exit 1, got %d (out=%q err=%q)", code, out.String(), errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "Self-update is not configured") {
+			t.Fatalf("expected not configured message, got %q", errBuf.String())
+		}
+	})
+}

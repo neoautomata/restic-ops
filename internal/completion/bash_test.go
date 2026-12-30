@@ -195,7 +195,7 @@ esac
 			want: []string{
 				"backup", "check", "completion", "daily", "export-metrics",
 				"forget", "help", "init-config", "inspect", "mirror",
-				"restic", "self-update", "tools", "unlock-stale", "validate",
+				"restic", "self-update", "tools", "unlock-stale", "update", "validate",
 			},
 		},
 		{
@@ -347,6 +347,18 @@ esac
 			words: []string{fakeBin, "validate", "-"},
 			cword: 2,
 			want:  []string{"--help", "--suggest", "-h"},
+		},
+		{
+			name:  "update flags",
+			words: []string{fakeBin, "update", "-"},
+			cword: 2,
+			want:  []string{"--force", "--help", "-h"},
+		},
+		{
+			name:  "update hides --force once set",
+			words: []string{fakeBin, "update", "--force", "-"},
+			cword: 3,
+			want:  []string{"--help", "-h"},
 		},
 		{
 			name:  "init-config --template values",

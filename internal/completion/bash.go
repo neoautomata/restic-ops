@@ -123,7 +123,7 @@ _restic_ops() {
   fi
 
   local bin="${COMP_WORDS[0]:-restic-ops}"
-  local all_subcmds="backup daily forget check mirror export-metrics unlock-stale self-update tools restic inspect validate init-config completion help"
+  local all_subcmds="backup daily forget check mirror export-metrics unlock-stale self-update update tools restic inspect validate init-config completion help"
   local init_templates="__INIT_CONFIG_TEMPLATES__"
   local tool_names="restic rclone mc"
   local restic_subcmds="backup cat check copy diff dump find forget init key list ls migrate mount prune recover repair restore rewrite self-update snapshots stats tag unlock version help"
@@ -261,6 +261,21 @@ _restic_ops() {
     daily|forget|export-metrics|unlock-stale|self-update|help)
       if [[ "${cur}" == -* ]]; then
         _restic_ops_set_wordlist "" "${cur}" "-h --help"
+      fi
+      return 0
+      ;;
+
+    update)
+      local seen_force=0
+      for (( j = subcmd_idx + 1; j < COMP_CWORD; j++ )); do
+        case "${COMP_WORDS[j]}" in
+          --force|-force|--force=*|-force=*) seen_force=1 ;;
+        esac
+      done
+      if [[ "${cur}" == -* ]]; then
+        local flags="-h --help"
+        (( ! seen_force )) && flags="--force ${flags}"
+        _restic_ops_set_wordlist "" "${cur}" "${flags}"
       fi
       return 0
       ;;

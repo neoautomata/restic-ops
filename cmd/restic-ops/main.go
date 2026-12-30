@@ -27,6 +27,7 @@ import (
 	"github.com/neoautomata/restic-ops/internal/ops"
 	"github.com/neoautomata/restic-ops/internal/restic"
 	"github.com/neoautomata/restic-ops/internal/runner"
+	"github.com/neoautomata/restic-ops/internal/selfupdate"
 	"github.com/neoautomata/restic-ops/internal/telemetry"
 )
 
@@ -339,6 +340,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return svc.SelfUpdate(ctx)
 		})
 
+	case "update":
+		return runUpdateCommand(configPath, subArgs, stdout, stderr)
+
 	case "tools":
 		return runToolsCommand(configPath, quiet, subArgs, stdout, stderr)
 
@@ -581,6 +585,60 @@ func runCompletionCommand(args []string, stdout, stderr io.Writer) int {
 		writeErrf(stderr, "ERROR: unsupported completion shell %q (expected bash)\n%s\n", shell, usage)
 		return 2
 	}
+}
+
+func runUpdateCommand(configPath string, args []string, stdout, stderr io.Writer) int {
+	forceFlag := &onceBoolFlag{name: "force"}
+	if _, code, ok := parseSubcommandFlags("update", "Usage: restic-ops update [--force]", args, func(fs *flag.FlagSet) {
+		fs.Var(forceFlag, "force", "Re-run install.sh even when the repository has no new changes")
+	}, false, stderr); !ok {
+		return code
+	}
+
+	if runtime.GOOS == "windows" {
+		writeErrf(stderr, "ERROR: restic-ops update via install.sh is supported on Unix hosts only.\n")
+		return 1
+	}
+
+	metaPath := selfupdate.MetadataPath(configPath)
+	meta, err := selfupdate.LoadMetadata(metaPath)
+	if err != nil {
+		if errors.Is(err, selfupdate.ErrNotConfigured) {
+			writeErrf(stderr, "ERROR: Self-update is not configured (%s not found). Re-run install.sh from a jj or git repository to enable it.\n", metaPath)
+			return 1
+		}
+		writeErrf(stderr, "ERROR: %v\n", err)
+		return 1
+	}
+
+	ctx, stop, getSignal := notifyShutdownContext(context.Background())
+	defer stop()
+
+	u := &selfupdate.Updater{
+		Runner: runner.ExecRunner{},
+		Stdout: stdout,
+		Stderr: stderr,
+	}
+	res, err := u.Run(ctx, meta, selfupdate.Options{Force: forceFlag.value})
+	if err != nil {
+		return finish(1, err, getSignal(), stderr)
+	}
+	if !res.Reinstalled {
+		if !writeStdout(stdout, stderr, fmt.Sprintf("restic-ops is already up to date (%s %s).\n", res.VCS, res.AfterRev)) {
+			return 1
+		}
+		return 0
+	}
+	if res.Changed {
+		if !writeStdout(stdout, stderr, fmt.Sprintf("Updated restic-ops (%s %s -> %s).\n", res.VCS, res.BeforeRev, res.AfterRev)) {
+			return 1
+		}
+	} else {
+		if !writeStdout(stdout, stderr, fmt.Sprintf("Reinstalled restic-ops (%s %s).\n", res.VCS, res.AfterRev)) {
+			return 1
+		}
+	}
+	return 0
 }
 
 func runDynamicComplete(configPath string, args []string, stdout, stderr io.Writer) int {
@@ -1393,6 +1451,8 @@ Subcommands:
       Inspect repository locks and unlock stale locks
   self-update
       Run restic self-update and report the updated version
+  update [--force]
+      Pull the restic-ops jj or git repository and re-run install.sh when changes arrive
   tools <status|sync|update> [--tool <name>] [--json]
       Inspect, install, or update managed restic, rclone, and mc binaries
   restic -- [args...]
