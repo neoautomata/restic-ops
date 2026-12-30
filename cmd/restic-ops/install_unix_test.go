@@ -111,12 +111,14 @@ func TestInstallShCLIOptionParsing(t *testing.T) {
 		}
 	}
 
+	emptyCfgDir := t.TempDir()
+
 	rejectCases := []struct {
 		name string
 		args []string
 	}{
-		{name: "missing systemd mode", args: []string{}},
-		{name: "missing systemd mode with other flag", args: []string{"--skip-build"}},
+		{name: "missing systemd mode", args: []string{"--config-dir", emptyCfgDir}},
+		{name: "missing systemd mode with other flag", args: []string{"--config-dir", emptyCfgDir, "--skip-build"}},
 		{name: "unknown option", args: []string{"--no-systemd", "--bogus"}},
 		{name: "missing prefix value", args: []string{"--no-systemd", "--prefix"}},
 		{name: "option-like prefix value", args: []string{"--no-systemd", "--prefix", "--skip-build"}},
@@ -162,6 +164,69 @@ func TestInstallShCLIOptionParsing(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("defaults systemd mode from self-update.toml when omitted", func(t *testing.T) {
+		savedCases := []struct {
+			name    string
+			content string
+			want    string
+			wantErr int
+		}{
+			{name: "saved client", content: "repo_dir = \"/opt/repo\"\nsystemd = \"client\"\n", want: "client"},
+			{name: "saved server", content: "repo_dir = \"/opt/repo\"\nsystemd = \"server\"\n", want: "server"},
+			{name: "saved empty", content: "repo_dir = \"/opt/repo\"\nsystemd = \"\"\n", want: ""},
+			{name: "saved single-quoted", content: "repo_dir = '/opt/repo'\nsystemd = 'client'\n", want: "client"},
+			{name: "missing systemd key", content: "repo_dir = \"/opt/repo\"\n", wantErr: 2},
+			{name: "invalid systemd value", content: "repo_dir = \"/opt/repo\"\nsystemd = \"both\"\n", wantErr: 2},
+		}
+		for _, tc := range savedCases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfgDir := t.TempDir()
+				metaPath := filepath.Join(cfgDir, selfupdate.MetadataFileName)
+				if err := os.WriteFile(metaPath, []byte(tc.content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				code, out, errOut := runBash(t, `source "$1"; parse_args --config-dir "$2"; printf '%s:%s' "${INSTALL_SYSTEMD}" "${SYSTEMD_FROM_SELF_UPDATE}"`, nil, installSh, cfgDir)
+				if tc.wantErr != 0 {
+					if code != tc.wantErr {
+						t.Fatalf("parse_args with %s = code %d, want %d (stderr=%q)", tc.name, code, tc.wantErr, errOut)
+					}
+					return
+				}
+				wantOut := tc.want + ":1"
+				if code != 0 || out != wantOut {
+					t.Fatalf("parse_args with %s = code %d out=%q, want code 0 %q (stderr=%q)", tc.name, code, out, wantOut, errOut)
+				}
+			})
+		}
+
+		t.Run("explicit flag overrides saved mode", func(t *testing.T) {
+			cfgDir := t.TempDir()
+			metaPath := filepath.Join(cfgDir, selfupdate.MetadataFileName)
+			if err := os.WriteFile(metaPath, []byte("repo_dir = \"/opt/repo\"\nsystemd = \"client\"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			code, out, errOut := runBash(t, `source "$1"; parse_args --config-dir "$2" --systemd-server; printf '%s:%s' "${INSTALL_SYSTEMD}" "${SYSTEMD_FROM_SELF_UPDATE}"`, nil, installSh, cfgDir)
+			if code != 0 || out != "server:0" {
+				t.Fatalf("override = code %d out=%q, want code 0 server:0 (stderr=%q)", code, out, errOut)
+			}
+		})
+
+		t.Run("rejects symlink self-update.toml", func(t *testing.T) {
+			cfgDir := t.TempDir()
+			target := filepath.Join(cfgDir, "real.toml")
+			if err := os.WriteFile(target, []byte("repo_dir = \"/opt/repo\"\nsystemd = \"client\"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, filepath.Join(cfgDir, selfupdate.MetadataFileName)); err != nil {
+				t.Fatal(err)
+			}
+			code, _, errOut := runBash(t, `source "$1"; parse_args --config-dir "$2"`, nil, installSh, cfgDir)
+			if code != 1 {
+				t.Fatalf("symlink self-update.toml = code %d, want 1 (stderr=%q)", code, errOut)
+			}
+		})
+	})
 }
 
 func TestInstallShCheckGoVersion(t *testing.T) {

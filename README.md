@@ -59,6 +59,7 @@ Pass `--skip-build` to install a prebuilt `./restic-ops` binary without Go.
    ```
 
    `install.sh` validates the Go version against `go.mod` and builds a static binary in a temporary directory.
+   On re-runs, `install.sh` reuses the `systemd` mode from `self-update.toml` when you omit the `systemd` flag.
    It rejects symlinks or wrong file types on ancestor and destination paths.
    It installs `/usr/local/bin/restic-ops` atomically and removes staging files on `SIGINT`, `SIGTERM`, and `SIGHUP`.
    It creates `/etc/restic` (`0755`), `/etc/restic/conf.d` (`0755`), `/etc/restic/secrets` (`0700`), `/var/log/restic` (`0750`), and `/run/lock/restic-ops` (`0750`) owned by root.
@@ -202,7 +203,7 @@ Import `examples/windows/restic-ops-task.xml` in Task Scheduler, or configure th
 | `--no-self-update`            | Off                                      | Disables `self-update.toml` generation even when `install.sh` runs inside a `jj` or `git` repository.                                          |
 | `-h`, `--help`                | —                                        | Prints installer usage and exits `0`.                                                                                                          |
 
-\*Pass one of `--systemd-client`, `--systemd-server`, or `--no-systemd`.
+\*Pass one of `--systemd-client`, `--systemd-server`, or `--no-systemd`. When omitted, `install.sh` reuses the `systemd` mode saved in `self-update.toml` when present.
 
 ### Windows (`install.ps1`)
 

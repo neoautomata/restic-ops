@@ -16,6 +16,7 @@ INSTALL_SYSTEMD=""
 SYSTEMD_CLIENT=0
 SYSTEMD_SERVER=0
 SYSTEMD_NONE=0
+SYSTEMD_FROM_SELF_UPDATE=0
 SKIP_BUILD=0
 NO_SELF_UPDATE=0
 VERSION=""
@@ -33,7 +34,7 @@ usage() {
   cat <<'EOF'
 Usage: ./install.sh (--systemd-client | --systemd-server | --no-systemd) [options]
 
-Required (choose one):
+Required (choose one unless configured in self-update.toml):
   --systemd-client             Install and enable daily client backup timer
   --systemd-server             Install and enable server timers (daily, optional nas, export-metrics, unlock-stale)
   --no-systemd                 Skip systemd timer installation
@@ -482,6 +483,46 @@ toml_escape_basic() {
   printf '%s' "${s}"
 }
 
+read_saved_systemd_mode() {
+  local meta_file="${1:-${CONFIG_DIR}/self-update.toml}"
+
+  if [[ ! -e "${meta_file}" && ! -L "${meta_file}" ]]; then
+    return 1
+  fi
+  reject_unsafe_file_dest "${meta_file}"
+  if [[ ! -r "${meta_file}" ]]; then
+    return 1
+  fi
+
+  local line=""
+  local val=""
+  local found=0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    if [[ "${line}" =~ ^[[:space:]]*systemd[[:space:]]*=[[:space:]]*\"([^\"]*)\"([[:space:]]*(#.*)?)?$ ]]; then
+      val="${BASH_REMATCH[1]}"
+      found=1
+    elif [[ "${line}" =~ ^[[:space:]]*systemd[[:space:]]*=[[:space:]]*\'([^\']*)\'([[:space:]]*(#.*)?)?$ ]]; then
+      val="${BASH_REMATCH[1]}"
+      found=1
+    fi
+  done < "${meta_file}"
+
+  if [[ "${found}" -ne 1 ]]; then
+    return 1
+  fi
+
+  case "${val}" in
+    ""|client|server)
+      printf '%s' "${val}"
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 install_self_update_metadata() {
   local repo_dir="${1:-${SCRIPT_DIR}}"
   local meta_file="${CONFIG_DIR}/self-update.toml"
@@ -630,6 +671,7 @@ parse_args() {
   SYSTEMD_CLIENT=0
   SYSTEMD_SERVER=0
   SYSTEMD_NONE=0
+  SYSTEMD_FROM_SELF_UPDATE=0
   SKIP_BUILD=0
   NO_SELF_UPDATE=0
   VERSION=""
@@ -732,17 +774,6 @@ parse_args() {
     esac
   done
 
-  local systemd_choice_count=$((SYSTEMD_CLIENT + SYSTEMD_SERVER + SYSTEMD_NONE))
-  if [[ "${systemd_choice_count}" -eq 0 ]]; then
-    echo "ERROR: Pass one of --systemd-client, --systemd-server, or --no-systemd." >&2
-    usage >&2
-    exit 2
-  fi
-  if [[ "${systemd_choice_count}" -gt 1 ]]; then
-    echo "ERROR: Pass only one of --systemd-client, --systemd-server, or --no-systemd." >&2
-    exit 2
-  fi
-
   case "${TEMPLATE}" in
     auto|client|proxmox|services|server)
       ;;
@@ -762,6 +793,32 @@ parse_args() {
   CONFIG_DIR="$(strip_trailing_slash "${CONFIG_DIR}")"
   BASH_COMPLETION_DIR="$(strip_trailing_slash "${BASH_COMPLETION_DIR}")"
   CONFIG_FILE="${CONFIG_DIR}/config.toml"
+
+  local systemd_choice_count=$((SYSTEMD_CLIENT + SYSTEMD_SERVER + SYSTEMD_NONE))
+  if [[ "${systemd_choice_count}" -gt 1 ]]; then
+    echo "ERROR: Pass only one of --systemd-client, --systemd-server, or --no-systemd." >&2
+    exit 2
+  fi
+  if [[ "${systemd_choice_count}" -eq 0 ]]; then
+    local meta_file="${CONFIG_DIR}/self-update.toml"
+    if [[ -e "${meta_file}" || -L "${meta_file}" ]]; then
+      reject_unsafe_file_dest "${meta_file}"
+    fi
+    local saved_systemd=""
+    if saved_systemd="$(read_saved_systemd_mode "${meta_file}")"; then
+      INSTALL_SYSTEMD="${saved_systemd}"
+      SYSTEMD_FROM_SELF_UPDATE=1
+      case "${saved_systemd}" in
+        client) SYSTEMD_CLIENT=1 ;;
+        server) SYSTEMD_SERVER=1 ;;
+        "") SYSTEMD_NONE=1 ;;
+      esac
+    else
+      echo "ERROR: Pass one of --systemd-client, --systemd-server, or --no-systemd." >&2
+      usage >&2
+      exit 2
+    fi
+  fi
 }
 
 main() {
@@ -770,6 +827,10 @@ main() {
   if [[ "${EUID}" -ne 0 ]]; then
     echo "ERROR: Run this installer as root." >&2
     exit 1
+  fi
+
+  if [[ "${SYSTEMD_FROM_SELF_UPDATE}" -eq 1 ]]; then
+    echo "Using saved systemd mode from ${CONFIG_DIR}/self-update.toml (${INSTALL_SYSTEMD:-none})."
   fi
 
   setup_traps
