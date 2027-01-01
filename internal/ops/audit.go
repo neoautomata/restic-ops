@@ -145,7 +145,7 @@ func (s *Service) AuditUsage(ctx context.Context, opts AuditUsageOptions) (*Audi
 		if err != nil {
 			return nil, fmt.Errorf("stats raw-data for host %q: %w", host, err)
 		}
-		restoreStats, err := s.restic.Stats(ctx, "restore-size", host, newest.ID, s.consoleErr)
+		restoreStats, err := s.restic.Stats(ctx, "restore-size", "", newest.ID, s.consoleErr)
 		if err != nil {
 			return nil, fmt.Errorf("stats restore-size for host %q: %w", host, err)
 		}

@@ -164,12 +164,15 @@ func (c *Client) Snapshots(ctx context.Context, hosts []string, stderr io.Writer
 }
 
 // Stats runs restic stats --json for the requested mode, optional host, and optional snapshot ID.
+// Restic rejects --host when an explicit snapshot ID (other than "latest") is given, so --host is omitted in that case.
 func (c *Client) Stats(ctx context.Context, mode, host, snapshotID string, stderr io.Writer) (StatsSummary, error) {
 	args := []string{"--json", "stats", "--mode", mode}
-	if h := strings.TrimSpace(host); h != "" {
+	snap := strings.TrimSpace(snapshotID)
+	h := strings.TrimSpace(host)
+	if h != "" && (snap == "" || snap == "latest") {
 		args = append(args, "--host", h)
 	}
-	if snap := strings.TrimSpace(snapshotID); snap != "" {
+	if snap != "" {
 		args = append(args, snap)
 	}
 	out, code, err := c.Capture(ctx, args, stderr)

@@ -88,11 +88,11 @@ func TestAuditUsageAndByDir(t *testing.T) {
 				return writeMockOut(stdout, `{"total_size":5000,"snapshots_count":3}`)
 			case joined == "--json stats --mode raw-data --host alpha":
 				return writeMockOut(stdout, `{"total_size":2000,"snapshots_count":2}`)
-			case joined == "--json stats --mode restore-size --host alpha aaaa2222aaaa2222":
+			case joined == "--json stats --mode restore-size aaaa2222aaaa2222":
 				return writeMockOut(stdout, `{"total_size":4000,"snapshots_count":1}`)
 			case joined == "--json stats --mode raw-data --host beta":
 				return writeMockOut(stdout, `{"total_size":3500,"snapshots_count":1}`)
-			case joined == "--json stats --mode restore-size --host beta bbbb1111bbbb1111":
+			case joined == "--json stats --mode restore-size bbbb1111bbbb1111":
 				return writeMockOut(stdout, `{"total_size":7000,"snapshots_count":1}`)
 			case strings.Contains(joined, "ls -- aaaa1111aaaa1111"):
 				return writeMockOut(stdout,

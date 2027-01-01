@@ -320,6 +320,50 @@ func TestBuildRewriteArgs(t *testing.T) {
 	}
 }
 
+func TestClientStatsOmitsHostWithExplicitSnapshotID(t *testing.T) {
+	dir := t.TempDir()
+	pw := filepath.Join(dir, "pass")
+	if err := os.WriteFile(pw, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotArgs [][]string
+	fake := &streamTestRunner{
+		runFunc: func(_ context.Context, spec runner.CommandSpec) (int, error) {
+			gotArgs = append(gotArgs, append([]string(nil), spec.Args...))
+			if _, err := spec.Stdout.Write([]byte(`{"total_size":123,"snapshots_count":1}`)); err != nil {
+				return 1, err
+			}
+			return 0, nil
+		},
+	}
+	client := NewClient(config.RepositoryConfig{
+		ResticBinary:             "/usr/bin/restic",
+		URI:                      "s3:https://example.invalid/bucket",
+		PasswordFile:             pw,
+		AllowInsecureSecretPerms: true,
+	}, fake)
+
+	if _, err := client.Stats(context.Background(), "raw-data", "alpha", "", nil); err != nil {
+		t.Fatalf("Stats(raw-data, host) failed: %v", err)
+	}
+	if _, err := client.Stats(context.Background(), "restore-size", "alpha", "latest", nil); err != nil {
+		t.Fatalf("Stats(restore-size, host, latest) failed: %v", err)
+	}
+	if _, err := client.Stats(context.Background(), "restore-size", "alpha", "abcd1234", nil); err != nil {
+		t.Fatalf("Stats(restore-size, host, explicit id) failed: %v", err)
+	}
+
+	want := [][]string{
+		{"--json", "stats", "--mode", "raw-data", "--host", "alpha"},
+		{"--json", "stats", "--mode", "restore-size", "--host", "alpha", "latest"},
+		{"--json", "stats", "--mode", "restore-size", "abcd1234"},
+	}
+	if !reflect.DeepEqual(gotArgs, want) {
+		t.Fatalf("Stats args = %v, want %v", gotArgs, want)
+	}
+}
+
 type chunkedRunner struct {
 	chunks []string
 }
