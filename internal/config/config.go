@@ -319,11 +319,17 @@ type CustomHookConfig struct {
 
 // MaintenanceConfig defines server maintenance tasks.
 type MaintenanceConfig struct {
-	Forget        ForgetConfig        `toml:"forget"`
-	Check         CheckConfig         `toml:"check"`
-	Chown         ChownConfig         `toml:"chown"`
-	StaleLocks    StaleLocksConfig    `toml:"stale_locks"`
-	MetricsExport MetricsExportConfig `toml:"metrics_export"`
+	Forget        ForgetConfig             `toml:"forget"`
+	Check         CheckConfig              `toml:"check"`
+	Chown         ChownConfig              `toml:"chown"`
+	StaleLocks    StaleLocksConfig         `toml:"stale_locks"`
+	MetricsExport MetricsExportConfig      `toml:"metrics_export"`
+	Rewrite       RewriteMaintenanceConfig `toml:"rewrite"`
+}
+
+// RewriteMaintenanceConfig defines the optional rewrite exclude configuration path.
+type RewriteMaintenanceConfig struct {
+	ConfigFile string `toml:"config_file"`
 }
 
 // ForgetConfig defines restic retention and pruning settings.
@@ -1035,6 +1041,12 @@ func (c *Config) Validate() error {
 		if days < 0 || days > maxRetentionDays {
 			errs = append(errs, fmt.Errorf("maintenance.metrics_export.max_snapshot_age_days must be between 0 and %d", maxRetentionDays))
 		}
+	}
+	if isWhitespaceOnly(c.Maintenance.Rewrite.ConfigFile) {
+		errs = append(errs, errors.New("maintenance.rewrite.config_file must not be whitespace-only"))
+	}
+	if strings.ContainsRune(c.Maintenance.Rewrite.ConfigFile, 0) {
+		errs = append(errs, errors.New("maintenance.rewrite.config_file contains a null byte"))
 	}
 
 	if c.Backup.ExpectedMaxAge.Duration <= 0 {

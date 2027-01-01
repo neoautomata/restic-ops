@@ -193,10 +193,56 @@ esac
 			words: []string{fakeBin, ""},
 			cword: 1,
 			want: []string{
-				"backup", "check", "completion", "daily", "export-metrics",
+				"audit", "backup", "check", "completion", "daily", "export-metrics",
 				"forget", "help", "init-config", "inspect", "mirror",
-				"restic", "self-update", "tools", "unlock-stale", "update", "validate",
+				"restic", "rewrite", "self-update", "tools", "unlock-stale", "update", "validate",
 			},
+		},
+		{
+			name:  "audit actions",
+			words: []string{fakeBin, "audit", ""},
+			cword: 2,
+			want:  []string{"large-files", "usage"},
+		},
+		{
+			name:  "audit --host value does not suggest actions",
+			words: []string{fakeBin, "audit", "--host", ""},
+			cword: 3,
+			want:  nil,
+		},
+		{
+			name:  "audit --host large-files does not switch action",
+			words: []string{fakeBin, "audit", "--host", "large-files", "-"},
+			cword: 4,
+			want:  []string{"--all-snapshots", "--by-dir", "--depth", "--help", "--host", "--json", "--top", "-h"},
+		},
+		{
+			name:  "audit large-files flags",
+			words: []string{fakeBin, "audit", "large-files", "-"},
+			cword: 3,
+			want:  []string{"--all-snapshots", "--help", "--host", "--json", "--min-size", "--top", "-h"},
+		},
+		{
+			name:  "rewrite init-config action",
+			words: []string{fakeBin, "rewrite", "init"},
+			cword: 2,
+			want:  []string{"init-config"},
+		},
+		{
+			name:  "rewrite --host init-config does not switch action",
+			words: []string{fakeBin, "rewrite", "--host", "init-config", "-"},
+			cword: 4,
+			want: []string{
+				"--all-hosts", "--apply", "--exclude", "--exclude-file", "--forget",
+				"--help", "--host", "--iexclude", "--iexclude-file", "--profile",
+				"--prune", "--rewrite-config", "--tag", "--use-config-excludes", "-h",
+			},
+		},
+		{
+			name:  "rewrite --rewrite-config file completion",
+			words: []string{fakeBin, "rewrite", "--rewrite-config", "sample."},
+			cword: 3,
+			want:  []string{"sample.toml"},
 		},
 		{
 			name:  "top-level global flags",

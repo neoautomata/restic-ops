@@ -154,6 +154,10 @@ exit_nonzero_on_unlock = false
 [maintenance.metrics_export]
 max_snapshot_age_days = 60
 
+# Optional rewrite exclude configuration file (generate with: restic-ops rewrite init-config).
+# [maintenance.rewrite]
+# config_file = "/etc/restic/rewrite.toml"
+
 [mirrors.cloud]
 enabled = false
 type = "rclone"

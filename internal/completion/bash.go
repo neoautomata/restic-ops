@@ -123,7 +123,7 @@ _restic_ops() {
   fi
 
   local bin="${COMP_WORDS[0]:-restic-ops}"
-  local all_subcmds="backup daily forget check mirror export-metrics unlock-stale self-update update tools restic inspect validate init-config completion help"
+  local all_subcmds="backup daily forget check mirror export-metrics unlock-stale self-update update tools audit rewrite restic inspect validate init-config completion help"
   local init_templates="__INIT_CONFIG_TEMPLATES__"
   local tool_names="restic rclone mc"
   local restic_subcmds="backup cat check copy diff dump find forget init key list ls migrate mount prune recover repair restore rewrite self-update snapshots stats tag unlock version help"
@@ -554,6 +554,135 @@ _restic_ops() {
         (( ! seen_config_dir )) && flags="--config-dir ${flags}"
         (( ! seen_output )) && flags="--output ${flags}"
         _restic_ops_set_wordlist "" "${cur}" "${flags}"
+      fi
+      return 0
+      ;;
+
+    audit)
+      local audit_action="" expect_val=0
+      for (( j = subcmd_idx + 1; j < COMP_CWORD; j++ )); do
+        word="${COMP_WORDS[j]}"
+        if (( expect_val )); then
+          if [[ "${word}" == "=" ]]; then
+            continue
+          fi
+          expect_val=0
+          continue
+        fi
+        case "${word}" in
+          --host|-host|--depth|-depth|--top|-top|--min-size|-min-size)
+            expect_val=1
+            ;;
+          -h|-help|--help)
+            return 0
+            ;;
+          -*)
+            ;;
+          *)
+            if [[ -z "${audit_action}" ]]; then
+              audit_action="${word}"
+            fi
+            ;;
+        esac
+      done
+      if (( expect_val )); then
+        return 0
+      fi
+      case "${opt_name}" in
+        --host|-host|--depth|-depth|--top|-top|--min-size|-min-size)
+          return 0
+          ;;
+      esac
+      if [[ -z "${audit_action}" && "${cur}" != -* && $(( COMP_CWORD - subcmd_idx )) -eq 1 ]]; then
+        _restic_ops_set_wordlist "" "${cur}" "usage large-files"
+        return 0
+      fi
+      if [[ "${audit_action}" == "large-files" ]]; then
+        if [[ "${cur}" == -* ]]; then
+          _restic_ops_set_wordlist "" "${cur}" "--host --min-size --top --all-snapshots --json -h --help"
+        fi
+        return 0
+      fi
+      if [[ "${cur}" == -* ]]; then
+        _restic_ops_set_wordlist "" "${cur}" "--host --by-dir --depth --top --all-snapshots --json -h --help"
+      fi
+      return 0
+      ;;
+
+    rewrite)
+      local rewrite_action="" expect_val=0
+      for (( j = subcmd_idx + 1; j < COMP_CWORD; j++ )); do
+        word="${COMP_WORDS[j]}"
+        if (( expect_val )); then
+          if [[ "${word}" == "=" ]]; then
+            continue
+          fi
+          expect_val=0
+          continue
+        fi
+        case "${word}" in
+          --host|-host|--rewrite-config|-rewrite-config|--profile|-profile|--tag|-tag|--exclude|-exclude|--iexclude|-iexclude|--exclude-file|-exclude-file|--iexclude-file|-iexclude-file|--template|-template|--hosts-dir|-hosts-dir|--output|-output)
+            expect_val=1
+            ;;
+          -h|-help|--help)
+            return 0
+            ;;
+          -*)
+            ;;
+          *)
+            if [[ -z "${rewrite_action}" ]]; then
+              rewrite_action="${word}"
+            fi
+            ;;
+        esac
+      done
+      if [[ "${rewrite_action}" == "init-config" ]]; then
+        case "${opt_name}" in
+          --template|-template)
+            _restic_ops_set_wordlist "${opt_prefix}" "${opt_val}" "${init_templates#auto }"
+            return 0
+            ;;
+          --hosts-dir|-hosts-dir)
+            _restic_ops_set_dirs "${opt_prefix}" "${opt_val}"
+            return 0
+            ;;
+          --output|-output)
+            _restic_ops_set_files "${opt_prefix}" "${opt_val}"
+            return 0
+            ;;
+          --host|-host)
+            return 0
+            ;;
+        esac
+        if (( expect_val )); then
+          return 0
+        fi
+        if [[ "${cur}" == -* ]]; then
+          _restic_ops_set_wordlist "" "${cur}" "--template --host --hosts-dir --output -h --help"
+        fi
+        return 0
+      fi
+      case "${opt_name}" in
+        --rewrite-config|-rewrite-config|--exclude-file|-exclude-file|--iexclude-file|-iexclude-file)
+          _restic_ops_set_files "${opt_prefix}" "${opt_val}"
+          return 0
+          ;;
+        --profile|-profile)
+          local profiles
+          profiles="$(_restic_ops_query "${bin}" "${config_path}" profiles)"
+          _restic_ops_set_lines "${opt_prefix}" "${opt_val}" "${profiles}"
+          return 0
+          ;;
+      esac
+      if (( expect_val )); then
+        return 0
+      fi
+      if [[ -z "${rewrite_action}" && "${cur}" != -* && $(( COMP_CWORD - subcmd_idx )) -eq 1 ]]; then
+        _restic_ops_set_wordlist "" "${cur}" "init-config"
+        return 0
+      fi
+      if [[ "${cur}" == -* ]]; then
+        _restic_ops_set_wordlist "" "${cur}" "--host --all-hosts --rewrite-config --use-config-excludes --profile --tag --exclude --iexclude --exclude-file --iexclude-file --apply --forget --prune -h --help"
       fi
       return 0
       ;;

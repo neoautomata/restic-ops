@@ -346,6 +346,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "tools":
 		return runToolsCommand(configPath, quiet, subArgs, stdout, stderr)
 
+	case "audit":
+		return runAuditCommand(configPath, quiet, subArgs, stdout, stderr)
+
+	case "rewrite":
+		return runRewriteCommand(configPath, quiet, subArgs, stdout, stderr)
+
 	case "restic":
 		if len(subArgs) > 0 && subArgs[0] == "--" {
 			subArgs = subArgs[1:]
@@ -828,6 +834,11 @@ func runValidateForOS(cfg *config.Config, goos string, stdout, stderr io.Writer)
 			if err := checkExcludeFile(label, p); err != nil {
 				errs = append(errs, err)
 			}
+		}
+	}
+	if rewriteCfgPath := strings.TrimSpace(cfg.Maintenance.Rewrite.ConfigFile); rewriteCfgPath != "" {
+		if _, err := config.LoadRewriteConfig(rewriteCfgPath); err != nil {
+			errs = append(errs, fmt.Errorf("maintenance.rewrite.config_file: %w", err))
 		}
 	}
 
@@ -1472,6 +1483,10 @@ Subcommands:
       Pull the restic-ops jj or git repository and re-run install.sh when changes arrive
   tools <status|sync|update> [--tool <name>] [--json]
       Inspect, install, or update managed restic, rclone, and mc binaries
+  audit [usage|large-files] [flags...]
+      Inspect per-host storage usage, top directories, and large files
+  rewrite [init-config | flags...]
+      Preview or apply retroactive restic exclude rewrites across hosts
   restic -- [args...]
       Run interactive restic commands with configured credentials
   inspect [--profile <name>] [--json] [--has-target <path>] [--has-hook <name>] [--has-dropin <file>]
