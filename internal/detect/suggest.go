@@ -3,8 +3,10 @@ package detect
 import (
 	"fmt"
 	"path"
+	"strconv"
 	"strings"
 
+	"github.com/neoautomata/restic-ops/examples"
 	"github.com/neoautomata/restic-ops/internal/config"
 )
 
@@ -111,7 +113,62 @@ func SuggestConfig(cfg *config.Config, host Result) []Suggestion {
 		})
 	}
 
+	// 5. Recommended starter excludes missing from backup.excludes and backup.extra_excludes.
+	if len(cfg.Backup.Targets) > 0 && strings.TrimSpace(host.Template) != "" {
+		if missing := missingStarterExcludes(cfg, host); len(missing) > 0 {
+			var snippet strings.Builder
+			snippet.WriteString("[backup]\nexcludes = [\n  ...,\n")
+			for _, pat := range missing {
+				fmt.Fprintf(&snippet, "  %s,\n", strconv.Quote(pat))
+			}
+			snippet.WriteString("]")
+			out = append(out, Suggestion{
+				Category: "exclude",
+				Title:    fmt.Sprintf("Add %d recommended exclude pattern(s) from starter template %q to backup.excludes.", len(missing), host.Template),
+				Snippet:  snippet.String(),
+			})
+		}
+	}
+
 	return out
+}
+
+func missingStarterExcludes(cfg *config.Config, host Result) []string {
+	tmplData, err := examples.Template(host.Template)
+	if err != nil {
+		return nil
+	}
+	recommended, tmplCaseInsensitive, err := config.ExtractStarterExcludes(tmplData)
+	if err != nil || len(recommended) == 0 {
+		return nil
+	}
+
+	caseInsensitive := cfg.Backup.ExcludeCaseInsensitive || tmplCaseInsensitive || host.GOOS == "windows"
+	normalize := func(pat string) string {
+		p := strings.TrimSpace(pat)
+		if host.GOOS == "windows" {
+			p = strings.ReplaceAll(p, `\`, "/")
+		}
+		if caseInsensitive {
+			p = strings.ToLower(p)
+		}
+		return p
+	}
+
+	have := make(map[string]struct{})
+	for _, pat := range collectAllExcludes(cfg) {
+		if norm := normalize(pat); norm != "" {
+			have[norm] = struct{}{}
+		}
+	}
+
+	var missing []string
+	for _, pat := range recommended {
+		if _, ok := have[normalize(pat)]; !ok {
+			missing = append(missing, pat)
+		}
+	}
+	return missing
 }
 
 // FormatSuggestions renders suggestions as readable indented text for CLI output.

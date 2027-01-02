@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/neoautomata/restic-ops/examples"
 	"github.com/neoautomata/restic-ops/internal/config"
 )
 
@@ -84,6 +85,16 @@ expected_max_age = "26h"
 		if err != nil {
 			t.Fatalf("Parse failed: %v", err)
 		}
+		tmplData, err := examples.Template("client")
+		if err != nil {
+			t.Fatalf("Template(client) failed: %v", err)
+		}
+		starterExcludes, _, err := config.ExtractStarterExcludes(tmplData)
+		if err != nil {
+			t.Fatalf("ExtractStarterExcludes failed: %v", err)
+		}
+		cfg.Backup.Excludes = starterExcludes
+
 		host := Result{
 			GOOS:            "linux",
 			Template:        "client",
@@ -95,6 +106,43 @@ expected_max_age = "26h"
 		}
 		if got := FormatSuggestions(nil); got != "No configuration suggestions.\n" {
 			t.Fatalf("unexpected empty FormatSuggestions output: %q", got)
+		}
+	})
+
+	t.Run("suggests missing starter excludes and respects extra_excludes", func(t *testing.T) {
+		raw := `
+[repository]
+uri = "local:/srv/repo"
+password_file = "/etc/restic/pass"
+auto_update = false
+
+[runtime]
+network_wait_timeout = "5m"
+
+[tools]
+managed = true
+
+[telemetry.metrics]
+enabled = true
+endpoint = "https://vmetrics.example/api/v1/import/prometheus"
+
+[backup]
+targets = ["/etc"]
+exclude_caches = true
+expected_max_age = "26h"
+excludes = ["**/.cache/**"]
+extra_excludes = ["**/*.qcow2"]
+`
+		cfg, err := config.Parse([]byte(raw), "linux")
+		if err != nil {
+			t.Fatalf("Parse failed: %v", err)
+		}
+		formatted := FormatSuggestions(SuggestConfig(cfg, Result{GOOS: "linux", Template: "client"}))
+		if !strings.Contains(formatted, "[exclude]") || !strings.Contains(formatted, `**/*.iso`) {
+			t.Fatalf("expected missing starter excludes suggestion, got:\n%s", formatted)
+		}
+		if strings.Contains(formatted, `**/.cache/**`) || strings.Contains(formatted, `**/*.qcow2`) {
+			t.Fatalf("must not suggest excludes already present in excludes or extra_excludes, got:\n%s", formatted)
 		}
 	})
 
