@@ -128,6 +128,49 @@ func TestValidateChecksRewriteConfigFile(t *testing.T) {
 	}
 }
 
+func TestValidateApplyExcludesStandaloneAndWithSuggest(t *testing.T) {
+	dir := t.TempDir()
+	pw := filepath.Join(dir, "pass")
+	if err := os.WriteFile(pw, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "config.toml")
+	raw := `[repository]
+restic_binary = "/bin/sh"
+uri = "local:/srv/repo"
+password_file = "` + filepath.ToSlash(pw) + `"
+allow_insecure_secret_perms = true
+
+[backup]
+targets = ["/etc"]
+excludes = ["/z-custom/**", "/a-custom/**"]
+`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Standalone --apply-excludes updates and sorts without printing other suggestions.
+	var out, errBuf bytes.Buffer
+	code := run([]string{"--config", cfgPath, "validate", "--apply-excludes"}, nil, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("validate --apply-excludes code=%d stderr=%q", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Updated ") || strings.Contains(out.String(), "Suggestions (") {
+		t.Fatalf("unexpected standalone --apply-excludes stdout:\n%s", out.String())
+	}
+
+	// Combined --suggest --apply-excludes reports up to date and prints remaining non-exclude suggestions.
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{"--config", cfgPath, "validate", "--suggest", "--apply-excludes"}, nil, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("validate --suggest --apply-excludes code=%d stderr=%q", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "up to date and sorted") || strings.Contains(out.String(), "[exclude]") {
+		t.Fatalf("unexpected combined stdout:\n%s", out.String())
+	}
+}
+
 func TestFormatAuditTables(t *testing.T) {
 	ts := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
 	usage := formatAuditUsageTable(&ops.AuditUsageReport{

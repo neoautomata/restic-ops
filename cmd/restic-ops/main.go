@@ -253,8 +253,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	case "validate":
 		suggestFlag := &onceBoolFlag{name: "suggest"}
-		if _, code, ok := parseSubcommandFlags("validate", "Usage: restic-ops validate [--suggest]", subArgs, func(fs *flag.FlagSet) {
-			fs.Var(suggestFlag, "suggest", "Suggest missing config keys, detected directories, and hook improvements")
+		applyExcludesFlag := &onceBoolFlag{name: "apply-excludes"}
+		if _, code, ok := parseSubcommandFlags("validate", "Usage: restic-ops validate [--suggest] [--apply-excludes]", subArgs, func(fs *flag.FlagSet) {
+			fs.Var(suggestFlag, "suggest", "Suggest missing config keys, starter excludes, detected directories, and hook improvements")
+			fs.Var(applyExcludesFlag, "apply-excludes", "Add missing starter excludes to config.toml and sort backup.excludes alphabetically")
 		}, false, stderr); !ok {
 			return code
 		}
@@ -264,10 +266,32 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 1
 		}
 		code := runValidate(cfg, stdout, stderr)
-		if code == 0 && suggestFlag.value {
-			suggestions := detect.SuggestConfig(cfg, detect.Inspect(detect.DefaultProbe()))
-			if !writeStdout(stdout, stderr, detect.FormatSuggestions(suggestions)) {
-				return 1
+		if code == 0 && (applyExcludesFlag.value || suggestFlag.value) {
+			host := detect.Inspect(detect.DefaultProbe())
+			if applyExcludesFlag.value {
+				res, applyErr := detect.ApplySuggestedExcludes(configPath, cfg, host)
+				if applyErr != nil {
+					writeErrf(stderr, "ERROR: %v\n", applyErr)
+					return 1
+				}
+				var msg string
+				switch {
+				case !res.Changed:
+					msg = fmt.Sprintf("backup.excludes in %s is up to date and sorted (%d exclude(s)).\n", configPath, res.Total)
+				case len(res.Added) > 0:
+					msg = fmt.Sprintf("Updated %s: added %d recommended exclude(s) from template %q and sorted %d total exclude(s).\n", configPath, len(res.Added), res.Template, res.Total)
+				default:
+					msg = fmt.Sprintf("Updated %s: sorted %d exclude(s) in backup.excludes.\n", configPath, res.Total)
+				}
+				if !writeStdout(stdout, stderr, msg) {
+					return 1
+				}
+			}
+			if suggestFlag.value {
+				suggestions := detect.SuggestConfig(cfg, host)
+				if !writeStdout(stdout, stderr, detect.FormatSuggestions(suggestions)) {
+					return 1
+				}
 			}
 		}
 		return code
@@ -1491,8 +1515,8 @@ Subcommands:
       Run interactive restic commands with configured credentials
   inspect [--profile <name>] [--json] [--has-target <path>] [--has-hook <name>] [--has-dropin <file>]
       List or check installed targets, hooks, and conf.d drop-ins
-  validate [--suggest]
-      Validate configuration, secret files, CA certificates, exclude files, and binaries (and optionally suggest improvements)
+  validate [--suggest] [--apply-excludes]
+      Validate configuration, secret files, CA certificates, exclude files, and binaries (optionally suggest improvements or apply starter excludes)
   init-config [--template <name>] [--detect] [--config-dir <dir>] [--output <path>]
       Print or write an embedded starter config.toml
   completion <bash>

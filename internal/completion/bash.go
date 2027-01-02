@@ -509,15 +509,17 @@ _restic_ops() {
       ;;
 
     validate)
-      local seen_suggest=0
+      local seen_suggest=0 seen_apply_excludes=0
       for (( j = subcmd_idx + 1; j < COMP_CWORD; j++ )); do
         case "${COMP_WORDS[j]}" in
           --suggest|-suggest|--suggest=*|-suggest=*) seen_suggest=1 ;;
+          --apply-excludes|-apply-excludes|--apply-excludes=*|-apply-excludes=*) seen_apply_excludes=1 ;;
         esac
       done
       if [[ "${cur}" == -* ]]; then
         local flags="-h --help"
         (( ! seen_suggest )) && flags="--suggest ${flags}"
+        (( ! seen_apply_excludes )) && flags="--apply-excludes ${flags}"
         _restic_ops_set_wordlist "" "${cur}" "${flags}"
       fi
       return 0

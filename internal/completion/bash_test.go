@@ -392,7 +392,7 @@ esac
 			name:  "validate flags",
 			words: []string{fakeBin, "validate", "-"},
 			cword: 2,
-			want:  []string{"--help", "--suggest", "-h"},
+			want:  []string{"--apply-excludes", "--help", "--suggest", "-h"},
 		},
 		{
 			name:  "update flags",
